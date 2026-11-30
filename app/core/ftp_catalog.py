@@ -357,6 +357,50 @@ def create_folder(parent, name, department, auth, details=None):
     return {"path": path, "job_id": job_id}
 
 
+def create_department_folder(name, auth):
+    if auth.role != "super_admin":
+        raise HTTPException(403, "需要超级管理员权限")
+    if len(name) > 80 or not ftp.valid_name(name) or name.startswith(".") or name == "新百公司":
+        raise HTTPException(422, "请输入符合 Windows 目录规则的部门名称")
+    with ftp.open_source() as source:
+        created_folder = False
+        try:
+            with owner_engine.begin() as connection:
+                if not lock_catalog(connection):
+                    raise HTTPException(409, "目录正在同步，请稍后重试")
+                fresh_departments(connection, auth)
+                if connection.execute(text("SELECT 1 FROM department WHERE lower(name)=lower(:name)"),
+                                      {"name": name}).first():
+                    raise HTTPException(409, "部门已存在")
+                entries = source.list("")
+                ftp.check_root(entries)
+                existing = next((entry for entry in entries if entry.name.casefold() == name.casefold()), None)
+                if existing and (not existing.directory or existing.name != name):
+                    raise HTTPException(409, "FTP 中有同名文件或大小写不同的目录")
+                previous = connection.execute(text("SELECT * FROM ftp_catalog_folder WHERE path=:path"),
+                                              {"path": name}).mappings().one_or_none()
+                if previous and (previous["department_id"] or previous["job_id"]):
+                    raise HTTPException(409, "此目录已关联部门或岗位")
+                department_id = connection.execute(text("""
+                    INSERT INTO department(name) VALUES (:name)
+                    ON CONFLICT DO NOTHING RETURNING id
+                """), {"name": name}).scalar_one_or_none()
+                if department_id is None:
+                    raise HTTPException(409, "部门已存在")
+                _write_folder(connection, Folder(name, department_id, False, []), previous)
+                audit(connection, auth.user_id, "department_create", department_id,
+                      {"ftp_path": name}, target_type="department")
+                if existing is None:
+                    source.mkdir(name)
+                    created_folder = True
+        except Exception:
+            if created_folder:
+                with suppress(Exception):
+                    source.client.rmd(name)
+            raise
+    return {"path": name, "department_id": department_id, "job_id": None}
+
+
 def upload_resume(job_id, name, request_id, data, auth):
     mime = ftp.file_mime(name)
     if not ftp.valid_name(name) or name.startswith(".") or not mime:

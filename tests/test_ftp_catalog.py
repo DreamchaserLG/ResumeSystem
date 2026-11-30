@@ -103,10 +103,30 @@ def test_catalog_api_and_incremental_database(monkeypatch, tmp_path):
         monkeypatch.setattr(api, "owner_engine", IsolatedEngine())
         with TestClient(app) as client:
             base = "/api/v1/job-catalog"
+            department_name = namespace + "-部门"
+            source.mkdir(department_name)
+            registered = client.post(base + "/departments", json={"name": department_name})
+            assert registered.status_code == 201
+            new_department = registered.json()["department_id"]
+            assert any(row["path"] == department_name and row["department_id"] == new_department
+                       for row in client.get(base).json()["folders"])
+            assert client.post(base + "/departments", json={"name": department_name}).status_code == 409
+            child = client.post(base + "/folders", json={"parent": department_name, "name": "子级分类"})
+            assert child.status_code == 201
+            assert connection.execute(text("SELECT department_id FROM ftp_catalog_folder WHERE path=:path"),
+                                      {"path": child.json()["path"]}).scalar_one() == new_department
+            with monkeypatch.context() as patch:
+                def fail_mkdir(_path):
+                    raise OSError("模拟 FTP 创建失败")
+                patch.setattr(source, "mkdir", fail_mkdir)
+                assert client.post(base + "/departments", json={"name": department_name + "-失败"}).status_code == 502
+                assert not connection.execute(text("SELECT 1 FROM department WHERE name=:name"),
+                                              {"name": department_name + "-失败"}).first()
             assert client.post(base + "/folders", json={"name": "根目录岗位", "department_id": 1}).status_code == 422
             assert client.post(base + "/folders", json={"name": namespace}).status_code == 201
             assert client.post(base + "/folders", json={"parent": namespace, "name": "部门-1"}).status_code == 201
             actor[0] = hr
+            assert client.post(base + "/departments", json={"name": "无权创建"}).status_code == 403
             assert client.post(base + "/sync").status_code == 403
             assert client.post(base + "/folders", json={"parent": role_path, "name": "错部门", "department_id": 2}).status_code == 422
             draft = {"parent": role_path, "name": "开发岗位", "department_id": 1}

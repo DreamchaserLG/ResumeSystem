@@ -6,14 +6,16 @@ import { ElButton, ElDialog, ElDrawer, ElDropdown, ElDropdownMenu, ElDropdownIte
 import { api } from '@/api/client'
 import { dateLabel, jobStatusLabel, jobStatusOptions, type Job } from '@/api/hr'
 import { jobDirectory, type JobDirectory, type Recruiter } from '@/api/recruiting'
-import { createCatalogFolder, fetchCatalog, fetchSync, startCatalogSync, type CatalogFolder, type FtpCatalog } from '@/api/ftpCatalog'
+import { createCatalogDepartment, createCatalogFolder, fetchCatalog, fetchSync, startCatalogSync, type CatalogFolder, type FtpCatalog } from '@/api/ftpCatalog'
 import JobPostingDetails from '@/components/JobPostingDetails.vue'
 import { useAuthStore } from '@/stores/auth'
 
 type Node = { key:string; title:string; kind:'folder'|'job'; parent:string; departmentId?:number; job?:Job; folder?:CatalogFolder }
 const catalog = ref<FtpCatalog>({enabled:false,synced_at:null,folders:[]})
 const location = ref('')
-const creating = ref<'folder'|'job'>()
+type CreateKind = 'department'|'folder'|'job'
+const creating = ref<CreateKind>()
+const createLabels = {department:'部门',folder:'子级分类',job:'岗位'}
 const newName = ref('')
 const newDepartment = ref<number>()
 const createError = ref('')
@@ -58,26 +60,24 @@ const filteredMode = computed(()=>[search.value,status.value,kind.value,category
   route.query.department,route.query.job].some(Boolean))
 const nodes = computed(()=>{
   const jobs = new Map(directory.value.items.map(job=>[job.id,job]))
-  const placed = new Set<number>()
   const rows = new Map<string,Node>()
   for (const folder of catalog.value.folders) {
+    if (folder.path==='新百公司' && !folder.job_id) continue
     const parentPath = folder.path.slice(0,Math.max(0,folder.path.lastIndexOf('/')))
-    const parent = parentPath ? 'ftp:'+parentPath : ''
+    const parent = parentPath && parentPath!=='新百公司' ? 'ftp:'+parentPath : ''
     const title = folder.path.split('/').at(-1) ?? folder.path
     if (folder.job_id) {
       const job = jobs.get(folder.job_id)
       if (!job) continue
       rows.set('job:'+job.id,{key:'job:'+job.id,title:job.title,kind:'job',parent,job,folder})
-      placed.add(job.id)
     } else {
       const key='ftp:'+folder.path
       rows.set(key,{key,title,kind:'folder',parent,folder,departmentId:folder.department_id ?? undefined})
     }
   }
+  if (catalog.value.enabled) return rows
   for (const job of directory.value.items) {
-    if (placed.has(job.id)) continue
-    const real=rows.get('ftp:'+job.department_name)
-    const dept=real?.key ?? 'department:'+job.department_id
+    const dept='department:'+job.department_id
     if (!rows.has(dept)) rows.set(dept,{key:dept,title:job.department_name,kind:'folder',parent:'',departmentId:job.department_id})
     rows.set('job:'+job.id,{key:'job:'+job.id,title:job.title,kind:'job',parent:dept,job})
   }
@@ -98,8 +98,13 @@ const canCreate = computed(()=>catalog.value.enabled && !filteredMode.value &&
   (location.value ? current.value?.folder?.writable : auth.isSuperAdmin))
 const visibleRows = computed(()=>{
   const allowed=new Set(filtered.value.map(job=>job.id))
-  return [...nodes.value.values()].filter(node=>filteredMode.value
-    ? node.job && allowed.has(node.job.id) : node.parent===location.value)
+  return [...nodes.value.values()].filter(node=>{
+    if (!filteredMode.value) return node.parent===location.value
+    if (!node.job || !allowed.has(node.job.id)) return false
+    let parent=node.parent
+    while (parent && parent!==location.value) parent=nodes.value.get(parent)?.parent ?? ''
+    return !location.value || parent===location.value
+  })
 })
 const visibleJobs = computed(()=>visibleRows.value.filter(row=>row.job))
 const board = computed(()=>[
@@ -202,7 +207,7 @@ const incomplete = computed(()=>[
   !createForm.jd.trim() && '岗位职责', !createForm.requirements.trim() && '任职要求',
   !createForm.required_skills.length && '必备技能', !createForm.experience_tags.length && '经验要求',
 ].filter(Boolean))
-function openCreate(kind:'folder'|'job') {
+function openCreate(kind:CreateKind) {
   newName.value=''
   newDepartment.value=current.value?.departmentId
   createError.value=''
@@ -211,9 +216,11 @@ function openCreate(kind:'folder'|'job') {
   creating.value=kind
 }
 async function saveFolder() {
-  const isJob=creating.value==='job'
+  const type=creating.value
+  if(!type) return
+  const isJob=type==='job'
   if (!newName.value.trim() || (isJob && !newDepartment.value)) {
-    createError.value=isJob ? '请填写岗位名称并选择部门。' : '请填写文件夹名称。'
+    createError.value=isJob ? '请填写岗位名称并选择部门。' : '请输入'+createLabels[type]+'名称。'
     return
   }
   creatingBusy.value=true
@@ -221,11 +228,13 @@ async function saveFolder() {
   try {
     const details=isJob ? {...createForm, planned_headcount:createForm.planned_headcount || null,
       target_date:createForm.target_date || null} : undefined
-    const created=await createCatalogFolder(current.value?.folder?.path ?? '',newName.value.trim(),
-      isJob ? newDepartment.value ?? null : null,details)
+    const created=type==='department'
+      ? await createCatalogDepartment(newName.value.trim())
+      : await createCatalogFolder(current.value?.folder?.path ?? '',newName.value.trim(),
+          isJob ? newDepartment.value ?? null : null,details)
     creating.value=undefined
     await load()
-    ElMessage.success(isJob ? '岗位已创建' : '文件夹已创建')
+    ElMessage.success(createLabels[type]+'已创建')
     const fresh=directory.value.items.find(row=>row.id===created.job_id)
     if (fresh && isJob) openJob('edit',fresh)
   } catch (error) { createError.value=(error as Error).message }
@@ -316,8 +325,9 @@ function dateText(value:string) {
         <ElDropdown v-if="canCreate" trigger="click" @command="openCreate">
           <ElButton :icon="AddOutline">新建</ElButton>
           <template #dropdown><ElDropdownMenu>
-            <ElDropdownItem command="folder">文件夹</ElDropdownItem>
-            <ElDropdownItem v-if="location && directory.departments.length" command="job">岗位</ElDropdownItem>
+            <ElDropdownItem v-if="!location" command="department">部门</ElDropdownItem>
+            <ElDropdownItem v-else command="folder">子级分类</ElDropdownItem>
+            <ElDropdownItem v-if="current?.departmentId" command="job">岗位</ElDropdownItem>
           </ElDropdownMenu></template>
         </ElDropdown>
       </div>
@@ -366,7 +376,7 @@ function dateText(value:string) {
         :row-class-name="({row}:{row:Node})=>row.kind==='job'?'job-row':'folder-row'"
         :empty-text="loading?'正在加载岗位…':filteredMode?'没有符合条件的岗位':'此文件夹为空'"
         @row-dblclick="(row:Node)=>!row.job && openFolder(row.key)" @row-click="(row:Node)=>{ if (row.job) selectedJob=row.job.id }">
-        <ElTableColumn prop="title" :label="location || filteredMode ? '岗位与子目录' : '部门目录'" min-width="220">
+        <ElTableColumn prop="title" label="岗位名称" min-width="205">
           <template #default="{row}">
             <button v-if="row.job" type="button" class="job-title hire-inline-button" @click.stop="selectedJob=row.job.id">{{ row.title }}</button>
             <button v-else type="button" class="folder-title hire-inline-button" @click.stop="openFolder(row.key)">
@@ -374,7 +384,19 @@ function dateText(value:string) {
             </button>
           </template>
         </ElTableColumn>
-        <ElTableColumn v-if="location || filteredMode" label="操作" width="90" align="center">
+        <ElTableColumn v-if="visibleJobs.length" label="所属部门" min-width="124">
+          <template #default="{row}">{{ row.job?.department_name }}</template>
+        </ElTableColumn>
+        <ElTableColumn v-if="visibleJobs.length" label="招聘状态" min-width="104">
+          <template #default="{row}"><ElTag v-if="row.job" effect="plain">{{ jobStatusLabel(row.job.status) }}</ElTag></template>
+        </ElTableColumn>
+        <ElTableColumn v-if="visibleJobs.length" label="岗位属性" min-width="110">
+          <template #default="{row}">{{ row.job ? types[row.job.recruitment_type] : '' }}</template>
+        </ElTableColumn>
+        <ElTableColumn v-if="visibleJobs.length" label="负责人" min-width="108">
+          <template #default="{row}">{{ row.job ? row.job.department_recruiter_name || '—' : '' }}</template>
+        </ElTableColumn>
+        <ElTableColumn v-if="visibleJobs.length" label="操作" width="88" align="center">
           <template #default="{row}">
             <div v-if="row.job?.manageable" @click.stop>
               <ElDropdown trigger="click" @command="command($event,row.job)">
@@ -394,7 +416,8 @@ function dateText(value:string) {
         </ElTableColumn>
       </ElTable>
       <footer class="job-footer">
-        <span class="hire-muted">共 {{ visibleJobs.length }} 个岗位</span>
+        <span class="hire-muted" v-if="visibleJobs.length || filteredMode">共 {{ visibleJobs.length }} 个岗位</span>
+        <span class="hire-muted" v-else>共 {{ visibleRows.length }} 个目录</span>
         <ElPagination v-if="visibleJobs.length" v-model:current-page="page" v-model:page-size="pageSize" :page-sizes="[12,24,48]"
           :total="visibleJobs.length" layout="sizes, prev, pager, next" :pager-count="5" background small/>
       </footer>
@@ -491,14 +514,14 @@ function dateText(value:string) {
     </ElDrawer>
 
     <ElDialog :model-value="Boolean(creating)" width="min(640px, 95vw)"
-      :title="creating==='job'?'新建岗位':'新建文件夹'" append-to-body
+      :title="'新建'+(creating ? createLabels[creating] : '')" append-to-body
       @update:model-value="value=>{ if (!value) creating=undefined }">
       <p v-if="creating==='job'" class="hire-muted create-hint">
         岗位与填写的资料会一起保存到当前目录。
       </p>
       <form id="ftp-folder-editor" class="folder-editor" @submit.prevent="saveFolder">
-        <label>{{ creating==='job'?'岗位名称':'文件夹名称' }}
-          <ElInput v-model="newName" :maxlength="creating==='job'?120:255" autofocus/>
+        <label>{{ (creating ? createLabels[creating] : '')+'名称' }}
+          <ElInput v-model="newName" :maxlength="creating==='department'?80:creating==='job'?120:255" autofocus/>
         </label>
         <template v-if="creating==='job'">
           <label>所属部门

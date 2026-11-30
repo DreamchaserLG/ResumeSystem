@@ -27,5 +27,7 @@ export interface CatalogJobDetails {
 
 export const createCatalogFolder = (parent: string, name: string, department_id: number | null, details?: CatalogJobDetails) =>
   api.post<{path: string; job_id: number | null}>('/job-catalog/folders', {parent, name, department_id, details})
+export const createCatalogDepartment = (name: string) =>
+  api.post<{path: string; department_id: number; job_id: null}>('/job-catalog/departments', {name})
 export const startCatalogSync = () => api.post<{id: string}>('/job-catalog/sync')
 export const fetchSync = (id: string) => api.get<SyncStatus>('/job-catalog/sync/' + id)

@@ -24,6 +24,10 @@ class FolderInput(BaseModel):
     details: JobDetails | None = None
 
 
+class FtpDepartmentInput(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+
+
 def _require_config():
     if not ftp_source.enabled():
         raise HTTPException(503, "FTP 服务尚未配置")
@@ -74,6 +78,18 @@ def create_folder(body: FolderInput, auth: AuthContext = Depends(require_auth)):
         raise HTTPException(409, str(error)) from None
     except (Error, OSError, EOFError, ValueError):
         raise HTTPException(502, "FTP 写入失败，请检查连接与目录权限后重试") from None
+
+
+@router.post("/departments", status_code=201)
+def create_department(body: FtpDepartmentInput, auth: AuthContext = Depends(require_auth)):
+    _require_config()
+    _admin(auth)
+    try:
+        return ftp_catalog.create_department_folder(body.name.strip(), auth)
+    except ftp_source.CatalogError as error:
+        raise HTTPException(409, str(error)) from None
+    except (Error, OSError, EOFError):
+        raise HTTPException(502, "FTP 创建部门失败，请检查连接与目录权限后重试") from None
 
 
 @router.post("/sync", status_code=202)

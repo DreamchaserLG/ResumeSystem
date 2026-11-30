@@ -240,7 +240,7 @@ def detail(application_id: int, include_evidence: bool = True, auth: AuthContext
 
 @router.post("/resume-cards/search")
 def resume_cards(body: CardQuery, auth: AuthContext = Depends(require_recruitment_access)):
-    with _scope(auth) as session:
+    with rls_session(departments=auth.departments, user_id=auth.user_id, repeatable_read=True) as session:
         return cards(session, auth, body, card_matches=True)
 
 

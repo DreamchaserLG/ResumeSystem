@@ -1,0 +1,47 @@
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+from redis.exceptions import RedisError
+
+from app.core import cards
+
+
+def test_workspace_score_cache_respects_changes_and_reuses_missing_scores(monkeypatch):
+    saved = {}
+    redis = MagicMock()
+    redis.mget.side_effect = lambda keys: [saved.get(key) for key in keys]
+    pipeline = redis.pipeline.return_value.__enter__.return_value
+    pipeline.set.side_effect = lambda key, value, **_: saved.update({key: value})
+    monkeypatch.setattr(cards, "get_redis", lambda: redis)
+    monkeypatch.setattr(cards, "catalog_for", lambda _: {})
+
+    def score_first(_session, _departments, job_id, *, workspace_ids, skill_catalog):
+        return {"candidates": {
+            app_id: {"version_id": 6, "score": {"total": 60}, "match_skills": []} if app_id == 1
+            else {"score": None} for app_id in workspace_ids
+        }}
+
+    retrieve = MagicMock(side_effect=score_first)
+    monkeypatch.setattr(cards, "retrieval", retrieve)
+    first = dict(id=1, job_id=2, version_id=6, job_revision="3", resume_revision="4")
+    unscored = SimpleNamespace(**{**first, "id": 2})
+
+    def fetch(rows, departments=(1,), policy=1, month=2026 * 12 + 11):
+        return cards.workspace_matches(None, departments, rows, policy, {("skill.name", "filter")}, month)
+
+    original = fetch([SimpleNamespace(**first), unscored])
+    assert original[1]["score"]["total"] == 60
+    assert fetch([unscored]) == {}
+    assert fetch([SimpleNamespace(**first)]) == original
+    assert retrieve.call_count == 1
+
+    for changes in ({"job_revision": "7"}, {"resume_revision": "8"}, {"version_id": 9}, {"job_id": 10}):
+        fetch([SimpleNamespace(**{**first, **changes})])
+    fetch([SimpleNamespace(**first)], departments=(2,))
+    fetch([SimpleNamespace(**first)], policy=2)
+    fetch([SimpleNamespace(**first)], month=2026 * 12 + 12)
+    assert retrieve.call_count == 8
+
+    redis.mget.side_effect = RedisError()
+    assert fetch([SimpleNamespace(**first)]) == original
+    assert retrieve.call_count == 9

@@ -1,23 +1,29 @@
 """Scoped list projection and AND-filtering for the resume workspace."""
 from collections import defaultdict
 from datetime import datetime
+import hashlib
+import json
 from typing import Annotated, Literal
 import re
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from redis.exceptions import RedisError
 from sqlalchemy import text
 
+from app.core.cache import get_redis
 from app.core.extraction import norm
 from app.core.job_skills import catalog_for, job_skill_requirements
 from app.core.recruitment import stage
 from app.core.screening import SearchInput, VISIBLE, _like, _months, _terms, _trusted
 from app.core.semantic_search import search_condition
 
+from app.core.vector_index import DEFINITION_VERSION, MODEL_VERSION, SLICE_VERSION
 from app.core.vector_retrieval import retrieval
 
 SCHOOL_FILTERS = ("is_985", "is_211", "is_double_first_class", "study_abroad", "qs_top100")
+WORKSPACE_SCORE_CACHE_SECONDS = 7 * 24 * 60 * 60
 
 # Each domain tag requires a term in the approved text of a work or project record.
 DOMAINS = {
@@ -134,15 +140,48 @@ def _card_matches(session, rows, include_skills):
     return result
 
 
-def workspace_matches(session, departments, applications):
+def _compute_workspace_matches(session, departments, applications, catalog):
     jobs = defaultdict(list)
     for row in applications:
-        if row.job_id is not None and row.version_id is not None:
-            jobs[row.job_id].append(row.id)
+        jobs[row.job_id].append(row.id)
     matches = {}
     for job_id, ids in jobs.items():
-        result = retrieval(session, departments, job_id, workspace_ids=ids)
-        matches.update((app_id, item) for app_id, item in result["candidates"].items() if item["score"] is not None)
+        result = retrieval(session, departments, job_id, workspace_ids=ids, skill_catalog=catalog)
+        for app_id, item in result["candidates"].items():
+            if item["score"] is not None:
+                matches[app_id] = {key: item[key] for key in ("version_id", "score", "match_skills")}
+    return matches
+
+
+def workspace_matches(session, departments, applications, policy, allowed, end_month):
+    if not applications:
+        return {}
+    catalog = catalog_for(session)
+    inputs = [sorted(departments), policy, sorted(allowed), end_month, MODEL_VERSION, SLICE_VERSION,
+              DEFINITION_VERSION, [(name, sid, sorted(aliases)) for name, (sid, aliases) in catalog.items()]]
+    scope = hashlib.sha256(json.dumps(inputs, separators=(",", ":")).encode()).hexdigest()
+    # Reuse scores only for the authorized job and resume index rows in this SQL snapshot.
+    keys = [f"rs:workspace-score:v1:{scope}:{row.id}:{row.job_id}:{row.version_id}:"
+            f"{row.job_revision}:{row.resume_revision}" for row in applications]
+    cache = get_redis()
+    try:
+        saved = cache.mget(keys)
+        loaded = [json.loads(value) if value is not None else None for value in saved]
+    except (RedisError, ValueError):
+        return _compute_workspace_matches(session, departments, applications, catalog)
+    matches = {row.id: item for row, item in zip(applications, loaded, strict=True) if item is not None}
+    missing = [(row, key) for row, key, value in zip(applications, keys, saved, strict=True) if value is None]
+    if missing:
+        computed = _compute_workspace_matches(session, departments, [row for row, _ in missing], catalog)
+        matches.update(computed)
+        try:
+            with cache.pipeline(transaction=False) as updates:
+                for row, key in missing:
+                    updates.set(key, json.dumps(computed.get(row.id), separators=(",", ":")),
+                                ex=WORKSPACE_SCORE_CACHE_SECONDS)
+                updates.execute()
+        except RedisError:
+            pass
     return matches
 
 
@@ -150,10 +189,10 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
           ranked_ids=None, unassigned_only=False):
     session.execute(text("SET LOCAL jit=off"))
     policy = session.execute(text("SELECT policy_version FROM search_state WHERE singleton")).scalar_one()
-    allowed = set(session.execute(text("""
+    allowed = {(key, purpose) for key, purpose in session.execute(text("""
         SELECT p.field_key,p.purpose FROM field_usage_policy p JOIN field_definition f USING(field_key)
         WHERE p.policy_version=:p AND p.allowed AND f.status='active'
-    """), {"p": policy}).all())
+    """), {"p": policy})}
     field_map = {"degree":"education.degree_level", "school":"education.school_tags",
                  "experience":"work.period", "domain":"experience.domain", "skill":"skill.name",
                  "capability":"skill.name", "language":"skill.name", "salary":"profile.expected_salary"}
@@ -275,7 +314,11 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
         sort = "talent_updated_at DESC,id DESC"
 
     metadata = f"""
-      SELECT a.*, {field("profile.name", "p.name")} AS name,
+      SELECT a.*, CASE WHEN a.pending_version_id IS NULL AND a.version_id IS NOT NULL THEN v.status
+                       ELSE (SELECT status FROM resume_version
+                             WHERE id=coalesce(a.pending_version_id,a.submitted_version_id))
+                  END AS parse_status,
+             {field("profile.name", "p.name")} AS name,
              {field("profile.city", "p.city")} AS city,
              {field("profile.target_role", "p.target_role")} AS target_role,
              {field("profile.gender", "private.gender")} AS gender,
@@ -368,16 +411,20 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
         if round_id:
             params["round_id"] = int(round_id)
             stage_filter += " AND a.interview_round_id=:round_id"
+    parse_filter = """
+        AND EXISTS (SELECT 1 FROM resume_version
+                    WHERE id=coalesce(a.pending_version_id,a.active_version_id,a.submitted_version_id)
+                      AND status=:parse_status)
+    """ if request.parse_status else ""
     scoped = f"""
         SELECT a.id,a.candidate_id,a.active_version_id AS version_id,a.job_id,coalesce(j.title,'简历库') AS job_title,a.status,a.submitted_at,
-               a.pending_version_id,v.status AS parse_status,a.workflow_version,a.recruitment_stage,a.interview_round_id,
+               a.pending_version_id,a.submitted_version_id,a.workflow_version,a.recruitment_stage,a.interview_round_id,
                ir.name AS interview_round_name, recent.body AS latest_note, {rank} AS evidence_order,
                t.id IS NOT NULL AS in_talent,t.id AS talent_id,t.status AS talent_status,
                t.status_label AS talent_status_label,t.updated_at AS talent_updated_at
         FROM application a LEFT JOIN job j ON j.id=a.job_id
         {talent_join}
         LEFT JOIN job_interview_round ir ON ir.id=a.interview_round_id
-        LEFT JOIN resume_version v ON v.id=coalesce(a.pending_version_id,a.active_version_id,a.submitted_version_id)
         LEFT JOIN LATERAL (SELECT body FROM application_followup n WHERE n.application_id=a.id ORDER BY id DESC LIMIT 1) recent ON true
         WHERE {VISIBLE} AND (CAST(:application AS bigint) IS NULL OR a.id=:application)
           {"AND a.job_id IS NULL AND a.status<>'closed'" if unassigned_only else ""}
@@ -386,7 +433,7 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
           AND (cardinality(CAST(:followup_values AS text[]))=0 OR recent.body=ANY(CAST(:followup_values AS text[])))
           AND (CAST(:followup AS text) IS NULL OR (recent.body IS NOT NULL)=(:followup='recorded'))
           AND (CAST(:department AS bigint) IS NULL OR a.handling_department_id=:department)
-          AND (CAST(:parse_status AS text) IS NULL OR v.status=:parse_status) {stage_filter}
+          {parse_filter} {stage_filter}
           {"AND recruitment_stalled(a.id)" if request.stalled else ""}
     """
     sql = "WITH scoped AS (" + scoped + ")"
@@ -409,7 +456,7 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
             SELECT a.*,p.name,p.target_role,{projection}
             FROM scoped a LEFT JOIN resume_profile p ON p.version_id=a.version_id
         ),         matched AS (
-            SELECT q.id,q.candidate_id,q.version_id,q.job_id,q.job_title,q.status,q.submitted_at,q.pending_version_id,q.parse_status,
+            SELECT q.id,q.candidate_id,q.version_id,q.job_id,q.job_title,q.status,q.submitted_at,q.pending_version_id,q.submitted_version_id,
                    q.workflow_version,q.recruitment_stage,q.interview_round_id,q.interview_round_name,q.latest_note,q.evidence_order,
                    q.in_talent,q.talent_id,q.talent_status,q.talent_status_label,q.talent_updated_at
             FROM conditions q WHERE {" AND ".join(where)}
@@ -424,8 +471,17 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
             params["talent_status"] = talent_status
     scored = {}
     if request.sort == "relevance" and not talent_pool:
-        applications = session.execute(text(sql + f" SELECT id,job_id,version_id FROM {source}"), params)
-        scored = workspace_matches(session, auth.departments, applications)
+        score_params = {**params, "model": MODEL_VERSION, "definition": DEFINITION_VERSION, "slice": SLICE_VERSION}
+        applications = session.execute(text(sql + f"""
+            SELECT a.id,a.job_id,a.version_id,j.xmin::text AS job_revision,i.xmin::text AS resume_revision
+            FROM {source} a
+            JOIN job_retrieval_index j ON j.job_id=a.job_id AND j.model_version=:model
+                                      AND j.definition_version=:definition
+            JOIN resume_retrieval_index i ON i.version_id=a.version_id AND i.model_version=:model
+                                         AND i.slice_version=:slice AND i.policy_version=:policy
+            WHERE a.status<>'closed'
+        """), score_params).all()
+        scored = workspace_matches(session, auth.departments, applications, policy, allowed, params["end_month"])
         params["scored_ids"] = list(scored)
         params["scored_scores"] = [item["score"]["total"] for item in scored.values()]
         params["scored_versions"] = [item["version_id"] for item in scored.values()]
@@ -451,6 +507,7 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
     for row in rows:
         item = dict(row)
         item.pop("total", None)
+        item.pop("submitted_version_id", None)
         hits = item.pop("evidence_order", None)
         if show_match:
             item["match_percent"] = round(100 * hits / requirement_count) if hits is not None and requirement_count else None

@@ -197,11 +197,12 @@ EXPERIENCE_SKILL_SQL = """
 """
 
 
-def skill_hits(session, params, requirements):
+def skill_hits(session, params, requirements, catalog=None):
     skills = [item for item in requirements if item["kind"] == "skill"]
     if not skills:
         return {}
-    catalog = catalog_for(session)
+    if catalog is None:
+        catalog = catalog_for(session)
     by_requirement = {
         item["requirement_no"]: {sid: (name, aliases) for name, (sid, aliases) in catalog.items()
                                  if aliases.intersection(item["terms"])}
@@ -312,7 +313,8 @@ def full_record_evidence(session, version, records):
     return blocks
 
 
-def retrieval(session, departments, job_id, application_id=None, *, unassigned=False, workspace_ids=None):
+def retrieval(session, departments, job_id, application_id=None, *, unassigned=False, workspace_ids=None,
+              skill_catalog=None):
     source, requirements = current_job(session, job_id)
     if source is None:
         return {"source": "pending", "order": [], "candidates": {}, "indexed": 0, "eligible": 0}
@@ -330,7 +332,7 @@ def retrieval(session, departments, job_id, application_id=None, *, unassigned=F
         query = VECTOR_SCORE_SQL if workspace_ids is not None else RECALL_SQL
         for row in session.execute(text(query), params).mappings():
             lanes[row.get("lane", "vector")][row["application_id"], row["requirement_no"]] = row
-    skills = skill_hits(session, params, requirements) if eligible else {}
+    skills = skill_hits(session, params, requirements, skill_catalog) if eligible else {}
     weights = {item["requirement_no"]: item["weight"] for item in requirements}
     rank_scores = {lane: rank_lane(edges, weights) for lane, edges in lanes.items()}
     rank_scores["structured"] = rank_lane({key: {"relevance": 1} for key in skills}, weights)

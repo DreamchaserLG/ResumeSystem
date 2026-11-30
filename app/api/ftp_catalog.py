@@ -10,6 +10,7 @@ from app.core import ftp_catalog, ftp_source
 from app.core.auth import AuthContext, require_auth, require_recruitment_access
 from app.core.cache import get_redis
 from app.core.db import owner_engine
+from app.core.recruitment import JobDetails
 from app.core.workflow import fresh_departments
 from worker.tasks.ftp_catalog import sync_ftp_catalog
 
@@ -20,6 +21,7 @@ class FolderInput(BaseModel):
     parent: str = Field(default="", max_length=1000)
     name: str = Field(min_length=1, max_length=255)
     department_id: int | None = Field(default=None, gt=0)
+    details: JobDetails | None = None
 
 
 def _require_config():
@@ -67,7 +69,7 @@ def list_folders(auth: AuthContext = Depends(require_auth)):
 def create_folder(body: FolderInput, auth: AuthContext = Depends(require_auth)):
     _require_config()
     try:
-        return ftp_catalog.create_folder(body.parent, body.name.strip(), body.department_id, auth)
+        return ftp_catalog.create_folder(body.parent, body.name.strip(), body.department_id, auth, body.details)
     except ftp_source.CatalogError as error:
         raise HTTPException(409, str(error)) from None
     except (Error, OSError, EOFError, ValueError):

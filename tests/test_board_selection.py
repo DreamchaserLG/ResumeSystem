@@ -71,7 +71,7 @@ def test_board_selection_period_status_and_scope(monkeypatch):
 
             week = select("week", department_id=1, job_id=main)
             assert week["period"]["start"] == "2024-03-11"
-            assert week["selection"]["people"] == 1
+            assert week["selection"]["people"] == week["profiles"]["covered"] == 1
             assert week["selection"]["statuses"] == {"interviewing": 1}
             assert week["totals"]["applications"] == 2
             month = select("month", job_id=main, status="unassigned")
@@ -85,6 +85,7 @@ def test_board_selection_period_status_and_scope(monkeypatch):
             hidden = select("week", department_id=1, job_id=main)
             assert "job_unavailable" in hidden["scope"]["adjustments"]
             assert main not in {item["id"] for item in hidden["selection"]["jobs"]}
+            assert hidden["profiles"]["covered"] == hidden["selection"]["people"]
             actor[0] = AuthContext(2, "", "", "dept_hr", 1, [1])
             assert client.get(path).status_code == 403
         db.rollback()

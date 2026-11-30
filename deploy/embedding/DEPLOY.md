@@ -1,6 +1,6 @@
 # CentOS 内网部署手册（含 CPU 向量服务）
 
-目标机：`10.162.0.139`（CentOS Stream 9，VMware 虚机，24 核 / 31GB / 50GB 盘）
+目标环境为内网 CentOS 服务器。具体地址和资源配置保存在部署环境。
 部署根目录：`/opt/resume-lan`
 Compose 项目名：`resume_lan`
 
@@ -58,7 +58,7 @@ docker ps --format '{{.Names}}\t{{.Status}}'
 | `redis` | celery broker | |
 | `migrate` | 迁移，一次性 | 可 `docker compose run --rm` |
 | `api` | FastAPI，绑 `127.0.0.1:8001` | 通过 socket 用向量服务 |
-| `frontend` | nginx，绑 `10.162.0.139:8080` | |
+| `frontend` | nginx，绑 `${FRONTEND_BIND}:${FRONTEND_PORT}` | |
 | `worker` | 解析 celery（PaddleOCR / pymupdf / docx） | |
 | `ftp-worker` | `-Q ftp_catalog` | |
 | `ftp-scheduler` | beat | |
@@ -104,7 +104,7 @@ curl -sL -o /tmp/torch.whl \
   "https://download.pytorch.org/whl/cpu/torch-2.9.1%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl"
 
 # 2) 推到目标机
-cat /tmp/torch.whl | ssh root@10.162.0.139 'cat > /opt/resume-lan/torch.whl'
+cat /tmp/torch.whl | ssh "$DEPLOY_TARGET" 'cat > /opt/resume-lan/torch.whl'
 
 # 3) 起一个临时容器装依赖
 docker run -d --name tmpbase --network host resume-ftp-verify-api:latest sleep 3600

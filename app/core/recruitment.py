@@ -1,5 +1,6 @@
 """One recruitment stage per application, plus ordered rounds owned by a job."""
-from typing import Literal
+from datetime import date
+from typing import Annotated, Literal
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
@@ -10,6 +11,17 @@ from app.core.extraction import norm
 DEFAULT_ROUNDS = ("一面", "二面", "终面")
 FIXED_LABELS = {"review": "待审核", "progress": "推进中", "rejected": "淘汰", "hired": "录取"}
 StageCode = Literal["review", "progress", "interview", "rejected", "hired"]
+
+
+class JobDetails(BaseModel):
+    jd: str = Field(default="", max_length=4000)
+    requirements: str = Field(default="", max_length=4000)
+    required_skills: list[Annotated[str, Field(min_length=1, max_length=60)]] = Field(default_factory=list, max_length=20)
+    experience_tags: list[Annotated[str, Field(min_length=1, max_length=60)]] = Field(default_factory=list, max_length=12)
+    planned_headcount: int | None = Field(default=None, ge=1, le=100000)
+    target_date: date | None = None
+    recruitment_type: Literal["social", "campus", "internship", "internal"] = "social"
+    source_category: str = Field(default="", max_length=60)
 
 
 class RoundInput(BaseModel):

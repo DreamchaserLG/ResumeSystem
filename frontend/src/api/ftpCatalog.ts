@@ -20,7 +20,12 @@ export type SyncStatus =
       unchanged: number; skipped: number; queued?: number; message?: string }
 
 export const fetchCatalog = () => api.get<FtpCatalog>('/job-catalog')
-export const createCatalogFolder = (parent: string, name: string, department_id: number | null) =>
-  api.post<{path: string; job_id: number | null}>('/job-catalog/folders', {parent, name, department_id})
+export interface CatalogJobDetails {
+  jd: string; requirements: string; required_skills: string[]; experience_tags: string[]
+  recruitment_type: string; planned_headcount: number | null; target_date: string | null; source_category: string
+}
+
+export const createCatalogFolder = (parent: string, name: string, department_id: number | null, details?: CatalogJobDetails) =>
+  api.post<{path: string; job_id: number | null}>('/job-catalog/folders', {parent, name, department_id, details})
 export const startCatalogSync = () => api.post<{id: string}>('/job-catalog/sync')
 export const fetchSync = (id: string) => api.get<SyncStatus>('/job-catalog/sync/' + id)

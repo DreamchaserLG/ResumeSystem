@@ -1,6 +1,6 @@
 """Department HR workflow for scoped applications and evidence."""
 from datetime import date, datetime, timezone
-from typing import Annotated, Literal
+from typing import Literal
 from unicodedata import normalize
 from uuid import uuid4
 
@@ -15,7 +15,7 @@ from app.core.cards import CardQuery, cards, education_summary
 from app.core.db import owner_engine, rls_session
 from app.core.extraction import masked, norm
 from app.core.query_embedding import EmbeddingUnavailable
-from app.core.recruitment import DEFAULT_ROUNDS, RoundInput, StageCode, expect_revision, rounds_for, save_rounds, stage
+from app.core.recruitment import DEFAULT_ROUNDS, JobDetails, RoundInput, StageCode, expect_revision, rounds_for, save_rounds, stage
 from app.core.resume_pipeline import bump_search, insert
 from app.core.screening import VISIBLE, SearchInput, read_evidence, search
 from app.core.semantic_search import CAPABILITY_THRESHOLD, match_capabilities
@@ -74,23 +74,15 @@ class CapabilityMatchInput(BaseModel):
     query: str = Field(min_length=1, max_length=120, pattern=r"^[^\x00]*$")
 
 
-class JobInput(BaseModel):
+class JobInput(JobDetails):
     title: str = Field(min_length=1, max_length=120)
-    jd: str = Field(default="", max_length=4000)
-    requirements: str = Field(default="", max_length=4000)
-    required_skills: list[Annotated[str, Field(min_length=1,max_length=60)]] = Field(default_factory=list,max_length=20)
-    experience_tags: list[Annotated[str, Field(min_length=1,max_length=60)]] = Field(default_factory=list,max_length=12)
     recruitment_start: date | None = None
     recruitment_end: date | None = None
     status: Literal["open", "paused", "closed"] = "open"
     department_id: int = Field(gt=0)
     rounds: list[RoundInput] | None = Field(default=None, max_length=12)
-    planned_headcount: int | None = Field(default=None, ge=1, le=100000)
-    target_date: date | None = None
-    recruitment_type: Literal["social","campus","internship","internal"] = "social"
     recruiter_name: str = Field(default="",max_length=80)
     recruiter_user_id: int | None = Field(default=None, gt=0)
-    source_category: str = Field(default="", max_length=60)
 
 
 def _note(value):

@@ -109,9 +109,17 @@ def test_catalog_api_and_incremental_database(monkeypatch, tmp_path):
             actor[0] = hr
             assert client.post(base + "/sync").status_code == 403
             assert client.post(base + "/folders", json={"parent": role_path, "name": "错部门", "department_id": 2}).status_code == 422
-            created = client.post(base + "/folders", json={"parent": role_path, "name": "开发岗位", "department_id": 1})
+            draft = {"parent": role_path, "name": "开发岗位", "department_id": 1}
+            invalid = client.post(base + "/folders", json={**draft, "details": {"planned_headcount": -1}})
+            assert invalid.status_code == 422 and position not in source.folders
+            created = client.post(base + "/folders", json={
+                **draft, "details": {"jd": "开发招聘系统", "source_category": "研发", "required_skills": ["Python", "python"]},
+            })
             assert created.status_code == 201, created.json()
             job = created.json()["job_id"]
+            assert tuple(connection.execute(text("""
+                SELECT jd,source_category,required_skills FROM job WHERE id=:id
+            """), {"id": job}).one()) == ("开发招聘系统", "研发", ["Python"])
             assert client.post(base + "/folders", json={"parent": position, "name": "新的子目录"}).status_code == 422
             visible = {row["path"] for row in client.get(base).json()["folders"]}
             assert {namespace, role_path, position} <= visible

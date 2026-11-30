@@ -286,12 +286,14 @@ def synchronize(actor_id=None):
         raise
 
 
-def create_folder(parent, name, department, auth):
+def create_folder(parent, name, department, auth, details=None):
     if not ftp.valid_name(name) or name.startswith("."):
         raise HTTPException(422, "请输入符合 Windows 规则的文件夹名称")
     path = ftp.join(parent, name)
     if len(path.encode()) > 1000 or path.count("/") >= ftp.MAX_DEPTH:
         raise HTTPException(422, "目录层级或路径超出限制")
+    if details is not None and department is None:
+        raise HTTPException(422, "岗位资料需要指定所属部门")
     if department and (not parent or len(name) > 120):
         raise HTTPException(422, "岗位必须建在子目录中，名称最多 120 个字符")
     with owner_engine.begin() as connection:
@@ -321,6 +323,28 @@ def create_folder(parent, name, department, auth):
                 raise HTTPException(422, "岗位是叶子节点，不能新建子目录")
             if any(entry.name.casefold() == name.casefold() for entry in entries):
                 raise HTTPException(409, "该名称已存在，请同步目录或更换名称")
+            assigned = department or inherited or department_names(active).get(name.casefold())
+            previous = connection.execute(text("SELECT * FROM ftp_catalog_folder WHERE path=:path"),
+                                          {"path": path}).mappings().one_or_none()
+            job_id, _ = _write_folder(connection, Folder(path, assigned, department is not None, []), previous)
+            audit(connection, auth.user_id, "ftp_folder_created", job_id or "folder",
+                  {"department_id": assigned}, target_type="ftp_catalog")
+            if job_id and details is not None:
+                values = details.model_dump()
+                for key in ("required_skills", "experience_tags"):
+                    labels = {}
+                    for value in values[key]:
+                        if label := value.strip():
+                            labels.setdefault(label.casefold(), label)
+                    values[key] = list(labels.values())
+                connection.execute(text("""
+                    UPDATE job SET jd=:jd,requirements=:requirements,required_skills=:required_skills,
+                        experience_tags=:experience_tags,planned_headcount=:planned_headcount,target_date=:target_date,
+                        recruitment_type=:recruitment_type,source_category=nullif(:source_category,''),updated_at=now()
+                    WHERE id=:id
+                """), {**values, "id": job_id})
+            if job_id:
+                bump_search(connection)
             source.mkdir(path)
             if department:
                 try:
@@ -330,14 +354,6 @@ def create_folder(parent, name, department, auth):
                     with suppress(Exception):
                         source.client.rmd(path)
                     raise
-            assigned = department or inherited or department_names(active).get(name.casefold())
-            previous = connection.execute(text("SELECT * FROM ftp_catalog_folder WHERE path=:path"),
-                                          {"path": path}).mappings().one_or_none()
-            job_id, _ = _write_folder(connection, Folder(path, assigned, department is not None, []), previous)
-            audit(connection, auth.user_id, "ftp_folder_created", job_id or "folder",
-                  {"department_id": assigned}, target_type="ftp_catalog")
-            if job_id:
-                bump_search(connection)
     return {"path": path, "job_id": job_id}
 
 

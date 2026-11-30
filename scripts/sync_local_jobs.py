@@ -1,143 +1,72 @@
-"""把本机导出的岗位清单（含 JD）同步到部署库，并使 FTP 目录挂回对应岗位。
-
-用法（在 api 容器内执行）：
-    python3 scripts/sync_local_jobs.py deploy/seed/jobs-20261127.json [--dry-run]
-
-行为：
-1. 以 department.name 匹配部署库部门；缺失的部门直接报错，不做静默创建。
-2. 按 title 匹配已有岗位：命中则更新全部 JD 字段与状态；未命中则新建。
-3. 删除部署库中多出且没有任何简历关联的岗位（本机不存在的样例数据），
-   有简历关联的多余岗位保留并打印告警，避免误伤业务数据。
-4. 把 ftp_catalog_folder 中同名目录的 job_id 指向新岗位（含全角/半角符号归一化）。
-5. 全部写入在一个事务里完成，任何异常整体回滚。
-"""
+"""按部门和岗位名更新已有岗位的资料。"""
+import argparse
 import json
-import re
-import sys
+from collections import defaultdict
+from pathlib import Path
+from unicodedata import normalize
 
 from sqlalchemy import text
 
 from app.core.db import owner_engine
-
-SLASH = str.maketrans({"/": "／", "｜": "|"})
-
-
-def normalize(title):
-    """岗位名归一化：全角斜杠与半角斜杠视为同一岗位。"""
-    return re.sub(r"\s+", "", (title or "")).replace("/", "／").casefold()
+from app.core.ftp_catalog import lock_catalog
+from app.core.recruitment import JobDetails
+from app.core.resume_pipeline import bump_search
 
 
-def main(path, dry_run=False):
-    jobs = json.load(open(path, encoding="utf-8"))
-    with owner_engine.begin() as cn:
-        departments = {row.name: row.id for row in cn.execute(text("SELECT id,name FROM department"))}
-        missing = sorted({job["department"] for job in jobs} - set(departments))
-        if missing:
-            raise SystemExit("部署库缺少部门：" + "、".join(missing))
+def title_key(title):
+    return "".join(normalize("NFKC", title).split()).casefold()
 
-        existing = cn.execute(text("SELECT id,title FROM job")).all()
-        by_title = {normalize(row.title): row.id for row in existing}
 
-        created, updated = [], []
-        for job in jobs:
-            payload = {
-                "title": job["title"],
-                "department_id": departments[job["department"]],
-                "jd": job.get("jd") or "",
-                "requirements": job.get("requirements") or "",
-                "required_skills": job.get("required_skills") or [],
-                "experience_tags": job.get("experience_tags") or [],
-                "recruitment_type": job.get("recruitment_type") or "social",
-                "planned_headcount": job.get("planned_headcount"),
-                "status": job.get("status") or "paused",
-            }
-            job_id = by_title.get(normalize(job["title"]))
-            if job_id:
-                sets = ",".join(f"{key}=:{key}" for key in payload if key != "title")
-                cn.execute(text(f"UPDATE job SET {sets},updated_at=now() WHERE id=:id"),
-                           {**payload, "id": job_id})
-                updated.append((job_id, job["title"]))
-            else:
-                keys = list(payload)
-                job_id = cn.execute(text(
-                    f"INSERT INTO job({','.join(keys)}) "
-                    f"VALUES({','.join(':' + key for key in keys)}) RETURNING id"
-                ), payload).scalar_one()
-                created.append((job_id, job["title"]))
-                by_title[normalize(job["title"])] = job_id
+def update_jobs(connection, records):
+    if not lock_catalog(connection):
+        raise ValueError("FTP 目录正在同步，请稍后重试")
+    existing = defaultdict(list)
+    for row in connection.execute(text("""
+        SELECT j.id,j.title,d.name AS department FROM job j
+        JOIN department d ON d.id=j.department_id WHERE NOT j.hidden AND d.status='active'
+        ORDER BY j.id FOR UPDATE OF j
+    """)):
+        existing[(row.department, title_key(row.title))].append(row.id)
+    seen = set()
+    updated = missing = 0
+    for job in records:
+        key = (job["department"], title_key(job["title"]))
+        if key in seen or len(existing[key]) > 1:
+            raise ValueError("岗位清单或数据库含有重复的部门和岗位组合")
+        seen.add(key)
+        if not existing[key]:
+            missing += 1
+            continue
+        values = JobDetails.model_validate(job).model_dump(exclude_unset=True)
+        if not values:
+            continue
+        assignments = ",".join(f"{field}=:{field}" for field in values)
+        connection.execute(text(f"UPDATE job SET {assignments},updated_at=now() WHERE id=:id"),
+                           {**values, "id": existing[key][0]})
+        updated += 1
+    if updated:
+        bump_search(connection)
+    return updated, missing
 
-            rounds = job.get("rounds") or []
-            if rounds:
-                cn.execute(text("DELETE FROM job_interview_round WHERE job_id=:id"), {"id": job_id})
-                for position, name in enumerate(rounds, start=1):
-                    cn.execute(text(
-                        "INSERT INTO job_interview_round(job_id,name,position) VALUES(:id,:name,:position)"
-                    ), {"id": job_id, "name": name, "position": position})
 
-        keep = {job_id for job_id, _ in created} | {job_id for job_id, _ in updated}
-        extras = cn.execute(text("""
-            SELECT j.id,j.title,count(a.id) AS resumes
-            FROM job j LEFT JOIN application a ON a.job_id=j.id AND a.deleted_at IS NULL
-            WHERE j.id<>ALL(CAST(:keep AS bigint[]))
-            GROUP BY j.id,j.title ORDER BY j.id
-        """), {"keep": list(keep)}).all()
-        removed, kept = [], []
-        for row in extras:
-            if row.resumes:
-                kept.append((row.id, row.title, row.resumes))
-                continue
-            cn.execute(text("DELETE FROM job_interview_round WHERE job_id=:id"), {"id": row.id})
-            cn.execute(text("DELETE FROM job WHERE id=:id"), {"id": row.id})
-            removed.append((row.id, row.title))
-
-        # 目录表约束：挂岗位的目录必须有 department_id 且路径含斜杠。
-        job_department = {}
-        for job in jobs:
-            job_id = by_title.get(normalize(job["title"]))
-            if job_id:
-                job_department[job_id] = departments[job["department"]]
-
-        folders = cn.execute(text(
-            "UPDATE ftp_catalog_folder SET job_id=NULL WHERE job_id IS NOT NULL RETURNING path"
-        )).rowcount
-        linked, skipped = 0, []
-        for row in cn.execute(text("SELECT path FROM ftp_catalog_folder WHERE job_id IS NULL")).all():
-            title = row.path.split("/")[-1]
-            job_id = by_title.get(normalize(title))
-            if not job_id:
-                continue
-            if "/" not in row.path:
-                skipped.append((row.path, "根级目录不能挂岗位"))
-                continue
-            owner = cn.execute(text(
-                "SELECT department_id FROM job WHERE id=:job"
-            ), {"job": job_id}).scalar_one_or_none()
-            department = owner or job_department.get(job_id)
-            if department is None:
-                skipped.append((row.path, "岗位无部门"))
-                continue
-            cn.execute(text(
-                "UPDATE ftp_catalog_folder SET job_id=:job,department_id=:dep WHERE path=:path"
-            ), {"job": job_id, "dep": department, "path": row.path})
-            linked += 1
-
-        if dry_run:
-            cn.rollback()
-            print("[dry-run] 已回滚，未落库")
-
-    print(f"新建 {len(created)} / 更新 {len(updated)} / 删除空岗位 {len(removed)} / 目录重挂 {linked}")
-    for item in created:
-        print("  +", item[1])
-    for item in removed:
-        print("  -", item[1])
-    for job_id, title, resumes in kept:
-        print(f"  ! 保留（有 {resumes} 份简历关联）：{title}")
-    for path, reason in skipped:
-        print(f"  ? 跳过目录 {path}：{reason}")
-    if folders:
-        print(f"  已解除 {folders} 个目录的原岗位绑定后重新匹配")
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("path", type=Path, help="仓库之外的私有岗位资料 JSON")
+    parser.add_argument("--dry-run", action="store_true", help="预览匹配结果并回滚")
+    args = parser.parse_args()
+    records = json.loads(args.path.read_text(encoding="utf-8"))
+    if not isinstance(records, list) or not records:
+        parser.error("岗位资料应为非空 JSON 数组")
+    try:
+        with owner_engine.connect() as connection, connection.begin() as transaction:
+            updated, missing = update_jobs(connection, records)
+            if args.dry_run:
+                transaction.rollback()
+    except (KeyError, TypeError, ValueError):
+        parser.exit(1, "岗位资料格式、匹配或目录锁校验失败，整批已回滚。\n")
+    mode = "预览" if args.dry_run else "已保存"
+    print(f"{mode}：匹配并更新 {updated} 个岗位，未匹配 {missing} 个岗位")
 
 
 if __name__ == "__main__":
-    args = [item for item in sys.argv[1:] if not item.startswith("--")]
-    main(args[0], dry_run="--dry-run" in sys.argv[1:])
+    main()

@@ -225,7 +225,7 @@ async function saveJob() {
 }
 const createForm = reactive({
   jd:'', requirements:'', required_skills:[] as string[], experience_tags:[] as string[],
-  recruitment_type:'social', planned_headcount:null as number|null, target_date:'',
+  recruitment_type:'social', planned_headcount:null as number|null, target_date:'',source_category:'',
 })
 const incomplete = computed(()=>[
   !newName.value.trim() && '岗位名称', !newDepartment.value && '所属部门',
@@ -237,7 +237,7 @@ function openCreate(kind:'folder'|'job') {
   newDepartment.value=current.value?.departmentId
   createError.value=''
   Object.assign(createForm,{jd:'',requirements:'',required_skills:[],experience_tags:[],
-    recruitment_type:'social',planned_headcount:null,target_date:''})
+    recruitment_type:'social',planned_headcount:null,target_date:'',source_category:''})
   creating.value=kind
 }
 async function saveFolder() {
@@ -249,30 +249,14 @@ async function saveFolder() {
   creatingBusy.value=true
   createError.value=''
   try {
+    const details=isJob ? {...createForm, planned_headcount:createForm.planned_headcount || null,
+      target_date:createForm.target_date || null} : undefined
     const created=await createCatalogFolder(current.value?.folder?.path ?? '',newName.value.trim(),
-      isJob ? newDepartment.value ?? null : null)
-    const job=directory.value.items.find(row=>row.id===created.job_id)
-    // 目录建好后立刻写回 JD 等岗位资料；失败不影响新建，但要让用户看到原因。
-    let detailSaved=true
-    if (isJob && created.job_id) {
-      try {
-        await api.put('/hr/jobs/'+created.job_id,{
-          title:newName.value.trim(),department_id:newDepartment.value,
-          jd:createForm.jd,requirements:createForm.requirements,
-          required_skills:createForm.required_skills,experience_tags:createForm.experience_tags,
-          recruitment_type:createForm.recruitment_type,status:'paused',
-          planned_headcount:createForm.planned_headcount || null,target_date:createForm.target_date || null,
-        })
-      } catch (error) {
-        detailSaved=false
-        createError.value='岗位已创建，但 JD 资料未保存：'+(error as Error).message
-      }
-    }
-    if (!detailSaved) return
+      isJob ? newDepartment.value ?? null : null,details)
     creating.value=undefined
     await load()
     ElMessage.success(isJob ? '岗位已创建' : '文件夹已创建')
-    const fresh=directory.value.items.find(row=>row.id===created.job_id) ?? job
+    const fresh=directory.value.items.find(row=>row.id===created.job_id)
     if (fresh && isJob) openJob('edit',fresh)
   } catch (error) { createError.value=(error as Error).message }
   finally { creatingBusy.value=false }
@@ -545,7 +529,7 @@ function dateText(value:string) {
       :title="creating==='job'?'新建岗位':'新建文件夹'" append-to-body
       @update:model-value="value=>{ if (!value) creating=undefined }">
       <p v-if="creating==='job'" class="hire-muted create-hint">
-        岗位将建在当前目录下，填写完整 JD 后创建；保存失败可直接在编辑面板补齐。
+        岗位与填写的资料会一起保存到当前目录。
       </p>
       <form id="ftp-folder-editor" class="folder-editor" @submit.prevent="saveFolder">
         <label>{{ creating==='job'?'岗位名称':'文件夹名称' }}
@@ -571,6 +555,9 @@ function dateText(value:string) {
               <input v-model="createForm.target_date" type="date">
             </label>
           </div>
+          <label>岗位分类
+            <ElInput v-model="createForm.source_category" maxlength="60" placeholder="可留空"/>
+          </label>
           <label>岗位职责
             <ElInput v-model="createForm.jd" type="textarea" :rows="4" maxlength="4000"
               placeholder="填写日常职责、工作范围及目标"/>

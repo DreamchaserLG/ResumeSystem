@@ -35,6 +35,7 @@ export interface Application {
 }
 export interface Evidence {
   record_no: number; field_key: string; span_no: number; text: string
+  reading_order?: number; start_offset?: number
   locator: { page?: number; bbox?: number[]; docx_para?: number; docx_table?: number[] }
   extraction_method: string; ocr_confidence: number | null
 }
@@ -63,13 +64,16 @@ export const labels: Record<string, string> = {
   open: '招聘中', paused: '暂停', advance: '推进', reject: '不推进', hold: '暂缓',
   conflict: '字段冲突', low_confidence: '识别置信度低', not_found: '缺少证据',
   ambiguous_school: '学校别名歧义', ambiguous_skill: '技能别名歧义', pending_review: '待确认', unregistered: '未登记字段',
-  'profile.name': '姓名', 'profile.city': '城市', 'profile.summary': '个人简介',
+  'profile.name': '姓名', 'profile.city': '城市', 'profile.summary': '个人简介', 'profile.target_role': '求职意向',
   'work.company': '公司', 'work.title': '岗位', 'work.period': '工作时间', 'work.description': '工作描述',
   'education.school_raw': '学校', 'education.degree_level': '学历', 'education.major': '专业', 'education.period': '教育时间',
   'project.project_name': '项目', 'project.description': '项目描述', 'project.role': '项目角色', 'skill.name': '技能',
   bachelor: '本科', master: '硕士', phd: '博士', associate: '大专', high_school: '高中',
 }
 export const label = (key: string) => labels[key] || key
+export function targetRoleLabel(value?: string | null) {
+  return value?.split(/[｜|]/, 1)[0]?.trim() || ''
+}
 export const dateLabel = (time: string) => new Date(time).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })
 export function locationText(loc: Evidence['locator'] | null) {
   if (loc?.page) return '第 ' + loc.page + ' 页'
@@ -89,15 +93,25 @@ export interface ResumeCard {
   status: string; stage: Stage; workflow_version: number; parse_status: string; page_count: number; has_avatar: boolean; tags: ResumeTag[]; latest_note?: string | null; salary_midpoint?: number | null; recent_company?: string | null; current_company?: string | null
   talent_status_label?: string | null
   match_percent?: number | null
+  match_pending?: boolean
   match_score?: JobMatchScore | null
   match_skills?: { name:string; matched:boolean }[]
 }
-export interface ResumeCardPage { items: ResumeCard[]; total: number; page: number; size: number; school_filters: boolean; available_facets?: string[]; semantic_degraded?: boolean }
+export interface ResumeCardPage { items: ResumeCard[]; total: number; page: number; size: number; school_filters: boolean; available_facets?: string[]; semantic_degraded?: boolean; ability_degraded?: boolean }
+export interface ImportedResume { id: number; filename: string }
 
 
 export interface JobMatchScore {
-  total:number; semantic:number; structured:number; skill:number|null
-  semantic_weight:number; structured_weight:number; version:'evidence-v3'
+  total:number; semantic:number; structured:number; education:number; experience:number|null; skill:number|null
+  semantic_weight:number; structured_weight:number
+  semantic_by_family:Partial<Record<'work'|'project',number>>
+  structured_weights:Record<'education'|'experience'|'skill',number>
+  education_status:'meets_requirement'|'below_requirement'|'unverified'|'not_required'
+  education_gap:number|null
+  experience_status:'scored'|'unverified'|'not_required'
+  experience_months:number|null; required_experience_months:number|null
+  skill_status:'scored'|'inferred'|'not_required'
+  skill_coverage:number|null; skill_penalty:number; version:string; missing_required_skills:string[]
 }
 export type RetrievalSource = 'title'|'reference'|'jd'|'reviewed'|'pending'
 export type RetrievalStatus = 'ranked'|'evidence_outside_recall'|'no_evidence'|'unindexed'|'needs_review'|'outside_requirements'

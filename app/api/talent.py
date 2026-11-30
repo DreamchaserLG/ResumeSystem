@@ -10,7 +10,8 @@ from app.core.auth import AuthContext, require_recruitment_access
 from app.core.cards import CardQuery, cards
 from app.core.db import owner_engine, rls_session
 from app.core.extraction import masked
-from app.core.screening import _trusted
+from app.core.recruitment import rounds_for
+from app.core.screening import VISIBLE, _trusted
 from app.core.workflow import audit, fresh_departments
 
 router = APIRouter(prefix="/talent", tags=["talent pool"])
@@ -128,8 +129,25 @@ def search_talent(body: CardQuery, status: Status | None = None,
                   auth: AuthContext = Depends(require_recruitment_access)):
     if body.department_id is not None and auth.role != "super_admin":
         raise HTTPException(403, "部门筛选仅供超级管理员使用")
-    with rls_session(departments=auth.departments, user_id=auth.user_id) as session:
-        return cards(session, auth, body, talent_pool=True, talent_status=status)
+    with rls_session(departments=auth.departments, user_id=auth.user_id, repeatable_read=True) as session:
+        return cards(session, auth, body, card_matches=True, talent_pool=True, talent_status=status)
+
+
+def _interviews(session, talent_id):
+    return [dict(row) for row in session.execute(text("""
+        SELECT id,scheduled_at,note,created_at FROM talent_interview
+        WHERE talent_id=:id ORDER BY scheduled_at DESC
+    """), {"id":talent_id}).mappings()]
+
+
+def _followup_page(session, talent_id, before=None):
+    rows = session.execute(text(f"""
+        SELECT {FOLLOWUP_FIELDS} FROM talent_followup
+        WHERE talent_id=:id AND deleted_at IS NULL
+          AND (CAST(:before AS bigint) IS NULL OR id<:before)
+        ORDER BY id DESC LIMIT 51
+    """), {"id":talent_id,"before":before}).mappings().all()
+    return {"items":[dict(row) for row in rows[:50]],"next":rows[49]["id"] if len(rows)>50 else None}
 
 
 @router.get("/{talent_id}")
@@ -138,11 +156,26 @@ def talent_detail(talent_id: int, auth: AuthContext = Depends(require_recruitmen
         row = session.execute(text(CARD + " WHERE t.id=:id"), {"id":talent_id}).mappings().one_or_none()
         if row is None:
             raise HTTPException(404, "人才不存在")
-        interviews = session.execute(text("""
-            SELECT id,scheduled_at,note,created_at FROM talent_interview
-            WHERE talent_id=:id ORDER BY scheduled_at DESC
-        """), {"id":talent_id}).mappings().all()
-    return dict(row, interviews=[dict(record) for record in interviews])
+        return dict(row, interviews=_interviews(session, talent_id))
+
+
+@router.get("/{talent_id}/workspace")
+def talent_workspace(talent_id: int, auth: AuthContext = Depends(require_recruitment_access)):
+    with rls_session(departments=auth.departments, user_id=auth.user_id) as session:
+        row = session.execute(text(f"""
+            SELECT a.id,a.active_version_id AS version_id,a.job_id,d.mime_type
+            FROM talent t JOIN application a ON a.id=t.source_application_id
+            LEFT JOIN resume_version v ON v.id=a.active_version_id
+            LEFT JOIN resume_document d ON d.id=v.document_id
+            WHERE t.id=:id AND {VISIBLE}
+        """), {"id":talent_id,"deps":auth.departments}).mappings().one_or_none()
+        if row is None:
+            raise HTTPException(404, "人才不存在")
+        rounds = rounds_for(session, row["job_id"]) if row["job_id"] is not None else []
+        result = {"version_id":row["version_id"],"original_mime_type":row["mime_type"],"rounds":rounds,
+                  "interviews":_interviews(session, talent_id),"followups":_followup_page(session, talent_id)}
+        audit(session, auth.user_id, "view_resume_detail", row["id"], {"version_id":row["version_id"]})
+    return result
 
 
 class TalentIn(BaseModel):
@@ -223,13 +256,7 @@ def followups(talent_id: int, before: int | None = Query(default=None, gt=0),
               auth: AuthContext = Depends(require_recruitment_access)):
     with rls_session(departments=auth.departments, user_id=auth.user_id) as session:
         _ensure_visible(session, talent_id)
-        rows = session.execute(text(f"""
-            SELECT {FOLLOWUP_FIELDS} FROM talent_followup
-            WHERE talent_id=:id AND deleted_at IS NULL
-              AND (CAST(:before AS bigint) IS NULL OR id<:before)
-            ORDER BY id DESC LIMIT 51
-        """), {"id":talent_id,"before":before}).mappings().all()
-    return {"items":[dict(record) for record in rows[:50]],"next":rows[49]["id"] if len(rows)>50 else None}
+        return _followup_page(session, talent_id, before)
 
 
 @router.post("/{talent_id}/followups", status_code=201)
@@ -286,5 +313,6 @@ def schedule_interview(talent_id: int, body: InterviewIn, auth: AuthContext = De
         """), {"id":talent_id,"when":body.scheduled_at,
                "note":masked((body.note or "").strip()) or None,"actor":auth.user_id}).scalar_one()
         connection.execute(text("UPDATE talent SET updated_at=now() WHERE id=:id"), {"id":talent_id})
-        audit(connection, auth.user_id, "talent_interview", talent_id, {"interview_id":interview_id}, target_type="talent")
+        audit(connection, auth.user_id, "talent_interview", talent_id,
+              {"interview_id":interview_id,"scheduled_at":body.scheduled_at.isoformat()}, target_type="talent")
     return {"id":interview_id}

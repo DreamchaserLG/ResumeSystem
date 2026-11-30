@@ -13,6 +13,8 @@ import {
   PeopleOutline,
   GitNetworkOutline,
   GridOutline,
+  PersonAddOutline,
+  WalletOutline,
   ListOutline,
 } from '@vicons/ionicons5'
 import ProfileMenu from '@/components/ProfileMenu.vue'
@@ -56,8 +58,12 @@ const menuItems = computed(()=>[
   { label: '岗位管理', key: 'jobs', icon: BriefcaseOutline },
   { label: '简历管理', key: 'applications', icon: DocumentsOutline },
   { label: '人才管理', key: 'talent', icon: GitNetworkOutline },
-  ...(auth.isSuperAdmin ? [{label:'招聘看板',key:'recruitment-board',icon:GridOutline},
-    {label:'操作日志',key:'audit',icon:ListOutline}] : []),
+  ...(auth.isSuperAdmin ? [
+    {label:'入职人员',key:'hires',icon:PersonAddOutline},
+    {label:'招聘看板',key:'recruitment-board',icon:GridOutline},
+    {label:'招聘花费',key:'recruitment-costs',icon:WalletOutline},
+    {label:'操作日志',key:'audit',icon:ListOutline},
+  ] : []),
 ])
 const activeMenu = computed(() => route.name === 'job-candidates' ? 'jobs' : route.name === 'application-detail' ? 'applications' : route.name)
 /* 收起状态点侧边栏任意位置都展开，接近 GPT 的操作手感。 */

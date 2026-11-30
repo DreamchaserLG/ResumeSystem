@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { label, type ResumeCard } from '@/api/hr'
+import { label, targetRoleLabel, type ResumeCard } from '@/api/hr'
 
 const props = defineProps<{ row:ResumeCard; active:boolean; statusLabel:string; statusColor:string;
   appearance:'resume'|'talent' }>()
 const emit = defineEmits<{ select:[] }>()
 const name = computed(() => props.row.name || '申请 #'+props.row.id)
 const initial = computed(() => props.row.name?.trim().slice(0, 2) || '简历')
-const position = computed(() => props.row.job_id ? props.row.job_title : props.row.target_role || '来自简历库')
+const position = computed(() => props.row.job_id ? props.row.job_title : targetRoleLabel(props.row.target_role) || '来自简历库')
 const tags = computed(() => props.row.tags.filter(tag=>['degree','capability','language'].includes(tag.type)).slice(0,3))
 const score = computed(() => props.appearance === 'resume' ? props.row.match_percent : null)
 const parseStatus = computed(() => ['failed','parsed','parsing'].includes(props.row.parse_status) ? label(props.row.parse_status) : '')

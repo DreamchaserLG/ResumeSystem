@@ -3,7 +3,17 @@ import vue from '@vitejs/plugin-vue'
 import { fileURLToPath, URL } from 'node:url'
 
 export default defineConfig({
-  plugins: [vue()],
+  plugins: [
+    vue(),
+    {
+      name: 'release-revision',
+      apply: 'build',
+      generateBundle() {
+        const revision = process.env.RESUME_RELEASE_REVISION || 'development'
+        this.emitFile({ type:'asset', fileName:'release.json', source:JSON.stringify({revision}) })
+      },
+    },
+  ],
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),

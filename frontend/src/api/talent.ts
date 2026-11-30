@@ -1,5 +1,5 @@
 import { api } from './client'
-import type { ResumeCard, ResumeCardPage } from './hr'
+import type { Detail, ResumeCard, ResumeCardPage } from './hr'
 
 export interface TalentStatusOption { code: string; label: string; color: string }
 
@@ -27,6 +27,12 @@ export interface TalentInterview {
   id: number; scheduled_at: string; note: string | null; created_at: string
 }
 
+export interface TalentWorkspace extends Pick<Detail,'rounds'|'original_mime_type'> {
+  version_id: number | null
+  interviews: TalentInterview[]
+  followups: { items: TalentFollowup[]; next: number | null }
+}
+
 export const talentStatusOptions = () => api.get<{ items: TalentStatusOption[] }>('/talent/status-options').then(r => r.items)
 
 export const listTalent = (params: { status?: string; capability?: string; departmentId?: number; query?: string; offset?: number; limit?: number } = {}) => {
@@ -42,6 +48,7 @@ export const listTalent = (params: { status?: string; capability?: string; depar
 }
 
 export const talentDetail = (id: number) => api.get<TalentCard & { interviews: TalentInterview[] }>(`/talent/${id}`)
+export const talentWorkspace = (id: number) => api.get<TalentWorkspace>(`/talent/${id}/workspace`)
 export const searchTalent = (body: object, status?: string) =>
   api.post<TalentSearchPage>('/talent/search' + (status ? '?status=' + encodeURIComponent(status) : ''), body)
 

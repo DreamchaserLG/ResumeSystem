@@ -4,8 +4,9 @@ import { useRoute, useRouter } from 'vue-router'
 import { ArrowBackOutline, DocumentTextOutline } from '@vicons/ionicons5'
 import { ElButton, ElDialog, ElPagination, ElSelect, ElOption, ElTag, ElTooltip } from 'element-plus'
 import { api } from '@/api/client'
-import { jobStatusLabel, label, locationText, schoolTagLabels, type JobCandidatePage,
+import { jobStatusLabel, label, locationText, schoolTagLabels, targetRoleLabel, type JobCandidatePage,
   type JobEvidenceReport, type JobEvidenceSource, type ResumeCard } from '@/api/hr'
+import JobMatchDetails from '@/components/JobMatchDetails.vue'
 import JobPostingDetails from '@/components/JobPostingDetails.vue'
 import ResumeBook from '@/components/ResumeBook.vue'
 
@@ -95,17 +96,21 @@ const previewPage=ref(1)
 let reportSequence=0
 
 const retrievalLabels = {
-  ranked:'有原文线索', evidence_outside_recall:'有原文线索', no_evidence:'暂无相关证据', unindexed:'等待向量索引',
+  ranked:'已匹配', evidence_outside_recall:'已匹配',
+  no_evidence:'暂无符合项', unindexed:'待评分',
   needs_review:'暂无匹配度', outside_requirements:'暂无匹配度',
 }
 const statusLabels = {
-  related:'相关线索', supported:'有证据',
+  related:'相关', supported:'符合', not_met:'未达要求',
 }
 const evidenceKinds:Record<string,string> = {
   work:'工作经历', internship:'实习经历', project:'项目经历', campus_project:'校园项目',skill:'技能原文',
 }
-const methodLabels = {keyword:'原文词项', vector:'向量语义', structured:'结构化证据'}
 const formatPoints=(value:number)=>value.toLocaleString('zh-CN',{maximumFractionDigits:2,minimumFractionDigits:2})
+const matchedSkills=computed(() => (report.value?.requirements ?? [])
+  .filter(item => item.kind==='skill' && item.status==='supported')
+  .sort((a,b) => Number(b.mandatory) - Number(a.mandatory))
+  .map(item => item.text))
 const blockIds=computed(()=>new Set(report.value?.evidence_blocks.map(block=>block.record_no)))
 function showBlock(recordNo:number) {
   const element=document.getElementById('job-evidence-'+recordNo)
@@ -119,7 +124,7 @@ const reportGroups=computed(()=>[
   {label:'岗位职责',kinds:['duty','role']},
   {label:'必备与加分技能',kinds:['skill']},
   {label:'任职要求',kinds:['qualification','qualification_check']},
-  {label:'学历与年限',kinds:['degree','months']},
+  {label:'学历、年限与资格门槛',kinds:['degree','months']},
 ].map(group=>({...group,items:report.value?.requirements.filter(item=>group.kinds.includes(item.kind)) || []}))
   .filter(group=>group.items.length))
 
@@ -207,52 +212,44 @@ onBeforeUnmount(()=>{requestSequence++;reportSequence++;releaseAvatars()})
                     <button type="button" class="candidate-name" @click.stop="openProfile(row.id)">{{ row.name || '申请 #'+row.id }}</button>
                     <span v-if="degreeLine(row.tags)" class="degree-inline">{{ degreeLine(row.tags) }}</span>
                   </div>
-                  <small>{{ [row.target_role || row.job_title, experienceText(row.tags)].filter(Boolean).join(' · ') || '—' }}</small>
+                  <small>{{ [targetRoleLabel(row.target_role) || row.job_title, experienceText(row.tags)].filter(Boolean).join(' · ') || '—' }}</small>
                 </div>
               </div>
               <div class="candidate-progress">
                 <template v-if="row.match_score">
                   <strong class="candidate-score">{{ formatPoints(row.match_score.total) }}<span>%</span></strong>
+                  <small v-if="row.match_score.missing_required_skills.length">缺失必备技能 {{ row.match_score.missing_required_skills.length }} 项</small>
                 </template>
                 <span v-else-if="row.retrieval_status">{{ retrievalLabels[row.retrieval_status] }}</span>
-                <span v-else class="progress-empty">暂无匹配度</span>
+                <span v-else class="progress-empty">待评分</span>
               </div>
             </article>
           </div>
           <p v-else class="hire-empty">{{ loading ? '正在加载…' : pool==='linked' ? '该岗位暂未关联简历' : '该部门暂无待关联简历' }}</p>
           <footer class="candidate-job-pagination"><span>每页</span><ElSelect v-model="size" size="small" aria-label="每页候选人数"><ElOption v-for="option in [10,20,30,50]" :key="option" :label="option+' 条'" :value="option"/></ElSelect><ElPagination v-model:current-page="page" :page-size="size" :total="data.total" :pager-count="5" layout="total, prev, pager, next"/></footer>
         </section>
-        <aside v-if="reportVisible && selected" class="hire-surface explain-report" aria-label="可解释匹配报告">
+        <aside v-if="reportVisible && selected" class="hire-surface explain-report" aria-label="岗位匹配详情">
           <header class="report-title">
-            <div><span class="report-eyebrow">可解释匹配报告</span><h2>{{ profileName }}</h2></div>
+            <div><span class="report-eyebrow">岗位匹配详情</span><h2>{{ profileName }}</h2></div>
             <span v-if="report?.status" class="report-status">{{ retrievalLabels[report.status] }}</span>
           </header>
           <div class="report-scroll" :aria-busy="reportLoading">
             <p v-if="reportError" class="hire-error" role="alert">{{ reportError }} <ElButton text @click="loadReport">重试</ElButton></p>
-            <p v-else-if="reportLoading" class="hire-muted" role="status">正在查找原文证据…</p>
+            <p v-else-if="reportLoading" class="hire-muted" role="status">正在加载匹配详情…</p>
             <template v-else-if="report">
-              <section v-if="report.score" class="match-summary" aria-label="匹配得分">
-                <div class="match-total"><span>岗位匹配度</span><strong>{{ formatPoints(report.score.total) }}%</strong></div>
-                <dl>
-                  <div><dt>经历匹配 · 权重 {{ report.score.semantic_weight*100 }}%</dt><dd>{{ formatPoints(report.score.semantic) }}</dd></div>
-                  <div><dt>条件匹配 · 权重 {{ report.score.structured_weight*100 }}%</dt><dd>{{ formatPoints(report.score.structured) }}</dd></div>
-                </dl>
-              </section>
-              <p v-if="!report.requirements.length" class="hire-muted">当前暂无可核对的岗位证据。</p>
+              <JobMatchDetails v-if="report.score" :score="report.score" :matched-skills="matchedSkills"/>
+              <p v-if="!report.requirements.length" class="hire-muted">当前暂无可核对的岗位要求。</p>
               <section v-for="group in reportGroups" :key="group.label" class="evidence-group">
                 <h3>{{ group.label }}</h3>
                 <article v-for="item in group.items" :key="item.id" class="evidence-item">
                   <div class="evidence-heading">
                     <p>{{ item.text }}</p>
-                    <ElTag v-if="item.status==='supported' || item.status==='related'" size="small" effect="plain" :type="item.status==='supported'?'success':'primary'">
+                    <ElTag v-if="item.status==='related' || item.status==='supported' || item.status==='not_met'" size="small" effect="plain" :type="item.status==='supported'?'success':item.status==='not_met'?'danger':item.status==='related'?'primary':'info'">
                       {{ statusLabels[item.status] }}
                     </ElTag>
                   </div>
-                  <div class="evidence-meta">
-                    <small v-if="item.method">{{ methodLabels[item.method] }}<template v-if="item.evidence_kind"> · {{ evidenceKinds[item.evidence_kind] }}</template><template v-if="item.matched_skill"> · {{ item.matched_skill }}</template></small>
-                    <small v-if="item.points!=null">{{ formatPoints(item.points) }} / 100</small>
-                    <button v-if="item.record_no!==null && blockIds.has(item.record_no)" type="button"
-                      class="evidence-jump" @click="showBlock(item.record_no)">查看完整经历</button>
+                  <div v-if="item.record_no!==null && blockIds.has(item.record_no)" class="evidence-meta">
+                    <button type="button" class="evidence-jump" @click="showBlock(item.record_no)">查看完整经历</button>
                   </div>
                 </article>
               </section>
@@ -274,7 +271,7 @@ onBeforeUnmount(()=>{requestSequence++;reportSequence++;releaseAvatars()})
           </div>
         </aside>
       </section>
-      <ElDialog v-model="previewVisible" title="证据原文" width="min(840px, 96vw)" destroy-on-close>
+      <ElDialog v-model="previewVisible" title="简历原文" width="min(840px, 96vw)" destroy-on-close>
         <ResumeBook v-if="selected && previewVisible" class="evidence-preview" :resume="selected" :initial-page="previewPage" embedded/>
       </ElDialog>
     </template>
@@ -335,12 +332,6 @@ onBeforeUnmount(()=>{requestSequence++;reportSequence++;releaseAvatars()})
 .candidate-pools button[aria-pressed=true] { background:var(--hire-soft);border-color:var(--hire-accent); }
 .candidate-score { color:var(--hire-accent-dark);font-size:18px;font-variant-numeric:tabular-nums; }
 .candidate-score span { margin-left:2px;font-size:12px; }
-.match-summary { margin-bottom:12px;padding:10px 12px;border:1px solid var(--hire-line);border-radius:8px;background:var(--hire-soft); }
-.match-summary p { margin:5px 0 0;color:var(--hire-muted);font-size:12px; }
-.match-total,.match-summary dl>div { display:flex;justify-content:space-between;align-items:baseline;gap:8px; }
-.match-total strong { color:var(--hire-accent-dark);font-size:24px;font-variant-numeric:tabular-nums; }
-.match-summary dl { margin:4px 0;font-size:12px; }
-.match-summary dd { margin:0;font-weight:650; }
 .evidence-meta { display:flex;align-items:center;gap:8px;flex-wrap:wrap; }
 .evidence-jump { margin-left:auto;font-size:11px; }
 .evidence-block { scroll-margin:8px; }

@@ -240,7 +240,7 @@ def _rank(session, auth, inputs, policy, groups):
 
 def read_evidence(session, version, policy, record=None):
     return [dict(row) for row in session.execute(text("""
-        SELECT DISTINCT e.record_no,e.field_key,e.span_no,s.locator,s.extraction_method,s.ocr_confidence,
+        SELECT DISTINCT e.record_no,e.field_key,e.span_no,s.reading_order,e.start_offset,s.locator,s.extraction_method,s.ocr_confidence,
             CASE WHEN e.start_offset IS NOT NULL AND e.end_offset <= char_length(s.raw_text)
                  THEN substr(s.raw_text,e.start_offset+1,e.end_offset-e.start_offset) END AS text
         FROM resume_evidence_link e JOIN resume_source_span s USING(version_id,span_no)
@@ -249,7 +249,7 @@ def read_evidence(session, version, policy, record=None):
         WHERE e.version_id=:v AND NOT s.is_sensitive AND s.span_kind<>'photo'
           AND (CAST(:r AS integer) IS NULL OR e.record_no=:r)
           AND e.start_offset >= 0 AND e.end_offset > e.start_offset
-        ORDER BY e.record_no,e.span_no,e.field_key
+        ORDER BY e.record_no,s.reading_order,e.span_no,e.start_offset,e.field_key
     """), {"p": policy, "v": version, "r": record}).mappings() if row["text"] and "█" not in row["text"]]
 
 

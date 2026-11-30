@@ -1,6 +1,8 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 
+const emptyRecruitmentView = () => import('@/views/EmptyRecruitmentView.vue')
+
 const router = createRouter({
   history: createWebHistory(),
   routes: [
@@ -18,8 +20,11 @@ const router = createRouter({
           meta: { title:'简历管理' } },
         { path: 'talent', name: 'talent', component: () => import('@/views/TalentPoolView.vue'),
           meta: { title:'人才管理' } },
+        { path:'hires', name:'hires', component:emptyRecruitmentView, meta:{title:'入职人员',role:'super_admin'} },
         { path:'recruitment-board', name:'recruitment-board', component:() => import('@/views/RecruitmentDashboardView.vue'),
           meta:{ title:'招聘看板', role:'super_admin' } },
+        { path:'recruitment-costs', name:'recruitment-costs', component:emptyRecruitmentView,
+          meta:{title:'招聘花费',role:'super_admin'} },
         { path: 'analysis', name: 'analysis', redirect: { name:'jobs' } },
         { path: 'applications/:id', name: 'application-detail', redirect: to => ({
           name:'applications', query:{ ...to.query, candidate:String(to.params.id) },

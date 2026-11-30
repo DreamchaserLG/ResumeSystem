@@ -6,14 +6,17 @@ import { ElButton, ElDropdown, ElDropdownMenu, ElDropdownItem, ElPagination, ElT
 import { api } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
 import { readResumeView, saveResumeView } from '@/api/session'
-import { dateLabel, label, locationText, schoolTagLabels, type Detail, type Job, type ResumeCard, type ResumeCardPage, type Options } from '@/api/hr'
+import { dateLabel, label, locationText, schoolTagLabels, targetRoleLabel, type Detail, type ImportedResume, type Job, type ResumeCard, type ResumeCardPage, type Options } from '@/api/hr'
 import { jobDirectory } from '@/api/recruiting'
 import { addTalent, talentStatusOptions, type TalentStatusOption } from '@/api/talent'
 import ResumeBook from '@/components/ResumeBook.vue'
 import ResumeBatchImport from '@/components/ResumeBatchImport.vue'
 import CandidateFilterMenu from '@/components/CandidateFilterMenu.vue'
 import CandidateListCard from '@/components/CandidateListCard.vue'
+import JobMatchDetails from '@/components/JobMatchDetails.vue'
+import ResumeHistory from '@/components/ResumeHistory.vue'
 import { filterSearchBody, type FilterSelection } from '@/components/ResumeFilters.vue'
+import { formatResumeText, resumeExperiences } from '@/resumeDisplay'
 
 const route=useRoute(), router=useRouter()
 const auth=useAuthStore()
@@ -37,6 +40,7 @@ const directoryDepartments=ref<{id:number;name:string}[]>([])
 const jobs=ref<Job[]>([])
 const singleImportOpen=ref(false)
 const batchImportOpen=ref(false)
+const latestBatch=ref<{job:number;resumes:ImportedResume[]}>()
 const searchQuery=ref('')
 const list=ref<ResumeCard[]>([])
 const current=ref<ResumeCard>()
@@ -47,7 +51,8 @@ const total=ref(0)
 const available=ref<string[]>([])
 const filters=ref<FilterSelection>({
   degree:restored?.filters.degree, school:restored?.filters.school, domain:restored?.filters.domain,
-  capability:restored?.filters.capability, salaryRange:restored?.filters.salaryRange,
+  gender:restored?.filters.gender, abilityQuery:restored?.filters.abilityQuery,
+  salaryRange:restored?.filters.salaryRange,
   jobs:restored?.filters.jobs,
   experienceRange:restored?.filters.experienceRange,
   department:auth.isSuperAdmin ? incomingDepartment.value ?? restored?.filters.department : undefined,
@@ -56,30 +61,24 @@ const statuses=ref<TalentStatusOption[]>([])
 const listLoading=ref(false), detailLoading=ref(false)
 const error=ref(''), detailError=ref('')
 const semanticDegraded=ref(false)
+const abilityDegraded=ref(false)
 const tab=ref<ResumeTab>(restored?.tab || 'overview')
 const talentAdding=ref(false)
 const evidenceGroups=computed(()=>{
   const result = new Map<string,Detail['evidence']>()
   for(const entry of details.value?.evidence || []) {
     const key=entry.field_key.split('.')[0]
-    if(key==='project') continue
+    if(key==='project' || key==='work' || entry.field_key==='profile.summary') continue
     const group=result.get(key) || []
-    if(group.length<18) group.push(entry)
+    group.push(entry)
     result.set(key,group)
   }
   return [...result.entries()]
 })
-const projectGroups=computed(()=>{
-  const projects=new Map<number, {header:Detail['evidence']; description:string[]}>()
-  for(const entry of details.value?.evidence || []) {
-    if(!entry.field_key.startsWith('project.')) continue
-    let project=projects.get(entry.record_no)
-    if(!project){project={header:[],description:[]};projects.set(entry.record_no,project)}
-    if(entry.field_key==='project.description') project.description.push(entry.text)
-    else project.header.push(entry)
-  }
-  return [...projects.entries()]
-})
+const experienceSections=computed(()=>[
+  {title:'工作经历', records:resumeExperiences(details.value?.evidence ?? [],'work')},
+  {title:'项目经历', records:resumeExperiences(details.value?.evidence ?? [],'project')},
+].filter(section=>section.records.length))
 const groupNames:Record<string,string>={profile:'基本信息',work:'工作经历',education:'教育背景',project:'项目经历',skill:'技能',contact:'联系方式'}
 const candidateOverview=computed(()=>{
   const row=current.value
@@ -91,15 +90,10 @@ const candidateOverview=computed(()=>{
   const education=schools.find(item=>item.degree===highest) ?? schools[0]
   const skills=[...new Set(evidence.filter(item=>item.field_key==='skill.name')
     .map(item=>item.text.trim()).filter(Boolean))]
-  const companies=[...new Set(evidence.filter(item=>item.field_key==='work.company')
-    .map(item=>item.text.trim()).filter(Boolean))]
-  const projects=[...new Set(evidence.filter(item=>item.field_key==='project.project_name')
-    .map(item=>item.text.trim()).filter(Boolean))]
   return {
     education,degree:highest?label(highest):'',major:education&&valueFor('education.major',education.record_no),
-    role:row.target_role, summary:valueFor('profile.summary'),
-    companies,projects,
-    tags:row.tags.filter(item=>['language','capability','domain'].includes(item.type)),skills:skills.slice(0,12),
+    role:targetRoleLabel(row.target_role), summary:formatResumeText(evidence.filter(item=>item.field_key==='profile.summary')),
+    tags:row.tags.filter(item=>['language','capability','domain'].includes(item.type)),skills,
   }
 })
 const bounded=(value:number|undefined,min:number,max:number,fallback:number)=>Math.min(max,Math.max(min,value ?? fallback))
@@ -132,7 +126,12 @@ const menuFilters=computed(()=>{
 })
 const displayName=(row:ResumeCard)=>row.name || '申请 #'+row.id
 const genderLabels:Record<string,string>={male:'男',female:'女',other:'非二元'}
-const currentMatchHits=computed(()=>current.value?.match_skills?.filter(skill=>skill.matched).length ?? 0)
+const matchedSkills=computed(()=>current.value?.match_skills?.filter(skill=>skill.matched).map(skill=>skill.name) ?? [])
+const visibleCandidates=computed(()=>{
+  const selected=current.value
+  return selected && selected.id===incomingCandidate.value && !searchQuery.value && !list.value.some(item=>item.id===selected.id)
+    ? [selected,...list.value] : list.value
+})
 const preferredImportJob=computed(()=>incomingJob.value ??
   (menuFilters.value.jobs?.length===1 ? positive(menuFilters.value.jobs[0]) : undefined))
 
@@ -179,7 +178,7 @@ function resetCurrent() {
 async function load(preferred?:number, bringForward?:boolean) {
   const sequence=++listVersion
   if(refreshTimer) clearTimeout(refreshTimer)
-  listLoading.value=true;error.value='';semanticDegraded.value=false
+  listLoading.value=true;error.value='';semanticDegraded.value=false;abilityDegraded.value=false
   try {
     const records=await api.post<ResumeCardPage>('/hr/resume-cards/search',{
       ...filterSearchBody(filters.value),page:page.value,size:size.value,job_id:incomingJob.value,sort:'relevance',
@@ -190,6 +189,7 @@ async function load(preferred?:number, bringForward?:boolean) {
     list.value=records.items
     total.value=records.total
     semanticDegraded.value=Boolean(records.semantic_degraded)
+    abilityDegraded.value=Boolean(records.ability_degraded)
     available.value=records.available_facets || []
     const maxPage=Math.max(1,Math.ceil(records.total/size.value))
     if(page.value>maxPage){page.value=maxPage;return}
@@ -215,8 +215,16 @@ function refreshFilters() {
   if(page.value!==1) page.value=1
   else void load()
 }
-function resumeImported(_job:number,id:number) {
-  void load(id)
+function openImportedResume(job:number,id:number) {
+  tab.value='overview'
+  if(incomingJob.value===job && incomingCandidate.value===id) void load(id,true)
+  else void router.push({name:'applications',query:{job:String(job),candidate:String(id)}})
+}
+function recordBatch(job:number,resumes:ImportedResume[]) {
+  latestBatch.value={job,resumes}
+}
+function openBatchResume(id:number) {
+  if(latestBatch.value) openImportedResume(latestBatch.value.job,id)
 }
 function searchCandidates(query:string) {
   searchQuery.value=query
@@ -239,7 +247,9 @@ async function applyFilters(values:FilterSelection) {
 let ignoredRoute=false
 watch([incomingJob,incomingCandidate,incomingDepartment],([,candidate,department])=>{
   if(ignoredRoute) return
-  filters.value={...filters.value,department,jobs:undefined}
+  filters.value={department}
+  searchQuery.value=''
+  if(candidate && candidate!==current.value?.id) resetCurrent()
   if(page.value!==1) page.value=1
   else void load(candidate)
 })
@@ -253,7 +263,7 @@ watch([page,filters,tab,()=>current.value?.id,mobileDetails,listWidth,detailWidt
     viewportWidth:window.innerWidth} satisfies SavedView))
 },{deep:true,flush:'post'})
 onMounted(()=>{
-  void load(restored?.candidate,restored?.mobileDetails)
+  void load(incomingCandidate.value ?? restored?.candidate,restored?.mobileDetails)
   api.get<Options>('/hr/options').then(result=>{
     directoryDepartments.value=result.departments
   }).catch(cause=>{error.value=(cause as Error).message})
@@ -354,10 +364,17 @@ function tagValue(tag:ResumeCard['tags'][number]) {
         <ElButton :icon="RefreshOutline" :loading="listLoading" @click="load()">刷新简历</ElButton>
         <ElButton :icon="CloudUploadOutline" @click="singleImportOpen=true">单份导入</ElButton>
         <ElButton type="primary" :icon="FolderOpenOutline" @click="batchImportOpen=true">批量导入</ElButton>
+        <ElDropdown v-if="latestBatch?.resumes.length" trigger="click" @command="openBatchResume">
+          <ElButton>最近导入 {{ latestBatch.resumes.length }} 份</ElButton>
+          <template #dropdown><ElDropdownMenu>
+            <ElDropdownItem v-for="item in latestBatch.resumes" :key="item.id" :command="item.id">{{ item.filename }}</ElDropdownItem>
+          </ElDropdownMenu></template>
+        </ElDropdown>
       </div>
     </header>
     <p v-if="error" class="hire-error candidate-error" role="alert">{{ error }} <button class="hire-inline-button" @click="load()">重试</button></p>
     <p v-else-if="semanticDegraded" class="hire-error candidate-error" role="status">向量搜索暂不可用，当前为关键词结果。 <button class="hire-inline-button" @click="load()">重试</button></p>
+    <p v-else-if="abilityDegraded" class="hire-error candidate-error" role="status">部分简历暂按文本相关度匹配。 <button class="hire-inline-button" @click="load()">刷新</button></p>
 
     <div ref="candidateWorkspace" class="candidate-workspace hire-surface" :style="{'--candidate-width':listWidth+'px'}"
       :class="{ 'mobile-details':mobileDetails && current }">
@@ -372,10 +389,10 @@ function tagValue(tag:ResumeCard['tags'][number]) {
             :departments="auth.isSuperAdmin ? directoryDepartments : []" @apply="applyFilters" @search="searchCandidates"/>
         </header>
           <div ref="candidateScroll" class="candidate-list" :aria-busy="listLoading">
-            <CandidateListCard v-for="row in list" :key="row.id" :row="row" :active="current?.id===row.id"
+            <CandidateListCard v-for="row in visibleCandidates" :key="row.id" :row="row" :active="current?.id===row.id"
               appearance="resume" :status-label="followupStatus(row).label" :status-color="followupStatus(row).color"
               @select="tab='overview';pick(row)"/>
-            <p v-if="!list.length" class="hire-empty">{{ listLoading?'正在加载简历…':'没有符合条件的候选人' }}</p>
+            <p v-if="!visibleCandidates.length" class="hire-empty">{{ listLoading?'正在加载简历…':'没有符合条件的候选人' }}</p>
           </div>
           <footer class="candidate-pagination"><span>{{ total }} 份</span><ElPagination v-model:current-page="page" :page-size="size" :total="total" layout="prev, pager, next" :pager-count="3" small/></footer>
       </aside>
@@ -415,25 +432,9 @@ function tagValue(tag:ResumeCard['tags'][number]) {
               <div class="candidate-context-scroll">
                 <p v-if="detailError" class="hire-error" role="alert">{{ detailError }}</p>
               <template v-if="tab==='overview' || tab==='resume'">
-                <section class="candidate-match" aria-labelledby="candidate-match-title">
-                  <div class="match-heading"><h3 id="candidate-match-title">岗位匹配度</h3>
-                    <strong v-if="current.match_percent!=null">{{ current.match_percent.toFixed(2) }}%</strong>
-                  </div>
-                  <p v-if="current.match_score" class="match-caption">
-                    {{ current.job_title }} · 经历 {{ current.match_score.semantic.toFixed(2) }} 分 · 条件 {{ current.match_score.structured.toFixed(2) }} 分
-                  </p>
-                  <p v-if="current.match_skills?.length" class="match-caption">
-                    {{ currentMatchHits }} / {{ current.match_skills.length }} 项技能有简历证据
-                  </p>
-                  <table v-if="current.match_skills?.length" class="match-table">
-                    <thead><tr><th scope="col">岗位技能要求</th><th scope="col">核对结果</th></tr></thead>
-                    <tbody><tr v-for="skill in current.match_skills" :key="skill.name">
-                      <th scope="row">{{ skill.name }}</th>
-                      <td><span v-if="skill.matched" class="match-met">有证据</span><template v-else>—</template></td>
-                    </tr></tbody>
-                  </table>
-                  <p v-if="current.match_percent==null" class="match-caption">{{ !current.job_id ? '关联岗位后显示匹配结果。' : !current.version_id ? '简历解析完成后显示匹配结果。' : '待岗位索引或筛选条件就绪后显示匹配结果。' }}</p>
-                </section>
+                <JobMatchDetails :score="current.match_score" :percent="current.match_percent" :matched-skills="matchedSkills">
+                  <p v-if="current.match_percent==null" class="match-caption">{{ !current.job_id ? '关联岗位后显示匹配结果。' : !current.version_id ? '简历解析完成后显示匹配结果。' : '匹配结果待生成。' }}</p>
+                </JobMatchDetails>
                 <section v-if="candidateOverview" class="candidate-info" aria-label="基本信息">
                   <h3>基本信息</h3>
                   <dl class="candidate-summary">
@@ -450,14 +451,11 @@ function tagValue(tag:ResumeCard['tags'][number]) {
                     <div v-if="current.address"><dt>地址</dt><dd>{{ current.address }}</dd></div>
                   </dl>
                   <div v-if="candidateOverview.summary" class="candidate-extra">
-                    <h4>个人简介</h4><p>{{ candidateOverview.summary }}</p>
+                    <h4>个人简介</h4><p class="profile-summary-text">{{ candidateOverview.summary }}</p>
                   </div>
-                  <div v-if="candidateOverview.companies.length || candidateOverview.projects.length || candidateOverview.tags.length || candidateOverview.skills.length" class="candidate-extra">
+                  <div v-if="experienceSections.length || candidateOverview.tags.length || candidateOverview.skills.length" class="candidate-extra">
                     <h4>经历与技能</h4>
-                    <div v-if="candidateOverview.companies.length || candidateOverview.projects.length" class="profile-history">
-                      <p v-for="company in candidateOverview.companies" :key="'c-'+company"><i></i>{{ company }}</p>
-                      <p v-for="project in candidateOverview.projects" :key="'p-'+project"><i></i>{{ project }}</p>
-                    </div>
+                    <ResumeHistory :sections="experienceSections"/>
                     <div v-if="candidateOverview.tags.length" class="profile-evidence-tags">
                       <ElTag v-for="item in candidateOverview.tags" :key="item.id" size="small" effect="light">{{ tagValue(item) }}</ElTag>
                     </div>
@@ -469,22 +467,16 @@ function tagValue(tag:ResumeCard['tags'][number]) {
               </template>
           <section v-else-if="tab==='fields'" class="candidate-fields">
             <p v-if="detailLoading" class="hire-muted">正在载入结构化字段…</p>
-            <p v-else-if="!evidenceGroups.length && !projectGroups.length" class="hire-empty">暂无可展示的结构化字段。</p>
+            <p v-else-if="!evidenceGroups.length && !experienceSections.length && !candidateOverview?.summary" class="hire-empty">暂无可展示的结构化字段。</p>
             <section v-for="[key,fields] in evidenceGroups" :key="key"><h3>{{ groupNames[key] || key }}</h3>
               <dl><div v-for="entry in fields" :key="entry.field_key+':'+entry.record_no+':'+entry.span_no">
-                <dt>{{ label(entry.field_key) }} <small>{{ locationText(entry.locator) }}</small></dt><dd>{{ entry.text }}</dd>
+                <dt>{{ label(entry.field_key) }} <small>{{ locationText(entry.locator) }}</small></dt><dd>{{ entry.field_key==='profile.target_role' ? targetRoleLabel(entry.text) : entry.text }}</dd>
               </div></dl>
             </section>
-            <section v-if="projectGroups.length" class="candidate-projects">
-              <h3>项目经历</h3>
-              <article v-for="[record,project] in projectGroups" :key="record">
-                <h4>{{ project.header.find(entry=>entry.field_key==='project.project_name')?.text || '项目' }}</h4>
-                <p v-if="project.header.some(entry=>entry.field_key!=='project.project_name')" class="project-meta">
-                  {{ project.header.filter(entry=>entry.field_key!=='project.project_name').map(entry=>entry.text).join(' · ') }}
-                </p>
-                <p v-if="project.description.length" class="project-description">{{ project.description.join('\n') }}</p>
-              </article>
+            <section v-if="candidateOverview?.summary">
+              <h3>个人简介</h3><p class="profile-summary-text">{{ candidateOverview.summary }}</p>
             </section>
+            <ResumeHistory :sections="experienceSections"/>
           </section>
               </div>
             </div>
@@ -501,9 +493,9 @@ function tagValue(tag:ResumeCard['tags'][number]) {
     </div>
 
     <ResumeBatchImport v-model="singleImportOpen" mode="single" :jobs="jobs" :preferred-job="preferredImportJob"
-      @imported="resumeImported" @updated="load()"/>
+      @select-resume="openImportedResume" @updated="load()"/>
     <ResumeBatchImport v-model="batchImportOpen" mode="batch" :jobs="jobs" :preferred-job="preferredImportJob"
-      @imported="resumeImported" @updated="load()"/>
+      @imported="recordBatch" @select-resume="openImportedResume" @updated="load()"/>
   </main>
 </template>
 
@@ -511,6 +503,7 @@ function tagValue(tag:ResumeCard['tags'][number]) {
 .candidate-page {max-width:none;height:100%;display:grid;grid-template-rows:auto minmax(0,1fr);min-height:480px}
 .candidate-page:has(.candidate-error){grid-template-rows:auto auto minmax(0,1fr)}
 .import-actions {gap:8px}
+.import-actions :deep(.el-dropdown-menu__item) {max-width:min(380px,85vw);white-space:normal;overflow-wrap:anywhere}
 .import-actions :deep(.el-button+.el-button) {margin-left:0}
 .candidate-workspace {display:grid;grid-template-columns:minmax(0,var(--candidate-width)) 7px minmax(0,1fr);min-height:0;overflow:hidden}
 .candidate-aside {display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr) auto;min-height:0;min-width:0}
@@ -546,35 +539,19 @@ function tagValue(tag:ResumeCard['tags'][number]) {
 .candidate-context {min-width:0;min-height:0;display:flex;flex-direction:column;background:white}
 .candidate-context-top {flex:none;border-bottom:1px solid var(--hire-line)}
 .candidate-context-scroll {flex:1;min-height:0;overflow:auto;padding:13px 14px;scrollbar-width:thin}
-.candidate-info,.candidate-match,.candidate-recent {padding:14px;border:1px solid var(--hire-line);border-radius:12px;background:white;margin-bottom:12px;box-shadow:0 3px 12px rgba(18,50,61,.035)}
-.candidate-info h3,.candidate-match h3,.candidate-recent h3 {font-size:14px;line-height:1.4}
+.candidate-info {padding:14px;border:1px solid var(--hire-line);border-radius:12px;background:white;margin-bottom:12px;box-shadow:0 3px 12px rgba(18,50,61,.035)}
+.candidate-info h3 {font-size:14px;line-height:1.4}
 .candidate-summary {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:13px 12px;margin:13px 0 0}
 .candidate-summary>div {display:grid;gap:3px;align-content:start;min-width:0}
 .candidate-summary dt,.candidate-summary small,.candidate-recent small,.summary-source {font-size:12px;color:var(--hire-muted)}
 .candidate-summary dd {margin:0;font-size:14px;font-weight:650;overflow-wrap:anywhere}
 .candidate-extra {margin-top:12px;padding-top:10px;border-top:1px solid var(--hire-line)}
 .candidate-extra h4 {font-size:13px}
-.candidate-extra p {font-size:13px;line-height:1.65;margin-top:5px;white-space:pre-line;overflow-wrap:anywhere}
-.profile-history {display:grid;gap:5px;margin-bottom:9px}
-.profile-history p {display:flex;align-items:center;gap:8px;color:#31504f;font-size:12.5px;line-height:1.5}
-.profile-history i {width:5px;height:5px;flex:none;border-radius:50%;background:var(--hire-accent);opacity:.65}
+.profile-summary-text {font-size:13px;line-height:1.65;margin-top:5px;white-space:pre-wrap;overflow-wrap:anywhere}
 .profile-evidence-tags {display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}
 .profile-skill-chip {padding:2px 7px;border:1px solid #dce5ea;border-radius:4px;background:#f3f6f8;
   color:#405569;font-size:12px;line-height:1.35;overflow-wrap:anywhere}
-.candidate-match {background:linear-gradient(135deg,#f1faf7,#f8fbff);border-color:#dbece8}
-.match-heading {display:flex;align-items:center;justify-content:space-between;gap:7px;min-height:27px}
-.match-heading strong {color:#176c60;font-size:24px;font-variant-numeric:tabular-nums;line-height:1.2}
 .match-caption {margin:5px 0 0;color:#4d6b72;font-size:12px;line-height:1.6;overflow-wrap:anywhere}
-.match-table {margin-top:10px;width:100%;border-collapse:collapse;text-align:start;font-size:12px}
-.match-table th,.match-table td {padding:7px 4px;border-bottom:1px solid #dceae7;text-align:start;overflow-wrap:anywhere}
-.match-table thead th {color:#536976;font-size:11px;font-weight:600}
-.match-table :is(th,td):last-child {width:78px;text-align:end}
-.match-table tbody th {font-weight:600}
-.match-table td span {white-space:nowrap;border-radius:5px;padding:2px 6px;background:#f4eee1;color:#805919}
-.match-table td .match-met {background:#e1f3e9;color:#216547}
-.candidate-recent p:not(.hire-muted) {white-space:pre-wrap;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
-.candidate-match .summary-source {display:inline-block;margin-top:2px;color:#4d6b72}
-.match-tags {display:flex;gap:5px;flex-wrap:wrap;margin-top:9px}
 .candidate-tabs {display:flex;gap:6px;align-items:center;background:#fff;padding:0 10px}
 .candidate-tabs button {padding:10px 9px;border:none;border-bottom:2px solid transparent;border-radius:7px 7px 0 0;background:transparent;color:#4e6570;font:inherit;font-size:13px;cursor:pointer;white-space:nowrap;transition:background-color var(--rs-motion-fast),color var(--rs-motion-fast)}
 .candidate-tabs button:hover {background:#f2faf8;color:var(--hire-accent-dark)}
@@ -596,10 +573,6 @@ function tagValue(tag:ResumeCard['tags'][number]) {
 .candidate-fields{display:grid;gap:12px}
 .candidate-fields section{background:white;border:1px solid var(--hire-line);border-radius:7px;padding:12px;font-size:13px}
 .candidate-fields h3{margin-bottom:7px;font-size:14px}.candidate-fields dl{display:grid;gap:7px}.candidate-fields dt{color:var(--hire-muted)}.candidate-fields dt small{font-size:10px}.candidate-fields dd{margin:3px 0 0;overflow-wrap:anywhere}
-.candidate-projects article+article{margin-top:13px;padding-top:13px;border-top:1px solid var(--hire-line)}
-.candidate-projects h4{font-size:13px}
-.project-meta{margin-top:3px;color:var(--hire-muted);font-size:12px}
-.project-description{margin-top:8px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.7}
 .candidate-notes{display:grid;gap:10px}
 .note-timeline{padding:0;list-style:none}.note-timeline li{border-left:2px solid #b9d8d2;padding:0 0 12px 12px}
 .note-meta{font-size:13px}.note-meta time,.note-scheduled{color:#556a75;font-size:12px}

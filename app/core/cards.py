@@ -12,13 +12,14 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from redis.exceptions import RedisError
 from sqlalchemy import text
 
+from app.core.ability_search import ability_rank
 from app.core.cache import get_redis
 from app.core.extraction import norm
 from app.core.job_match_score import SCORE_VERSION
 from app.core.job_skills import catalog_for, job_skill_requirements
 from app.core.recruitment import stage
 from app.core.screening import SearchInput, VISIBLE, _like, _months, _terms, _trusted
-from app.core.semantic_search import search_condition
+from app.core.semantic_search import search_applications
 
 from app.core.vector_index import DEFINITION_VERSION, MODEL_VERSION, SLICE_VERSION
 from app.core.vector_retrieval import retrieval
@@ -49,8 +50,9 @@ class CardQuery(BaseModel):
     candidate_name: str = Field(default="", max_length=80, pattern=r"^[^\x00]*$")
     semantic_query: str = Field(default="", max_length=80, pattern=r"^[^\x00]*$")
     query: str = Field(default="", max_length=200)
+    ability_query: str = Field(default="", max_length=120, pattern=r"^[^\x00]*$")
     tags: list[str] = Field(default_factory=list, max_length=10)
-    facets: dict[Literal["degree","experience","school","domain","salary","capability"], list[str]] = Field(default_factory=dict, max_length=6)
+    facets: dict[Literal["degree","experience","school","domain","salary","capability","gender"], list[str]] = Field(default_factory=dict, max_length=7)
     job_ids: list[Annotated[int,Field(gt=0)]] = Field(default_factory=list, max_length=100)
     followup: Literal["recorded","unrecorded"] | None = None
     followup_values: list[Annotated[str,Field(min_length=1,max_length=1000)]] = Field(default_factory=list,max_length=30)
@@ -196,7 +198,8 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
     """), {"p": policy})}
     field_map = {"degree":"education.degree_level", "school":"education.school_tags",
                  "experience":"work.period", "domain":"experience.domain", "skill":"skill.name",
-                 "capability":"skill.name", "language":"skill.name", "salary":"profile.expected_salary"}
+                 "capability":"skill.name", "language":"skill.name", "salary":"profile.expected_salary",
+                 "gender":"profile.gender"}
     # Old clients may still send numbered QS tags; they now all mean "has a QS rank".
     selected = list(dict.fromkeys(
         "school:qs_top100" if re.fullmatch(r"school:qs-(?:[1-9][0-9]?|100)", item) else item
@@ -207,7 +210,8 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
         "experience": {"under1","1to3","3to5","5plus"},
         "school": set(SCHOOL_FILTERS), "domain": set(DOMAINS),
         "salary": {"under5","5to10","10to20","20to50","50plus","unknown"},
-        "capability": set(session.execute(text("SELECT code FROM capability_group")).scalars()),
+        "capability": set(session.execute(text("SELECT code FROM capability_group UNION ALL SELECT 'skill:'||id FROM skill")).scalars()),
+        "gender": {"male", "female", "other"},
     }
     groups_selected = []
     for category, values in request.facets.items():
@@ -224,6 +228,8 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
             raise HTTPException(403, "标签筛选未获授权")
         if category == "school" and value not in SCHOOL_FILTERS:
             raise HTTPException(422, "无效的院校标签")
+        if category == "gender" and value not in facet_options["gender"]:
+            raise HTTPException(422, "无效的性别筛选项")
 
     today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
     params = {"deps": auth.departments, "job": request.job_id, "department": request.department_id,
@@ -348,9 +354,7 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
         raise HTTPException(422, "最多可输入 8 个关键词")
     _, groups = _terms(session, SearchInput(keywords=words)) if words else (0, [])
     where = []
-    semantic_clause, semantic_degraded = search_condition(request.semantic_query, allowed, params)
-    if semantic_clause:
-        where.append(semantic_clause)
+    semantic_degraded = False
     candidate_name = request.candidate_name.strip()
     if candidate_name:
         if ("profile.name", "search") not in allowed:
@@ -374,6 +378,7 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
              ARRAY(SELECT 'capability:'||x FROM unnest(q.capabilities) x) ||
              CASE WHEN q.main_language IS NOT NULL THEN ARRAY['language:'||lower(q.main_language)] ELSE ARRAY[]::text[] END ||
              ARRAY(SELECT 'domain:'||x FROM unnest(q.domains) x) ||
+             CASE WHEN q.gender IS NOT NULL THEN ARRAY['gender:'||q.gender] ELSE ARRAY[]::text[] END ||
              CASE WHEN q.work_months IS NULL THEN ARRAY[]::text[] ELSE ARRAY['experience:'||
                CASE WHEN q.work_months<12 THEN 'under1' WHEN q.work_months<36 THEN '1to3'
                     WHEN q.work_months<60 THEN '3to5' ELSE '5plus' END] END ||
@@ -439,6 +444,11 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
     """
     sql = "WITH scoped AS (" + scoped + ")"
     source = "scoped"
+    if norm(request.semantic_query):
+        params["semantic_ids"], semantic_degraded = search_applications(
+            session, scoped, request.semantic_query, allowed, params,
+        )
+        where.append("q.id=ANY(CAST(:semantic_ids AS bigint[]))")
     if where:
         categories = {tag.split(":", 1)[0] for tag in all_tags} | range_categories
         features = {
@@ -446,9 +456,14 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
             "schools": school if any(tag.startswith("school:") and tag != "school:qs_top100" for tag in all_tags) else "ARRAY[]::text[]",
             "qs_rank": best_qs_rank if "school:qs_top100" in all_tags else "NULL::smallint",
             "skills": skills if "skill" in categories else "ARRAY[]::text[]",
-            "capabilities": capabilities if "capability" in categories else "ARRAY[]::text[]",
+            "capabilities": f"""{capabilities} || ARRAY(
+                SELECT DISTINCT 'skill:'||k.skill_id FROM resume_skill k
+                WHERE k.version_id=a.version_id AND {trusted_skill}
+            )""" if "capability" in categories else "ARRAY[]::text[]",
             "main_language": main_language if "language" in categories else "NULL::text",
             "domains": domains if "domain" in categories else "ARRAY[]::text[]",
+            "gender": "(SELECT g.gender FROM resume_card_private g WHERE g.version_id=a.version_id)"
+                      if "gender" in categories else "NULL::text",
             "work_months": f"({_months('a',lower_bound=True)})" if "experience" in categories else "NULL::bigint",
             "salary_midpoint": salary if "salary" in categories else "NULL::integer",
         }
@@ -463,6 +478,18 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
             FROM conditions q WHERE {" AND ".join(where)}
         )"""
         source = "matched"
+    ability_degraded = False
+    if norm(request.ability_query):
+        if ("skill.name", "filter") not in allowed:
+            raise HTTPException(403, "能力搜索未获授权")
+        params["ability_versions"], ability_degraded = ability_rank(
+            session, auth.departments, request, policy, talent_pool=talent_pool,
+        )
+        sql += f""", ability_matched AS (
+            SELECT a.*, v.rank AS ability_rank FROM {source} a
+            JOIN unnest(CAST(:ability_versions AS bigint[])) WITH ORDINALITY v(version_id,rank) USING(version_id)
+        )"""
+        source = "ability_matched"
     counts = {}
     status_filter = ""
     if talent_pool:
@@ -471,15 +498,16 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
             status_filter = "WHERE talent_status=:talent_status"
             params["talent_status"] = talent_status
     scored = {}
+    index_joins = """
+        JOIN job_retrieval_index j ON j.job_id=a.job_id AND j.model_version=:model AND j.definition_version=:definition
+        JOIN resume_retrieval_index i ON i.version_id=a.version_id AND i.model_version=:model
+                                     AND i.slice_version=:slice AND i.policy_version=:policy
+    """
+    index_columns = "a.id,a.job_id,a.version_id,j.xmin::text AS job_revision,i.xmin::text AS resume_revision"
+    score_params = {**params, "model": MODEL_VERSION, "definition": DEFINITION_VERSION, "slice": SLICE_VERSION}
     if request.sort == "relevance" and not talent_pool:
-        score_params = {**params, "model": MODEL_VERSION, "definition": DEFINITION_VERSION, "slice": SLICE_VERSION}
         applications = session.execute(text(sql + f"""
-            SELECT a.id,a.job_id,a.version_id,j.xmin::text AS job_revision,i.xmin::text AS resume_revision
-            FROM {source} a
-            JOIN job_retrieval_index j ON j.job_id=a.job_id AND j.model_version=:model
-                                      AND j.definition_version=:definition
-            JOIN resume_retrieval_index i ON i.version_id=a.version_id AND i.model_version=:model
-                                         AND i.slice_version=:slice AND i.policy_version=:policy
+            SELECT {index_columns} FROM {source} a {index_joins}
             WHERE a.status<>'closed'
         """), score_params).all()
         scored = workspace_matches(session, auth.departments, applications, policy, allowed, params["end_month"])
@@ -494,6 +522,8 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
         )"""
         source = "scored"
         sort = "relevance_score DESC NULLS LAST,id DESC"
+    if "ability_versions" in params:
+        sort = "ability_rank, " + sort
     sql += f", slice AS (SELECT *,count(*) OVER() AS total FROM {source} {status_filter} ORDER BY {sort} LIMIT :size OFFSET :offset)"
     # Qualify the ID used by the optional semantic order after the metadata joins.
     sql += metadata.replace("{source}","slice") + " ORDER BY " + sort.replace(",id) NULLS LAST", ",a.id) NULLS LAST")
@@ -503,17 +533,28 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
         total = counts.get(talent_status, 0) if talent_status else sum(counts.values())
     elif not rows and request.page > 1:
         total = session.execute(text(sql.rsplit(", slice AS (", 1)[0] + f" SELECT count(*) FROM {source}"), params).scalar_one()
-    matches = _card_matches(session, rows, preview("skill.name")) if card_matches and request.sort != "relevance" and ("skill.name", "filter") in allowed else {}
+    if talent_pool and card_matches and rows:
+        applications = session.execute(text(f"""
+            SELECT {index_columns}
+            FROM application a0
+            JOIN LATERAL (SELECT a0.id,a0.job_id,a0.active_version_id AS version_id) a ON true
+            {index_joins}
+            WHERE a0.id=ANY(CAST(:page_ids AS bigint[])) AND a0.deleted_at IS NULL AND a0.status<>'closed'
+        """), {**score_params, "page_ids": [row["id"] for row in rows]}).all()
+        scored = workspace_matches(session, auth.departments, applications, policy, allowed, params["end_month"])
+    match_legacy = card_matches and not talent_pool and request.sort != "relevance"
+    matches = _card_matches(session, rows, preview("skill.name")) if match_legacy and ("skill.name", "filter") in allowed else {}
     response = []
     for row in rows:
         item = dict(row)
         item.pop("total", None)
         item.pop("submitted_version_id", None)
+        item.pop("ability_rank", None)
         hits = item.pop("evidence_order", None)
         if show_match:
             item["match_percent"] = round(100 * hits / requirement_count) if hits is not None and requirement_count else None
-        if card_matches and request.sort == "relevance":
-            current = scored.get(item["id"]) if item.pop("relevance_score", None) is not None else None
+        if card_matches and (request.sort == "relevance" or talent_pool):
+            current = scored.get(item["id"]) if talent_pool or item.pop("relevance_score", None) is not None else None
             item["match_score"] = current["score"] if current else None
             item["match_percent"] = current["score"]["total"] if current else None
             item["match_skills"] = current["match_skills"] if current and preview("skill.name") else []
@@ -551,4 +592,4 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
             "items":response,"total":total,"page":request.page,"size":request.size,
             "available_facets":[category for category in facet_options if (field_map[category],"filter") in allowed],
             "school_filters": ("education.school_tags", "filter") in allowed,
-            "semantic_degraded": semantic_degraded}
+            "semantic_degraded": semantic_degraded, "ability_degraded": ability_degraded}

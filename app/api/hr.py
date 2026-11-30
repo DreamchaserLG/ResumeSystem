@@ -11,6 +11,7 @@ from sqlalchemy import text
 
 from app.core import ftp_source
 from app.core.auth import AuthContext, require_auth, require_recruitment_access
+from app.core.cache import get_redis
 from app.core.cards import CardQuery, cards, education_summary
 from app.core.db import owner_engine, rls_session
 from app.core.extraction import masked, norm
@@ -141,7 +142,8 @@ def list_capability_tags(full: bool = False, auth: AuthContext = Depends(require
         _require_capability_filter_access(session)
         if full:
             return {"items": [dict(row) for row in session.execute(text("""
-                SELECT code,name FROM capability_group ORDER BY display_order,code
+                SELECT code,name FROM capability_group
+                UNION ALL SELECT 'skill:'||id,name FROM skill ORDER BY code
             """)).mappings()]}
         return _recent_capability_tags(session)
 
@@ -157,6 +159,30 @@ def match_capability_tags(body: CapabilityMatchInput, auth: AuthContext = Depend
             return match_capabilities(session, value)
         except EmbeddingUnavailable as exc:
             raise HTTPException(503, "能力标签匹配暂不可用，请稍后重试") from exc
+
+
+class AbilityHistoryInput(BaseModel):
+    query: str = Field(max_length=120, pattern=r"^[^\x00]*$")
+
+
+@router.get("/ability-search/history")
+def ability_search_history(auth: AuthContext = Depends(require_recruitment_access)):
+    with _scope(auth) as session:
+        _require_capability_filter_access(session)
+    return {"items": get_redis().lrange(f"rs:ability-history:{auth.user_id}", 0, 9)}
+
+
+@router.post("/ability-search/history")
+def remember_ability_search(body: AbilityHistoryInput, auth: AuthContext = Depends(require_recruitment_access)):
+    with _scope(auth) as session:
+        _require_capability_filter_access(session)
+    query = body.query.strip()
+    key = f"rs:ability-history:{auth.user_id}"
+    cache = get_redis()
+    if query:
+        with cache.pipeline() as pipe:
+            pipe.lrem(key, 0, query).lpush(key, query).ltrim(key, 0, 9).execute()
+    return {"items": cache.lrange(key, 0, 9)}
 
 
 @router.post("/capability-tags", status_code=201)

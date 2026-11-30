@@ -3,13 +3,16 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { CloudUploadOutline } from '@vicons/ionicons5'
 import { ElButton, ElDialog, ElSelect, ElOption, ElProgress, ElTag } from 'element-plus'
 import { api } from '@/api/client'
-import type { Job } from '@/api/hr'
+import type { ImportedResume, Job } from '@/api/hr'
 import { fetchCatalog, type CatalogFolder } from '@/api/ftpCatalog'
 import FilePickerZone from './FilePickerZone.vue'
 type State = 'ready'|'sending'|'parsing'|'published'|'stored'|'failed'|'unsupported'
 type BatchItem = {key:string; file:File; path:string; state:State; message?:string; id?:number;version?:number}
 const props=defineProps<{modelValue:boolean; mode:'single'|'batch'; jobs:Job[]; preferredJob?:number}>()
-const emit=defineEmits<{ 'update:modelValue':[value:boolean]; updated:[job:number]; uploading:[value:boolean]; imported:[job:number,id:number] }>()
+const emit=defineEmits<{
+  'update:modelValue':[value:boolean]; updated:[job:number]; uploading:[value:boolean]
+  imported:[job:number,resumes:ImportedResume[]]; 'select-resume':[job:number,id:number]
+}>()
 const job=ref<number>()
 const ftpJobs=ref(new Map<number,CatalogFolder>())
 const ftpLoading=ref(false)
@@ -113,7 +116,11 @@ async function submit() {
   emit('uploading',false)
   if(!disposed) {
     const first=queue.find(row=>row.id)
-    if(first?.id) emit('imported',selected,first.id)
+    if(first?.id) {
+      emit('imported',selected,items.value.flatMap(row=>row.id ? [{id:row.id,filename:row.file.name}] : []))
+      if(!items.value.some(row=>row.state==='failed' || row.state==='unsupported')) emit('update:modelValue',false)
+      emit('select-resume',selected,first.id)
+    }
     if(!poller && items.value.some(row=>row.state==='parsing')) poller=setTimeout(poll,3000)
   }
 }
@@ -142,6 +149,11 @@ async function poll() {
 function retry(row:BatchItem) {
   if(active.value || row.state!=='failed' || row.id) return
   row.state='ready'
+}
+function selectResume(id:number) {
+  if(!job.value) return
+  emit('update:modelValue',false)
+  emit('select-resume',job.value,id)
 }
 const locked=computed(()=>active.value || items.value.some(row=>row.state==='parsing'))
 onBeforeUnmount(()=>{disposed=true;if(poller)clearTimeout(poller)})
@@ -178,6 +190,7 @@ onBeforeUnmount(()=>{disposed=true;if(poller)clearTimeout(poller)})
           <li v-for="row in items" :key="row.key">
             <div><strong :title="row.path">{{ row.path }}</strong><small v-if="row.message">{{ row.message }}</small></div>
             <ElTag size="small" :type="row.state==='failed'?'danger':(row.state==='published'||row.state==='stored')?'success':'info'">{{ labels[row.state] }}</ElTag>
+            <ElButton v-if="row.id && !active" text type="primary" @click="selectResume(row.id)">查看简历</ElButton>
             <ElButton v-if="row.state==='failed' && !row.id" text type="primary" @click="retry(row)">重试</ElButton>
           </li>
         </ul>

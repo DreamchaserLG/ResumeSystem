@@ -1,0 +1,32 @@
+import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import { test } from 'node:test'
+import ts from 'typescript'
+
+const source = await readFile(new URL('../src/resumeDisplay.ts', import.meta.url), 'utf8')
+const { outputText } = ts.transpileModule(source, {compilerOptions:{target:ts.ScriptTarget.ES2022, module:ts.ModuleKind.ESNext}})
+const { formatResumeText, resumeExperiences } = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'))
+
+const part = (number, text, record = 1, field = 'profile.summary') =>
+  ({ span_no:number, reading_order:number, record_no:record, text, field_key:field })
+
+test('简介按阅读顺序连接软换行并保留正文首尾', () => {
+  const first = part(1, '负责企业数字化系')
+  assert.equal(formatResumeText([
+    part(4, '• 使用 Java\nSpring 完成第二阶段。'), part(3, '源库提取正文'), part(2, '统改造。'), first, first,
+  ]), '负责企业数字化系统改造。\n• 使用 Java Spring 完成第二阶段。')
+})
+
+test('完整经历保留日期之间的记录边界和最后一个续段', () => {
+  const records=resumeExperiences([
+    part(1, '第一家公司', 1, 'work.company'),
+    part(2, '负责基础架构和', 1, 'work.description'),
+    part(3, '平台交付。', 2, 'work.description'),
+    part(4, '2023 至今', 3, 'work.period'),
+    part(5, '第二段独立经历。', 3, 'work.description'),
+  ], 'work')
+  assert.equal(records.length, 2)
+  assert.equal(records[0].description, '负责基础架构和平台交付。')
+  assert.deepEqual(records[1].details, ['2023 至今'])
+  assert.equal(records[1].description, '第二段独立经历。')
+})

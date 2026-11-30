@@ -5,7 +5,8 @@ RUN npm ci --no-audit --no-fund
 COPY index.html vite.config.ts tsconfig.json ./
 COPY src src
 COPY public public
-RUN npm run build
+ARG RESUME_RELEASE_REVISION=development
+RUN RESUME_RELEASE_REVISION="$RESUME_RELEASE_REVISION" npm run build
 
 FROM public.ecr.aws/docker/library/nginx:alpine
 COPY nginx.conf /etc/nginx/conf.d/default.conf

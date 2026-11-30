@@ -12,8 +12,8 @@ from psycopg.types.json import Jsonb
 from app.core.extraction import norm
 from app.core.query_embedding import encode_queries
 from app.core.vector_index import (
-    DEFINITION_VERSION, DEGREES, EVIDENCE_KINDS, FIELD_LABELS, MAX_TOKENS, MODEL_VERSION,
-    SLICE_VERSION, clean_source, digest, job_requirements, make_chunks,
+    DEFINITION_VERSION, DEGREES, EVIDENCE_KINDS, FIELD_LABELS, Fragment, MAX_TOKENS, MODEL_VERSION,
+    SLICE_VERSION, _split_long, clean_source, digest, job_requirements, make_chunks,
 )
 from migrations.migrate import get_dsn
 
@@ -245,6 +245,40 @@ def apply_approvals(connection, path):
         """, (job["job_id"], Jsonb(job["snapshot"]), Jsonb(rules)))
 
 
+def backfill_ability(connection, policy, get_encoder, commit_size, should_replan):
+    pending = connection.execute("""
+        SELECT s.version_id,s.extra_text,s.source_hash
+        FROM resume_ability_input s
+        WHERE s.policy_version=%s AND s.extra_text IS NOT NULL
+          AND EXISTS (SELECT 1 FROM application a WHERE a.active_version_id=s.version_id AND a.deleted_at IS NULL)
+          AND NOT EXISTS (SELECT 1 FROM resume_ability_embedding e WHERE e.version_id=s.version_id
+              AND e.policy_version=s.policy_version AND e.model_version=%s AND e.source_hash=s.source_hash)
+        ORDER BY s.version_id DESC
+    """, (policy, MODEL_VERSION)).fetchall()
+    for offset in range(0, len(pending), commit_size):
+        batch = pending[offset:offset + commit_size]
+        tokenizer = get_encoder().tokenizer
+        pieces = {row["version_id"]: [
+            piece.value for piece in _split_long(tokenizer, Fragment(0,0,"",0,row["extra_text"]), MAX_TOKENS-2)
+        ] for row in batch}
+        vectors = get_encoder().encode([part for parts in pieces.values() for part in parts])
+        with connection.transaction(), connection.cursor() as cursor:
+            for row in batch:
+                version = row["version_id"]
+                cursor.execute("""
+                    DELETE FROM resume_ability_embedding WHERE version_id=%s AND policy_version=%s AND model_version=%s
+                """, (version, policy, MODEL_VERSION))
+                cursor.executemany("""
+                    INSERT INTO resume_ability_embedding(version_id,policy_version,model_version,source_hash,part_no,embedding)
+                    VALUES(%s,%s,%s,%s,%s,%s::vector)
+                """, [(version,policy,MODEL_VERSION,row["source_hash"],number,vectors[part])
+                      for number,part in enumerate(pieces[version],1)])
+        print(f"ability_vectors_indexed={offset+len(batch)}/{len(pending)}", flush=True)
+        if should_replan is not None and should_replan():
+            return True
+    return False
+
+
 def backfill(connection, args, should_replan=None):
     encoder = None
 
@@ -306,7 +340,7 @@ def backfill(connection, args, should_replan=None):
         print(f"resumes_indexed={offset + len(batch)}/{len(todo_resumes)} chunks_indexed={chunk_count}", flush=True)
         if should_replan is not None and should_replan():
             return True
-    return False
+    return backfill_ability(connection, policy, get_encoder, args.commit_size, should_replan)
 
 
 def follow_publications(args):

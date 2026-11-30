@@ -23,6 +23,9 @@ watch(searchDraft, () => {
   clearTimeout(searchTimer)
   searchTimer = setTimeout(submitSearch, 350)
 }, { flush:'sync' })
+watch(() => props.searchQuery, query => {
+  searchDraft.value = query
+})
 onBeforeUnmount(() => clearTimeout(searchTimer))
 
 function close() {

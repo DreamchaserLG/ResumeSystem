@@ -420,7 +420,7 @@ function tagValue(tag:ResumeCard['tags'][number]) {
                     <strong v-if="current.match_percent!=null">{{ current.match_percent.toFixed(2) }}%</strong>
                   </div>
                   <p v-if="current.match_score" class="match-caption">
-                    {{ current.job_title }} · 职责 {{ current.match_score.duty.toFixed(2) }} 分 · 技能 {{ current.match_score.skill.toFixed(2) }} 分
+                    {{ current.job_title }} · 经历 {{ current.match_score.semantic.toFixed(2) }} 分 · 条件 {{ current.match_score.structured.toFixed(2) }} 分
                   </p>
                   <p v-if="current.match_skills?.length" class="match-caption">
                     {{ currentMatchHits }} / {{ current.match_skills.length }} 项技能有简历证据
@@ -429,7 +429,7 @@ function tagValue(tag:ResumeCard['tags'][number]) {
                     <thead><tr><th scope="col">岗位技能要求</th><th scope="col">核对结果</th></tr></thead>
                     <tbody><tr v-for="skill in current.match_skills" :key="skill.name">
                       <th scope="row">{{ skill.name }}</th>
-                      <td><span :class="{'match-met':skill.matched}">{{ skill.matched ? '有证据' : '待核实' }}</span></td>
+                      <td><span v-if="skill.matched" class="match-met">有证据</span><template v-else>—</template></td>
                     </tr></tbody>
                   </table>
                   <p v-if="current.match_percent==null" class="match-caption">{{ !current.job_id ? '关联岗位后显示匹配结果。' : !current.version_id ? '简历解析完成后显示匹配结果。' : '待岗位索引或筛选条件就绪后显示匹配结果。' }}</p>

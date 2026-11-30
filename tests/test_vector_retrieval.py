@@ -1,6 +1,13 @@
 """Regression tests for classifying job references and slicing source ranges."""
-from app.core.job_match_score import evidence_score, semantic_evidence, skill_pattern, verified_mention
-from app.core.vector_index import MAX_TOKENS, OVERLAP_TOKENS, job_requirements, make_chunks
+from unittest.mock import Mock
+
+from app.core import vector_retrieval
+from app.core.job_match_score import (
+    education_criterion, evidence_score, experience_criterion, semantic_breakdown, semantic_evidence,
+    semantic_support, skill_pattern, verified_mention,
+)
+from app.core.job_skills import infer_duty_skills
+from app.core.vector_index import DEGREES, MAX_TOKENS, OVERLAP_TOKENS, job_requirements, make_chunks
 from app.core.vector_retrieval import fuse, rank_lane
 
 
@@ -69,12 +76,35 @@ def test_evidence_formula_matches_review_example_and_keeps_missing_weight():
         {"kind": "skill", "weight": 1, "requirement_no": 5, "mandatory": False, "original_text": "Docker"},
         {"kind": "degree", "weight": 1, "requirement_no": 6},
     ]
-    result = evidence_score(requirements, {1: 0.8, 2: 0.6, 6: 1.0}, {3: 1, 5: 1})
-    assert (result["total"], result["duty"], result["skill"]) == (67.8, 72.0, 60.0)
+    evidence = {1: {"work": .8}, 2: {"work": .6}}
+    result = evidence_score(requirements, evidence, {3: 1, 5: 1}, "meets_requirement")
+    assert (result["education"], result["semantic"], result["skill"]) == (100, 89.90, 48)
+    assert abs(result["total"] - 81.735) < .01
     assert result["missing_required_skills"] == ["Kafka"]
-    assert evidence_score(requirements, {1: 0.8}, {})["duty"] == 48.0
+    assert evidence_score(requirements, evidence, {}, "below_requirement", degree_gap=2)["education"] == 20
+    assert evidence_score(requirements, evidence, {}, "below_requirement", degree_gap=1)["education"] == 50
+    assert evidence_score(requirements, evidence, {}, "unverified")["education"] == 50
     assert semantic_evidence(-0.2) == semantic_evidence(None) == semantic_evidence(float("nan")) == 0
     assert semantic_evidence(1.01) == 1
+
+
+def test_semantic_coverage_and_continuous_experience():
+    requirements = [
+        {"kind": "duty", "weight": 1, "requirement_no": 1},
+        {"kind": "qualification", "weight": 1, "requirement_no": 2},
+        {"kind": "months", "minimum": 36, "requirement_no": 3},
+    ]
+    assert experience_criterion("具备 3 年及以上相关工作经验") == (36, "具备 3 年及以上相关工作经验")
+    assert experience_criterion("本科及以上学历，3 年以内优先") is None
+    assert semantic_support(.3) == 0 and semantic_support(.7) == .95
+    single, _, _ = semantic_breakdown(requirements, {1: {"work": .9, "internship": .8}})
+    assert single == .5
+    complete = {1: {"work": .75}, 2: {"project": .75}}
+    solid = evidence_score(requirements, complete, {}, "not_required", work_months=48)
+    weak = evidence_score(requirements, complete, {}, "not_required", work_months=12)
+    assert solid["total"] > 90
+    assert solid["experience"] > weak["experience"]
+    assert weak["total"] < solid["total"]
 
 
 def test_lexical_skill_requires_an_affirmative_term():
@@ -84,3 +114,38 @@ def test_lexical_skill_requires_an_affirmative_term():
     assert verified_mention(pattern, "不会 Go，熟悉 Java") is None
     assert verified_mention(pattern, "无商业招商经验") is None
     assert verified_mention(pattern, "熟悉 Django") is None
+
+
+def test_soft_degree_and_duty_skills_preserve_explicit_evidence():
+    assert education_criterion("本科及以上学历，硕士优先", DEGREES) == (2, "本科及以上")
+    assert education_criterion("学历不限", DEGREES) is None
+    catalog = {
+        "Python": (1, {"python", "python3"}),
+        "Kubernetes": (2, {"k8s", "kubernetes"}),
+        "Java": (3, {"java"}),
+        "C": (4, {"c", "c语言"}),
+    }
+    assert infer_duty_skills(catalog, "使用 Python3 和 K8s；负责 C 端 JavaScript 项目；不要求 Java") == {
+        "Python": ("python", "python3"), "Kubernetes": ("k8s", "kubernetes"),
+    }
+
+
+def test_evidence_outside_recall_is_not_reported_missing(monkeypatch):
+    requirements = [{"requirement_no": 1, "kind": "role", "mandatory": False, "weight": 1}]
+    pool = [{"id": ident, "version_id": ident, "indexed": True} for ident in (1, 2, 3)]
+    monkeypatch.setattr(vector_retrieval, "current_job", lambda *_: ("jd", requirements))
+    monkeypatch.setattr(vector_retrieval, "candidate_pool", lambda *_: pool)
+    monkeypatch.setattr(vector_retrieval, "skill_hits", lambda *_: {})
+    monkeypatch.setattr(vector_retrieval, "RECALL_DEPTH", 1)
+    session = Mock()
+    session.execute.return_value.mappings.return_value = [
+        {"lane": "vector", "application_id": ident, "requirement_no": 1, "relevance": score,
+         "type_scores": {"work":score}}
+        for ident, score in ((1, .9), (2, .8), (3, -.2))
+    ]
+    result = vector_retrieval.retrieval(session, [1], 1)
+    assert result["order"] == [1, 2, 3]
+    candidates = result["candidates"]
+    assert candidates[2]["status"] == "evidence_outside_recall"
+    assert candidates[2]["has_evidence"] and not candidates[2]["in_recall_pool"]
+    assert candidates[3]["status"] == "no_evidence" and not candidates[3]["has_evidence"]

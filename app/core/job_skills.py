@@ -4,6 +4,7 @@ import re
 from sqlalchemy import text
 
 from app.core.extraction import norm
+from app.core.job_match_score import skill_pattern, verified_mention
 
 
 def catalog_for(session):
@@ -27,6 +28,18 @@ def recognize_job_skills(catalog, reference):
     return [name for name, (_,aliases) in catalog.items() if any(appears(alias,document) for alias in aliases)]
 
 
+def infer_duty_skills(catalog, duties):
+    found = {}
+    for name, (_, aliases) in catalog.items():
+        # A bare "C" in a phrase such as "C 端运营" is insufficient evidence.
+        terms = {alias for alias in aliases if len(alias) > 1 or not alias.isascii()}
+        terms.update(alias + "语言" for alias in aliases if len(alias) == 1 and alias.isascii())
+        if verified_mention(skill_pattern(terms), duties):
+            found[name] = tuple(sorted(aliases))
+    return dict(list(found.items())[:20])
+
+
 def job_skill_requirements(catalog, job):
-    reference = "、".join(job["required_skills"]) or " ".join((job["requirements"], job["jd"] or ""))
-    return {name: catalog[name][0] for name in recognize_job_skills(catalog, reference)[:20]}
+    reference = "、".join(job["required_skills"])
+    names = recognize_job_skills(catalog, reference)[:20] if reference.strip() else infer_duty_skills(catalog, job["jd"] or "")
+    return {name: catalog[name][0] for name in names}

@@ -7,8 +7,11 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import text
 
 from app.core.extraction import masked
-from app.core.job_match_score import DUTY_KINDS, evidence_score, semantic_evidence, skill_pattern, verified_mention
-from app.core.job_skills import catalog_for
+from app.core.job_match_score import (
+    DUTY_KINDS, SEMANTIC_KINDS, education_criterion, evidence_score, experience_criterion,
+    semantic_breakdown, semantic_support, skill_pattern, verified_mention,
+)
+from app.core.job_skills import catalog_for, infer_duty_skills
 from app.core.screening import LEVELS, VISIBLE, _months, _trusted
 from app.core.vector_index import DEFINITION_VERSION, MODEL_VERSION, SLICE_VERSION
 
@@ -23,20 +26,46 @@ JOB_CANDIDATE_SCOPE = """(
 SOURCE_GAP = re.compile(r"[\s，,；;：:、|/·•—–。!?！？（）()\-]*")
 
 
-def current_job(session, job_id):
+def current_job(session, job_id, skill_catalog=None):
     params = {"job": job_id, "model": MODEL_VERSION, "definition": DEFINITION_VERSION}
-    source = session.execute(text("""
-        SELECT source FROM job_retrieval_index
+    job = session.execute(text("""
+        SELECT source,snapshot FROM job_retrieval_index
         WHERE job_id=:job AND model_version=:model AND definition_version=:definition
-    """), params).scalar_one_or_none()
-    if source is None:
+    """), params).mappings().one_or_none()
+    if job is None:
         return None, []
     requirements = session.execute(text("""
         SELECT requirement_no,kind,original_text,mandatory,weight,evidence_kinds,terms,minimum
         FROM job_requirement
         WHERE job_id=:job AND model_version=:model ORDER BY requirement_no
     """), params).mappings().all()
-    return source, requirements
+    # These score inputs are derived from the current indexed JD and vocabulary, without new embeddings.
+    next_no = max((item["requirement_no"] for item in requirements), default=0) + 1
+    if not any(item["kind"] == "degree" for item in requirements):
+        criterion = education_criterion(job["snapshot"].get("requirements") or "", LEVELS)
+        if criterion:
+            minimum, label = criterion
+            requirements.append({"requirement_no": next_no, "kind": "degree", "original_text": label,
+                                 "mandatory": False, "weight": 1, "evidence_kinds": [], "terms": [], "minimum": minimum})
+            next_no += 1
+    if not any(item["kind"] == "months" for item in requirements):
+        criterion = experience_criterion(job["snapshot"].get("requirements") or "")
+        if criterion:
+            minimum, label = criterion
+            requirements.append({"requirement_no": next_no, "kind": "months", "original_text": label,
+                                 "mandatory": False, "weight": 1, "evidence_kinds": [], "terms": [], "minimum": minimum})
+            next_no += 1
+    if not any(item["kind"] == "skill" for item in requirements):
+        duties = ("\n".join(item["original_text"] for item in requirements if item["kind"] == "duty")
+                  if job["source"] == "reviewed" else job["snapshot"].get("jd") or "")
+        if duties:
+            inferred = infer_duty_skills(catalog_for(session) if skill_catalog is None else skill_catalog, duties)
+            requirements.extend(
+                {"requirement_no": number, "kind": "skill", "original_text": name, "mandatory": False,
+                 "weight": 1, "evidence_kinds": [], "terms": terms, "minimum": None, "inferred": True}
+                for number, (name, terms) in enumerate(inferred.items(), next_no)
+            )
+    return job["source"], requirements
 
 
 def degree_gate(position, alias="a"):
@@ -73,6 +102,20 @@ def candidate_pool(session, params, requirements, application_id, application_id
             WHERE f.field_key=:{field} AND f.purpose='filter' AND f.allowed AND d.status='active'
         ) THEN {expression} ELSE 0 END AS gate_{number}""")
     projection = ", " + ", ".join(gates) if gates else ""
+    if any(item["kind"] == "degree" for item in requirements):
+        projection += f""", CASE WHEN EXISTS (
+            SELECT 1 FROM field_usage_policy f JOIN field_definition d USING(field_key)
+            JOIN search_state s USING(policy_version)
+            WHERE f.field_key='education.degree_level' AND f.purpose='filter' AND f.allowed AND d.status='active'
+        ) THEN (SELECT max(array_position(CAST(:levels AS text[]),e.degree_level))
+                FROM resume_education e WHERE e.version_id=a.version_id
+                  AND {_trusted("e", "education.degree_level")}) END AS degree_rank"""
+    if any(item["kind"] == "months" for item in requirements):
+        projection += f""", CASE WHEN EXISTS (
+            SELECT 1 FROM field_usage_policy f JOIN field_definition d USING(field_key)
+            JOIN search_state s USING(policy_version)
+            WHERE f.field_key='work.period' AND f.purpose='filter' AND f.allowed AND d.status='active'
+        ) THEN ({_months("a", lower_bound=True)}) END AS work_months"""
     params["workspace_ids"] = application_ids
     distinct = "DISTINCT ON (a.candidate_id)" if application_ids is None else ""
     return session.execute(text(f"""
@@ -106,21 +149,32 @@ WITH candidate_ids AS MATERIALIZED (
 )
 """
 
-VECTOR_SCORE_SQL = SCOPED_CHUNKS_SQL + """
-SELECT c.application_id,r.requirement_no,max(1-(c.embedding <=> r.embedding)) AS relevance
-FROM chunks c JOIN job_requirement r ON c.evidence_kind=ANY(r.evidence_kinds)
-WHERE r.job_id=:job AND r.model_version=:model AND r.kind IN ('duty','role')
-GROUP BY c.application_id,r.requirement_no
-"""
-
-RECALL_SQL = SCOPED_CHUNKS_SQL + """
+VECTOR_WINDOWS_SQL = SCOPED_CHUNKS_SQL + """
 , requirements AS MATERIALIZED (
     SELECT * FROM job_requirement WHERE job_id=:job AND model_version=:model AND kind IN ('duty','role','qualification')
 ), vector_windows AS (
     SELECT 'vector' AS lane,c.application_id,c.chunk_id,c.record_no,r.requirement_no,
            1-(c.embedding <=> r.embedding) AS relevance
     FROM chunks c JOIN requirements r ON c.evidence_kind=ANY(r.evidence_kinds)
-), keyword_terms AS (
+), family_scores AS (
+    SELECT application_id,requirement_no,jsonb_object_agg(evidence_kind,relevance) AS type_scores
+    FROM (
+        SELECT w.application_id,w.requirement_no,c.evidence_kind,max(w.relevance) AS relevance
+        FROM vector_windows w JOIN chunks c USING(chunk_id,application_id,record_no)
+        GROUP BY w.application_id,w.requirement_no,c.evidence_kind
+    ) family_max GROUP BY application_id,requirement_no
+)
+"""
+
+# Portfolio and detail ranking use the same family maxima. The former only needs numeric evidence.
+VECTOR_SCORE_SQL = VECTOR_WINDOWS_SQL + """
+SELECT f.application_id,f.requirement_no,f.type_scores,max(w.relevance) AS relevance
+FROM family_scores f JOIN vector_windows w USING(application_id,requirement_no)
+GROUP BY f.application_id,f.requirement_no,f.type_scores
+"""
+
+RECALL_SQL = VECTOR_WINDOWS_SQL + """
+, keyword_terms AS (
     SELECT r.requirement_no,r.evidence_kinds,keyword.term FROM requirements r
     CROSS JOIN LATERAL (
         SELECT term FROM unnest(r.terms) terms(term)
@@ -146,8 +200,9 @@ RECALL_SQL = SCOPED_CHUNKS_SQL + """
     ORDER BY lane,application_id,requirement_no,record_no,relevance DESC,chunk_id
 )
 SELECT DISTINCT ON (lane,application_id,requirement_no)
-       lane,application_id,requirement_no,record_no,chunk_id,relevance,evidence_kind
+       lane,application_id,requirement_no,record_no,chunk_id,relevance,evidence_kind,f.type_scores
 FROM unique_experiences u JOIN chunks c USING(chunk_id,application_id,record_no)
+LEFT JOIN family_scores f USING(application_id,requirement_no)
 ORDER BY lane,application_id,requirement_no,relevance DESC,chunk_id
 """
 
@@ -313,23 +368,75 @@ def full_record_evidence(session, version, records):
     return blocks
 
 
+def describe_match(app_id, requirements, candidate, gates, lanes, skills, type_scores):
+    _, semantic_points, _ = semantic_breakdown(requirements, type_scores)
+    details = []
+    for item in requirements:
+        number, kind = item["requirement_no"], item["kind"]
+        key = app_id, number
+        method, evidence_kind, matched_skill, record_no, points = None, None, None, None, None
+        if kind in GATE_FIELDS:
+            value = gates[number]
+            status = {-1: "not_met", 0: "unverified", 1: "supported"}[value]
+            if kind == "degree":
+                points = (candidate["score"] or {}).get("education")
+            elif kind == "months":
+                points = (candidate["score"] or {}).get("experience")
+        elif kind == "qualification_check":
+            status = "unverified"
+        elif candidate["status"] in ("outside_requirements", "needs_review", "unindexed"):
+            status = "not_checked"
+        elif kind == "skill":
+            hit = skills.get(key)
+            status = "supported" if hit else "unverified"
+            points = 100 if hit else 0
+            if hit:
+                method, evidence_kind, matched_skill = hit["method"], hit["evidence_kind"], hit["skill"]
+                record_no = hit["record_no"]
+        else:
+            keyword, vector = lanes["keyword"].get(key), lanes["vector"].get(key)
+            if vector and semantic_support(vector["relevance"]) == 0:
+                vector = None
+            clue = vector if kind in DUTY_KINDS else keyword if keyword and keyword["relevance"] == 1 else vector or keyword
+            points = round(100 * semantic_points.get(number, 0), 2) if kind in SEMANTIC_KINDS else None
+            status = "related" if clue else "unverified"
+            if clue:
+                method = "keyword" if clue is keyword else "vector"
+                evidence_kind, record_no = clue["evidence_kind"], clue["record_no"]
+        details.append({
+            "id": number, "kind": kind, "text": item["original_text"], "status": status,
+            "mandatory": item["mandatory"], "weight": item["weight"], "scopes": item["evidence_kinds"],
+            "method": method, "evidence_kind": evidence_kind, "matched_skill": matched_skill,
+            "record_no": record_no, "points": points,
+        })
+    return details
+
+
+def evidence_for_match(session, version, details):
+    records = {item["record_no"]: item["evidence_kind"] or "skill" for item in details if item["record_no"] is not None}
+    return full_record_evidence(session, version, records)
+
+
 def retrieval(session, departments, job_id, application_id=None, *, unassigned=False, workspace_ids=None,
-              skill_catalog=None):
-    source, requirements = current_job(session, job_id)
+              skill_catalog=None, scores_only=False):
+    source, requirements = current_job(session, job_id, skill_catalog)
     if source is None:
         return {"source": "pending", "order": [], "candidates": {}, "indexed": 0, "eligible": 0}
 
     session.execute(text("SET LOCAL jit=off"))
     params = {"deps": departments, "job": job_id, "model": MODEL_VERSION, "slice": SLICE_VERSION, "unassigned": unassigned}
     pool = candidate_pool(session, params, requirements, application_id, workspace_ids)
-    gates = [item["requirement_no"] for item in requirements if item["kind"] in GATE_FIELDS]
-    gate_values = {row["id"]: {number: row[f"gate_{number}"] for number in gates} for row in pool}
-    eligible = [row for row in pool if all(value == 1 for value in gate_values[row["id"]].values())]
+    checks = [item["requirement_no"] for item in requirements if item["kind"] in GATE_FIELDS]
+    gates = [item["requirement_no"] for item in requirements if item["kind"] in GATE_FIELDS and item["mandatory"]]
+    education_checks = [item["requirement_no"] for item in requirements if item["kind"] == "degree"]
+    degree_target = max((item["minimum"] + 1 for item in requirements if item["kind"] == "degree"), default=None)
+    gate_values = {row["id"]: {number: row[f"gate_{number}"] for number in checks} for row in pool}
+    eligible = [row for row in pool if all(gate_values[row["id"]][number] == 1 for number in gates)]
     eligible_ids = {row["id"] for row in eligible}
     params.update({"applications": [row["id"] for row in eligible], "versions": [row["version_id"] for row in eligible]})
     lanes = {"vector": {}, "keyword": {}}
     if eligible:
-        query = VECTOR_SCORE_SQL if workspace_ids is not None else RECALL_SQL
+        query = VECTOR_SCORE_SQL if scores_only else RECALL_SQL
         for row in session.execute(text(query), params).mappings():
             lanes[row.get("lane", "vector")][row["application_id"], row["requirement_no"]] = row
     skills = skill_hits(session, params, requirements, skill_catalog) if eligible else {}
@@ -337,29 +444,52 @@ def retrieval(session, departments, job_id, application_id=None, *, unassigned=F
     rank_scores = {lane: rank_lane(edges, weights) for lane, edges in lanes.items()}
     rank_scores["structured"] = rank_lane({key: {"relevance": 1} for key in skills}, weights)
     recall_order = {app_id: index for index, app_id in enumerate(fuse(rank_scores.values()))}
-    duty_items = [item["requirement_no"] for item in requirements if item["kind"] in DUTY_KINDS]
+    evidence_ids = {app_id for (app_id, _), edge in lanes["vector"].items()
+                    if semantic_support(edge["relevance"]) > 0}
+    evidence_ids.update(app_id for app_id, _ in lanes["keyword"])
+    evidence_ids.update(app_id for app_id, _ in skills)
+    semantic_items = [item["requirement_no"] for item in requirements if item["kind"] in SEMANTIC_KINDS]
+    evidence_by_app = defaultdict(dict)
+    for (app_id, number), edge in lanes["vector"].items():
+        evidence_by_app[app_id][number] = edge.get("type_scores") or {}
     skill_items = [item["requirement_no"] for item in requirements if item["kind"] == "skill"]
     candidates = {}
     for row in pool:
         app_id = row["id"]
-        states = gate_values[app_id].values()
+        states = {gate_values[app_id][number] for number in gates}
         if -1 in states:
             status = "outside_requirements"
         elif 0 in states:
             status = "needs_review"
         elif not row["indexed"]:
             status = "unindexed"
+        elif app_id not in evidence_ids:
+            status = "no_evidence"
         else:
-            status = "ranked" if app_id in recall_order else "no_evidence"
+            status = "ranked" if app_id in recall_order else "evidence_outside_recall"
         score = None
-        if app_id in eligible_ids and row["indexed"] and (duty_items or skill_items):
-            duties = {number: semantic_evidence(lanes["vector"].get((app_id, number), {}).get("relevance"))
-                      for number in duty_items}
+        if app_id in eligible_ids and row["indexed"] and (semantic_items or skill_items):
             skill_scores = {number: 1.0 for number in skill_items if (app_id, number) in skills}
-            score = evidence_score(requirements, duties, skill_scores)
+            education_status = "not_required"
+            if education_checks:
+                result = min(gate_values[app_id][number] for number in education_checks)
+                education_status = {-1: "below_requirement", 0: "unverified", 1: "meets_requirement"}[result]
+            degree_gap = (degree_target - row["degree_rank"] if education_status == "below_requirement"
+                          and row.get("degree_rank") is not None else None)
+            score = evidence_score(requirements, evidence_by_app[app_id], skill_scores, education_status,
+                                   degree_gap=degree_gap, work_months=row.get("work_months"))
         candidates[app_id] = {"version_id": row["version_id"], "status": status, "score": score,
-                              "skill_coverage": score["skill"] if score and skill_items else None}
-        if workspace_ids is not None and score:
+                              "has_evidence": app_id in evidence_ids, "in_recall_pool": app_id in recall_order,
+                              "skill_coverage": score["skill_coverage"] if score and skill_items else None}
+        if workspace_ids is not None:
+            candidate = candidates[app_id]
+            candidate.update(source=source, indexed=row["indexed"], eligible=app_id in eligible_ids)
+            # A stored match is independent of the other candidates in its batch.
+            if candidate["has_evidence"] and candidate["status"] == "evidence_outside_recall":
+                candidate["status"] = "ranked"
+            if not scores_only:
+                candidate["details"] = describe_match(app_id, requirements, candidate, gate_values[app_id], lanes, skills,
+                                                       evidence_by_app[app_id])
             candidates[app_id]["match_skills"] = [
                 {"name": item["original_text"], "matched": (app_id, item["requirement_no"]) in skills}
                 for item in requirements if item["kind"] == "skill"
@@ -378,41 +508,7 @@ def retrieval(session, departments, job_id, application_id=None, *, unassigned=F
     if application_id is None or application_id not in candidates:
         return result
 
-    app_id = application_id
-    details = []
-    records = {}
-    for item in requirements:
-        number, kind = item["requirement_no"], item["kind"]
-        key = app_id, number
-        method, evidence_kind, matched_skill, record_no, points = None, None, None, None, None
-        if kind in GATE_FIELDS:
-            status = {-1: "not_met", 0: "unverified", 1: "supported"}[gate_values[app_id][number]]
-        elif kind == "qualification_check":
-            status = "unverified"
-        elif candidates[app_id]["status"] in ("outside_requirements", "needs_review", "unindexed"):
-            status = "not_checked"
-        elif kind == "skill":
-            hit = skills.get(key)
-            status = "supported" if hit else "unverified"
-            points = 100 if hit else 0
-            if hit:
-                method, evidence_kind, matched_skill = hit["method"], hit["evidence_kind"], hit["skill"]
-                record_no = hit["record_no"]
-        else:
-            keyword, vector = lanes["keyword"].get(key), lanes["vector"].get(key)
-            clue = vector if kind in DUTY_KINDS else keyword if keyword and keyword["relevance"] == 1 else vector or keyword
-            points = round(100 * semantic_evidence(vector["relevance"] if vector else None), 2) if kind in DUTY_KINDS else None
-            status = "related" if clue else "unverified"
-            if clue:
-                method = "keyword" if clue is keyword else "vector"
-                evidence_kind, record_no = clue["evidence_kind"], clue["record_no"]
-        if record_no is not None:
-            records[record_no] = evidence_kind or "skill"
-        details.append({
-            "id": number, "kind": kind, "text": item["original_text"], "status": status,
-            "mandatory": item["mandatory"], "weight": item["weight"], "scopes": item["evidence_kinds"],
-            "method": method, "evidence_kind": evidence_kind, "matched_skill": matched_skill,
-            "record_no": record_no, "points": points,
-        })
-    blocks = full_record_evidence(session, candidates[app_id]["version_id"], records)
-    return {**result, "details": details, "evidence_blocks": blocks}
+    candidate = candidates[application_id]
+    details = describe_match(application_id, requirements, candidate, gate_values[application_id], lanes, skills,
+                             evidence_by_app[application_id])
+    return {**result, "details": details, "evidence_blocks": evidence_for_match(session, candidate["version_id"], details)}

@@ -14,6 +14,7 @@ from sqlalchemy import text
 
 from app.core.cache import get_redis
 from app.core.extraction import norm
+from app.core.job_match_score import SCORE_VERSION
 from app.core.job_skills import catalog_for, job_skill_requirements
 from app.core.recruitment import stage
 from app.core.screening import SearchInput, VISIBLE, _like, _months, _terms, _trusted
@@ -146,7 +147,7 @@ def _compute_workspace_matches(session, departments, applications, catalog):
         jobs[row.job_id].append(row.id)
     matches = {}
     for job_id, ids in jobs.items():
-        result = retrieval(session, departments, job_id, workspace_ids=ids, skill_catalog=catalog)
+        result = retrieval(session, departments, job_id, workspace_ids=ids, skill_catalog=catalog, scores_only=True)
         for app_id, item in result["candidates"].items():
             if item["score"] is not None:
                 matches[app_id] = {key: item[key] for key in ("version_id", "score", "match_skills")}
@@ -161,7 +162,7 @@ def workspace_matches(session, departments, applications, policy, allowed, end_m
               DEFINITION_VERSION, [(name, sid, sorted(aliases)) for name, (sid, aliases) in catalog.items()]]
     scope = hashlib.sha256(json.dumps(inputs, separators=(",", ":")).encode()).hexdigest()
     # Reuse scores only for the authorized job and resume index rows in this SQL snapshot.
-    keys = [f"rs:workspace-score:v1:{scope}:{row.id}:{row.job_id}:{row.version_id}:"
+    keys = [f"rs:workspace-score:{SCORE_VERSION}:{scope}:{row.id}:{row.job_id}:{row.version_id}:"
             f"{row.job_revision}:{row.resume_revision}" for row in applications]
     cache = get_redis()
     try:

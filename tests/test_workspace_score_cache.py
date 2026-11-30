@@ -15,7 +15,7 @@ def test_workspace_score_cache_respects_changes_and_reuses_missing_scores(monkey
     monkeypatch.setattr(cards, "get_redis", lambda: redis)
     monkeypatch.setattr(cards, "catalog_for", lambda _: {})
 
-    def score_first(_session, _departments, job_id, *, workspace_ids, skill_catalog):
+    def score_first(_session, _departments, job_id, *, workspace_ids, skill_catalog, scores_only):
         return {"candidates": {
             app_id: {"version_id": 6, "score": {"total": 60}, "match_skills": []} if app_id == 1
             else {"score": None} for app_id in workspace_ids

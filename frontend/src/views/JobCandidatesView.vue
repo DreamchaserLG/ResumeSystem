@@ -95,11 +95,11 @@ const previewPage=ref(1)
 let reportSequence=0
 
 const retrievalLabels = {
-  ranked:'有原文线索', no_evidence:'暂无相关证据', unindexed:'等待向量索引',
-  needs_review:'门槛待核实', outside_requirements:'有门槛未满足',
+  ranked:'有原文线索', evidence_outside_recall:'有原文线索', no_evidence:'暂无相关证据', unindexed:'等待向量索引',
+  needs_review:'暂无匹配度', outside_requirements:'暂无匹配度',
 }
 const statusLabels = {
-  related:'相关线索', supported:'有证据', unverified:'待核实', not_met:'未满足', not_checked:'待查验',
+  related:'相关线索', supported:'有证据',
 }
 const evidenceKinds:Record<string,string> = {
   work:'工作经历', internship:'实习经历', project:'项目经历', campus_project:'校园项目',skill:'技能原文',
@@ -119,7 +119,7 @@ const reportGroups=computed(()=>[
   {label:'岗位职责',kinds:['duty','role']},
   {label:'必备与加分技能',kinds:['skill']},
   {label:'任职要求',kinds:['qualification','qualification_check']},
-  {label:'已确认筛选门槛',kinds:['degree','months']},
+  {label:'学历与年限',kinds:['degree','months']},
 ].map(group=>({...group,items:report.value?.requirements.filter(item=>group.kinds.includes(item.kind)) || []}))
   .filter(group=>group.items.length))
 
@@ -213,10 +213,9 @@ onBeforeUnmount(()=>{requestSequence++;reportSequence++;releaseAvatars()})
               <div class="candidate-progress">
                 <template v-if="row.match_score">
                   <strong class="candidate-score">{{ formatPoints(row.match_score.total) }}<span>%</span></strong>
-                  <small v-if="row.match_score.missing_required_skills.length">待核实技能 {{ row.match_score.missing_required_skills.length }} 项</small>
                 </template>
                 <span v-else-if="row.retrieval_status">{{ retrievalLabels[row.retrieval_status] }}</span>
-                <span v-else class="progress-empty">待评分</span>
+                <span v-else class="progress-empty">暂无匹配度</span>
               </div>
             </article>
           </div>
@@ -235,20 +234,17 @@ onBeforeUnmount(()=>{requestSequence++;reportSequence++;releaseAvatars()})
               <section v-if="report.score" class="match-summary" aria-label="匹配得分">
                 <div class="match-total"><span>岗位匹配度</span><strong>{{ formatPoints(report.score.total) }}%</strong></div>
                 <dl>
-                  <div><dt>职责分 · 权重 {{ report.score.duty_weight*100 }}%</dt><dd>{{ formatPoints(report.score.duty) }}</dd></div>
-                  <div><dt>技能分 · 权重 {{ report.score.skill_weight*100 }}%</dt><dd>{{ formatPoints(report.score.skill) }}</dd></div>
+                  <div><dt>经历匹配 · 权重 {{ report.score.semantic_weight*100 }}%</dt><dd>{{ formatPoints(report.score.semantic) }}</dd></div>
+                  <div><dt>条件匹配 · 权重 {{ report.score.structured_weight*100 }}%</dt><dd>{{ formatPoints(report.score.structured) }}</dd></div>
                 </dl>
-                <p v-if="report.score.basis==='uncalibrated_positive_cosine'">职责分使用未校准的向量相似度。缺少可核实的技能证据计 0 分。</p>
-                <p v-if="report.score.missing_required_skills.length">待核实的必备技能 · {{ report.score.missing_required_skills.join('、') }}</p>
               </section>
-              <p v-if="report.source==='reference'" class="report-disclaimer">岗位要求来自招聘参考稿，待 HR 确认。</p>
               <p v-if="!report.requirements.length" class="hire-muted">当前暂无可核对的岗位证据。</p>
               <section v-for="group in reportGroups" :key="group.label" class="evidence-group">
                 <h3>{{ group.label }}</h3>
                 <article v-for="item in group.items" :key="item.id" class="evidence-item">
                   <div class="evidence-heading">
                     <p>{{ item.text }}</p>
-                    <ElTag size="small" effect="plain" :type="item.status==='supported'?'success':item.status==='not_met'?'danger':item.status==='related'?'primary':'info'">
+                    <ElTag v-if="item.status==='supported' || item.status==='related'" size="small" effect="plain" :type="item.status==='supported'?'success':'primary'">
                       {{ statusLabels[item.status] }}
                     </ElTag>
                   </div>
@@ -328,7 +324,6 @@ onBeforeUnmount(()=>{requestSequence++;reportSequence++;releaseAvatars()})
 .report-eyebrow,.report-status { color:var(--hire-accent-dark);font-size:12px; }
 .report-title h2 { margin-top:2px;font-size:16px; }
 .report-scroll { overflow:auto;padding:14px 16px 17px; }
-.report-disclaimer { margin-bottom:12px;padding:8px 10px;border-radius:8px;background:var(--hire-soft);font-size:12px;color:var(--hire-muted); }
 .evidence-group { display:grid;gap:7px;margin-bottom:14px; }
 .evidence-group h3 { font-size:14px; }
 .evidence-item { display:grid;gap:4px;padding:9px 10px;border:1px solid var(--hire-line);border-radius:8px;font-size:13px;line-height:1.55; }

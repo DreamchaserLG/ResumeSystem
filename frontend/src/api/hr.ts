@@ -96,11 +96,11 @@ export interface ResumeCardPage { items: ResumeCard[]; total: number; page: numb
 
 
 export interface JobMatchScore {
-  total:number; duty:number; skill:number; basis:'uncalibrated_positive_cosine'
-  duty_weight:number; skill_weight:number; missing_required_skills:string[]
+  total:number; semantic:number; structured:number; skill:number|null
+  semantic_weight:number; structured_weight:number; version:'evidence-v3'
 }
 export type RetrievalSource = 'title'|'reference'|'jd'|'reviewed'|'pending'
-export type RetrievalStatus = 'ranked'|'no_evidence'|'unindexed'|'needs_review'|'outside_requirements'
+export type RetrievalStatus = 'ranked'|'evidence_outside_recall'|'no_evidence'|'unindexed'|'needs_review'|'outside_requirements'
 export interface JobCandidatePage extends Omit<ResumeCardPage,'items'> {
   job: JobPostingReference & Pick<Job,'id'|'title'|'status'|'department_name'|'jd'|'requirements'|'required_skills'|'experience_tags'|'recruitment_start'|'recruitment_end'|'target_date'>
   items: (ResumeCard & {match_percent:number|null; retrieval_status?:RetrievalStatus; skill_coverage?:number|null})[]

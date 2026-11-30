@@ -91,6 +91,53 @@ const chartMax = computed(()=>{
   return Math.ceil(peak/4)*4
 })
 const ticks = computed(()=>Array.from({length:5},(_,index)=>chartMax.value*(4-index)/4))
+const plotW = 1000
+const plotH = 300
+type PlotPoint = {x:number;y:number;value:number;start:string}
+function smoothPath(points:PlotPoint[]) {
+  if (!points.length) return ''
+  if (points.length===1) return `M${points[0].x} ${points[0].y}`
+  let d = `M${points[0].x} ${points[0].y}`
+  for (let index=0;index<points.length-1;index+=1) {
+    const previous = points[index-1] ?? points[index]
+    const current = points[index]
+    const next = points[index+1]
+    const after = points[index+2] ?? next
+    const c1x = current.x+(next.x-previous.x)/6
+    const c1y = current.y+(next.y-previous.y)/6
+    const c2x = next.x-(after.x-current.x)/6
+    const c2y = next.y-(after.y-current.y)/6
+    d += ` C${c1x.toFixed(1)} ${c1y.toFixed(1)} ${c2x.toFixed(1)} ${c2y.toFixed(1)} ${next.x.toFixed(1)} ${next.y.toFixed(1)}`
+  }
+  return d
+}
+const trendPoints = computed<{key:string;label:string;tone:string;points:PlotPoint[]}[]>(()=>{
+  const trend = report.value?.trend ?? []
+  const count = trend.length
+  if (!count) return []
+  const max = chartMax.value || 1
+  return series.map(item=>({
+    key:item.key,
+    label:item.label,
+    tone:item.tone,
+    points:trend.map((bucket,index)=>({
+      x:(index+0.5)*plotW/count,
+      y:plotH-(bucket[item.key]/max)*plotH,
+      value:bucket[item.key],
+      start:bucket.start,
+    })),
+  }))
+})
+const trendLines = computed(()=>trendPoints.value.map(item=>{
+  const last = item.points[item.points.length-1]
+  return {
+    ...item,
+    line:smoothPath(item.points),
+    area:last ? `${smoothPath(item.points)} L${last.x.toFixed(1)} ${plotH} L${item.points[0].x.toFixed(1)} ${plotH} Z` : '',
+  }
+}))
+const showTrendDots = computed(()=>(report.value?.trend.length ?? 0)<=24)
+const dotStyle = (point:PlotPoint) => ({left:point.x/plotW*100+'%',top:point.y/plotH*100+'%'})
 const activeBucket = computed(()=>{
   const trend = report.value?.trend ?? []
   return trend.find(item=>item.start===selected.value)
@@ -106,21 +153,39 @@ const completion = computed(()=>{
   const filled = planned==null || gap==null ? null : planned-gap
   return {planned,gap,filled,rate:rateText(filled,planned),width:filled==null || !planned ? '0%' : filled*100/planned+'%'}
 })
+function funnelRate(count:number,total:number) {
+  if (!total) return '—'
+  const percent = count*100/total
+  if (percent>0 && percent<0.01) return '<0.01%'
+  return percent.toLocaleString('zh-CN',{maximumFractionDigits:2})+'%'
+}
+const funnel = computed(()=>{
+  const values = report.value?.funnel
+  if (!values) return []
+  const steps = [
+    {label:'投递人数',count:values.applicants,color:'#466482',icon:DocumentsOutline},
+    {label:'人才库',count:values.talent_pool,color:'#397387',icon:PeopleOutline},
+    {label:'安排面试',count:values.interviewed,color:'#287d7f',icon:CalendarOutline},
+    {label:'面试通过',count:values.offered,color:'#277562',icon:CheckmarkCircleOutline},
+    {label:'确认入职',count:values.onboarded,color:'#245b49',icon:BriefcaseOutline},
+  ]
+  return steps.map((item,index)=>{
+    const previous = steps[index-1]
+    return {
+      ...item,
+      from:previous?.label,
+      width:values.applicants ? item.count*100/values.applicants+'%' : '0%',
+      conversion:previous ? funnelRate(item.count,previous.count) : null,
+      share:funnelRate(item.count,values.applicants),
+      remaining:previous?.count ? previous.count-item.count : null,
+    }
+  })
+})
+const largestFunnelGap = computed(()=>funnel.value.reduce<typeof funnel.value[number] | undefined>((largest,item)=>
+  (item.remaining ?? 0)>(largest?.remaining ?? 0) ? item : largest,undefined))
 const statusOptions = computed(()=>[
   {code:'unassigned' as const,label:'未进入人才库',color:'#718090'}, ...(report.value?.options.talent_statuses ?? []),
 ])
-const selectionStatus = computed(()=>{
-  const scope=report.value?.scope
-  return [
-    scope?.job_status ? jobStatusLabel(scope.job_status) : undefined,
-    statusOptions.value.find(option=>option.code===scope?.status)?.label,
-  ].filter(Boolean).join(' · ') || '全部状态'
-})
-const selectionRows = computed(()=>statusOptions.value.flatMap(option=>{
-  const count = report.value?.selection.statuses[option.code] ?? 0
-  return count ? [{...option,count}] : []
-}))
-const maxSelection = computed(()=>Math.max(1,...selectionRows.value.map(item=>item.count)))
 function setPeriod(value:BoardPeriod) {
   if (period.value===value) return
   period.value=value
@@ -243,11 +308,8 @@ function exportReport() {
     ['开放岗位缺口',data.totals.gap,'人','计划减已入职，未设计划留空'],
     [],['趋势开始日期','趋势结束日期','新增申请','安排面试','首次录取'],
     ...data.trend.map(item=>[item.start,item.end,item.applications,item.interviews,item.offers]),
-    [],['本期招聘分布',selectionStatus.value,data.selection.people,'人'],
-    ['当前候选人状态','人数'],
-    ...selectionRows.value.map(item=>[item.label,item.count]),
-    [],['本期岗位分布','部门','人数'],
-    ...data.selection.jobs.map(item=>[item.title,item.department,item.people]),
+    [],['招聘漏斗（本期投递）','去重人数','占投递比例','较上一步转化率','较上一步尚未进入人数'],
+    ...funnel.value.map(item=>[item.label,item.count,item.share,item.conversion,item.remaining]),
     [],['人才状态（当前）','人数'],
     ...stageRows.value.map(item=>[item.label,item.count]),
     [],['部门','新增申请','安排面试','首次录取'],
@@ -345,7 +407,7 @@ function exportReport() {
         </section>
       </div>
 
-      <div class="trend-section">
+      <div class="analytics-grid">
         <section class="dashboard-panel trend-panel dashboard-enter" style="--enter-delay:230ms" aria-labelledby="dashboard-trend">
           <header class="panel-heading">
             <h2 id="dashboard-trend">招聘活动趋势</h2>
@@ -359,63 +421,62 @@ function exportReport() {
             <div class="chart-axis" aria-hidden="true"><span v-for="tick in ticks" :key="tick">{{ number(tick) }}</span></div>
             <div class="chart-content">
               <div class="chart-grid" aria-hidden="true"><i v-for="tick in ticks" :key="tick"></i></div>
+              <svg class="chart-line" :viewBox="`0 0 ${plotW} ${plotH}`" preserveAspectRatio="none"
+                aria-hidden="true" focusable="false">
+                <g v-for="item in trendLines" :key="item.key" :data-tone="item.tone">
+                  <path class="trend-area" :d="item.area"/>
+                  <path class="trend-stroke" :d="item.line" vector-effect="non-scaling-stroke"/>
+                </g>
+              </svg>
+              <div v-if="showTrendDots" class="chart-dots" aria-hidden="true">
+                <template v-for="item in trendPoints" :key="item.key">
+                  <i v-for="point in item.points" :key="item.key+point.start" :data-tone="item.tone"
+                    :style="dotStyle(point)"></i>
+                </template>
+              </div>
               <div class="chart-buckets" :style="{gridTemplateColumns:'repeat('+report.trend.length+',minmax(0,1fr))'}">
                 <button v-for="bucket in report.trend" :key="bucket.start" class="chart-bucket" type="button"
                   :aria-label="periodText(bucket.start,bucket.end)+'，'+series.map(item=>item.label+' '+bucket[item.key]).join('，')"
                   :aria-pressed="activeBucket?.start===bucket.start" @click="selected=bucket.start">
-                  <span class="chart-bars" aria-hidden="true">
-                    <i v-for="item in series" :key="item.key" :data-tone="item.tone" :data-zero="!bucket[item.key]"
-                      :style="{height:bucket[item.key]/chartMax*100+'%'}"></i>
-                  </span>
-                  <span class="bucket-label">{{ bucketLabel(bucket.start) }}</span>
+                  <span class="bucket-label" aria-hidden="true">{{ bucketLabel(bucket.start) }}</span>
                 </button>
               </div>
             </div>
           </div>
         </section>
-      </div>
 
-      <section class="selection-section dashboard-enter" style="--enter-delay:360ms"
-        aria-labelledby="dashboard-selection" :aria-busy="busy">
-        <header class="panel-heading selection-heading">
-          <h2 id="dashboard-selection">本期招聘分布</h2>
-          <span>{{ periodText(report.period.start,report.period.end) }} · {{ scopeLabel }} · {{ selectionStatus }} · {{ number(report.selection.people) }} 人</span>
-        </header>
-        <div class="analytics-grid secondary">
-          <section class="dashboard-panel" aria-labelledby="selection-status">
-            <header class="panel-heading"><h3 id="selection-status">候选人状态</h3></header>
-            <p class="panel-note">按本期投递候选人去重 · 取当前状态</p>
-            <ul v-if="selectionRows.length" class="stage-list selection-stages">
-              <li v-for="item in selectionRows" :key="item.code">
-                <button type="button" class="text-button" @click="changeStatus(status===item.code ? undefined : item.code)"
-                  :aria-pressed="status===item.code">{{ item.label }}</button>
-                <div class="stage-track" aria-hidden="true"><i :style="{width:shares(item.count,maxSelection),backgroundColor:item.color}"></i></div>
-                <strong>{{ number(item.count) }}</strong>
-              </li>
-            </ul>
-            <p v-else class="hire-empty">当前筛选暂无候选人。</p>
-          </section>
-          <section class="dashboard-panel" aria-labelledby="selection-jobs">
-            <header class="panel-heading"><h3 id="selection-jobs">岗位分布</h3></header>
-            <div v-if="report.selection.jobs.length" class="dashboard-table-wrap selection-table" tabindex="0" aria-label="本期岗位分布">
-              <table class="dashboard-table departments-table">
-                <thead><tr><th scope="col">岗位</th><th scope="col">候选人数</th></tr></thead>
-                <tbody>
-                  <tr v-for="item in report.selection.jobs" :key="item.id ?? 'unassigned'">
-                    <th scope="row">
-                      <button v-if="item.id!==null" type="button" class="text-button" @click="changeJob(item.id)">{{ item.title }}</button>
-                      <span v-else>{{ item.title }}</span>
-                      <small v-if="item.department">{{ item.department }}</small>
-                    </th>
-                    <td>{{ number(item.people) }}</td>
-                  </tr>
-                </tbody>
-              </table>
+        <section class="dashboard-panel funnel-panel dashboard-enter" style="--enter-delay:295ms" aria-labelledby="dashboard-funnel">
+          <header class="panel-heading"><h2 id="dashboard-funnel">招聘转化漏斗</h2></header>
+          <p class="panel-note">按本期投递候选人去重，统计其截至当前的进展</p>
+          <dl v-if="report.funnel.applicants" class="funnel-overview">
+            <div>
+              <dt>投递至入职</dt>
+              <dd><strong>{{ funnelRate(report.funnel.onboarded,report.funnel.applicants) }}</strong>
+                <span>{{ number(report.funnel.onboarded) }} / {{ number(report.funnel.applicants) }} 人</span></dd>
             </div>
-            <p v-else class="hire-empty">当前筛选暂无岗位分布。</p>
-          </section>
-        </div>
-      </section>
+            <div v-if="largestFunnelGap">
+              <dt>人数下降最多</dt>
+              <dd><strong>{{ number(largestFunnelGap.remaining) }} <small>人</small></strong>
+                <span>{{ largestFunnelGap.from }} → {{ largestFunnelGap.label }}</span></dd>
+            </div>
+          </dl>
+          <p v-else class="funnel-empty" role="status">本期暂无投递。</p>
+          <ol class="funnel-steps">
+            <li v-for="item in funnel" :key="item.label" :style="{'--stage-color':item.color}">
+              <div class="funnel-stage-name">
+                <span><i aria-hidden="true"><component :is="item.icon"/></i>{{ item.label }}</span>
+                <strong>{{ number(item.count) }} <small>人</small></strong>
+              </div>
+              <div class="funnel-track" aria-hidden="true"><i v-if="item.count" :style="{width:item.width}"></i></div>
+              <div class="funnel-stage-rates">
+                <span>占投递 <b>{{ item.share }}</b></span>
+                <span v-if="item.from">较上一步 <b>{{ item.conversion }}</b></span>
+                <span v-if="item.remaining!==null">尚未进入 <b>{{ number(item.remaining) }} 人</b></span>
+              </div>
+            </li>
+          </ol>
+        </section>
+      </div>
 
       <section class="selection-section dashboard-enter" style="--enter-delay:420ms"
         aria-labelledby="dashboard-profile" :aria-busy="busy">
@@ -532,6 +593,29 @@ function exportReport() {
 .panel-heading {display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;color:var(--board-muted);font-size:12px}
 .panel-heading h2 {color:#1d373d;font-size:16px;font-weight:730}
 .panel-note {margin:5px 0 12px;color:var(--board-muted);font-size:12px}
+.funnel-overview {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));margin:0 0 8px;
+  border:1px solid #d6e5df;border-radius:8px;background:#eff6f3}
+.funnel-overview>div {min-width:0;padding:8px 10px}
+.funnel-overview>div+div {border-inline-start:1px solid #d6e5df}
+.funnel-overview dt {color:#4a625d;font-size:12px;font-weight:600}
+.funnel-overview dd {display:grid;gap:2px;margin:0;color:#405b55;font-size:11px;line-height:1.35}
+.funnel-overview strong {color:#215648;font-size:22px;font-variant-numeric:tabular-nums}
+.funnel-overview strong small {font-size:12px;font-weight:550}
+.funnel-empty {margin:0 0 8px;padding:8px 10px;border-radius:7px;background:#eff6f3;color:var(--board-muted);font-size:12px}
+.funnel-steps {display:grid;margin:0;padding:0;list-style:none}
+.funnel-steps li {display:grid;gap:5px;padding-block:6px}
+.funnel-steps li+li {border-top:1px solid #e5eceb}
+.funnel-stage-name {display:flex;justify-content:space-between;align-items:center;gap:4px 8px;color:#253f46;font-size:13px;font-weight:650}
+.funnel-stage-name>span {display:inline-flex;align-items:center;gap:6px}
+.funnel-stage-name i {display:inline-grid;place-items:center;width:21px;height:21px;border-radius:5px;
+  color:var(--stage-color);background:color-mix(in srgb,var(--stage-color) 11%,white)}
+.funnel-stage-name svg {width:13px;height:13px}
+.funnel-stage-name strong {white-space:nowrap;font-size:15px;font-variant-numeric:tabular-nums}
+.funnel-stage-name small {color:var(--board-muted);font-size:11px;font-weight:500}
+.funnel-track {display:flex;justify-content:center;height:6px;border-radius:4px;background:#e9f0ef}
+.funnel-track i {min-width:2px;height:100%;border-radius:inherit;background:var(--stage-color)}
+.funnel-stage-rates {display:flex;flex-wrap:wrap;gap:2px 10px;color:#4b6269;font-size:11px;font-variant-numeric:tabular-nums}
+.funnel-stage-rates b {color:#293f45;font-weight:650}
 .analytics-grid.secondary {grid-template-columns:repeat(2,minmax(0,1fr));align-items:start}
 .selection-heading {margin-bottom:9px;padding-inline:2px}
 .selection-section h3 {font-size:14px;color:#214750}
@@ -552,27 +636,27 @@ function exportReport() {
 .chart-axis,.chart-grid {display:flex;flex-direction:column;justify-content:space-between}
 .chart-axis {margin-bottom:var(--trend-label-height);color:#586f7a;text-align:right;font-size:11px}
 .chart-axis span {transform:translateY(-50%);line-height:1}
-.chart-content {position:relative;min-width:0}
+.chart-content {position:relative;min-width:0;height:calc(var(--trend-plot-height) + var(--trend-label-height))}
 .chart-grid {position:absolute;inset:0 0 var(--trend-label-height);pointer-events:none}
 .chart-grid i {display:block;border-top:1px solid #e4ebeb}
-.chart-buckets {display:grid;height:100%;min-height:calc(var(--trend-plot-height) + var(--trend-label-height))}
-.chart-bucket {display:grid;grid-template-rows:minmax(0,1fr) var(--trend-label-height);min-width:0;padding:0 2px;border:0;border-radius:5px;background:transparent;color:#49616e;text-align:center;font:inherit;font-size:11px;cursor:pointer}
-.chart-bucket[aria-pressed=true],.chart-bucket:hover {background:#18816d0f}
-.chart-bars {--depth:clamp(2px,.35vw,5px);display:flex;align-items:end;justify-content:center;gap:calc(var(--depth) + 2px);padding-inline:4px}
-.chart-bars i {position:relative;width:min(19%,18px);border-radius:1px 1px 0 0;
-  background:linear-gradient(105deg,color-mix(in srgb,var(--bar-color) 72%,white),var(--bar-color));
-  box-shadow:3px 3px 5px -2px #1536405e}
-.chart-bars i[data-tone=teal] {--bar-color:var(--board-teal)}
-.chart-bars i[data-tone=blue] {--bar-color:var(--board-blue)}
-.chart-bars i[data-tone=gold] {--bar-color:var(--board-gold)}
-.chart-bars i::before,.chart-bars i::after {content:'';position:absolute;pointer-events:none}
-.chart-bars i::before {top:calc(-1 * var(--depth));left:0;right:calc(-1 * var(--depth));height:var(--depth);
-  background:color-mix(in srgb,var(--bar-color) 52%,white);
-  clip-path:polygon(0 100%,var(--depth) 0,100% 0,calc(100% - var(--depth)) 100%)}
-.chart-bars i::after {left:100%;top:calc(-1 * var(--depth));bottom:0;width:var(--depth);
-  background:color-mix(in srgb,var(--bar-color) 72%,#132c39);
-  clip-path:polygon(0 var(--depth),100% 0,100% calc(100% - var(--depth)),0 100%)}
-.chart-bars i[data-zero=true] {visibility:hidden}
+.chart-buckets {position:absolute;inset:0;display:grid}
+.chart-bucket {display:flex;align-items:flex-end;justify-content:center;min-width:0;padding:0 2px;border:0;border-radius:5px;background:transparent;color:#49616e;text-align:center;font:inherit;font-size:11px;cursor:pointer;transition:background-color 140ms ease}
+.chart-bucket[aria-pressed=true],.chart-bucket:hover {background:#18816d14}
+.chart-line {position:absolute;inset:0 0 var(--trend-label-height);display:block;width:100%;height:calc(100% - var(--trend-label-height));overflow:visible;pointer-events:none}
+.trend-stroke {fill:none;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
+.trend-area {stroke:none;opacity:.13}
+.chart-line g[data-tone=teal] .trend-stroke {stroke:var(--board-teal)}
+.chart-line g[data-tone=blue] .trend-stroke {stroke:var(--board-blue)}
+.chart-line g[data-tone=gold] .trend-stroke {stroke:var(--board-gold)}
+.chart-line g[data-tone=teal] .trend-area {fill:var(--board-teal)}
+.chart-line g[data-tone=blue] .trend-area {fill:var(--board-blue)}
+.chart-line g[data-tone=gold] .trend-area {fill:var(--board-gold)}
+.chart-dots {position:absolute;inset:0 0 var(--trend-label-height);pointer-events:none}
+.chart-dots i {position:absolute;width:7px;height:7px;margin:-3.5px 0 0 -3.5px;border-radius:50%;
+  background:#fff;box-shadow:0 0 0 1px #fffffff2}
+.chart-dots i[data-tone=teal] {border:1.8px solid var(--board-teal)}
+.chart-dots i[data-tone=blue] {border:1.8px solid var(--board-blue)}
+.chart-dots i[data-tone=gold] {border:1.8px solid var(--board-gold)}
 .bucket-label {padding:6px 0;white-space:nowrap}
 .stage-list {display:grid;gap:12px;list-style:none;padding:0;margin:15px 0 0}
 .stage-list li {display:grid;grid-template-columns:62px minmax(0,1fr) minmax(26px,auto);align-items:center;gap:8px;color:#405967;font-size:13px}

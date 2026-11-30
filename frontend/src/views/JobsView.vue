@@ -15,7 +15,7 @@ const catalog = ref<FtpCatalog>({enabled:false,synced_at:null,folders:[]})
 const location = ref('')
 type CreateKind = 'department'|'folder'|'job'
 const creating = ref<CreateKind>()
-const createLabels = {department:'部门',folder:'子级分类',job:'岗位'}
+const createLabels = {department:'文件夹',folder:'子文件夹',job:'岗位'}
 const newName = ref('')
 const newDepartment = ref<number>()
 const createError = ref('')
@@ -94,8 +94,11 @@ const breadcrumbs = computed(()=>{
   }
   return trail
 })
-const canCreate = computed(()=>catalog.value.enabled && !filteredMode.value &&
-  (location.value ? current.value?.folder?.writable : auth.isSuperAdmin))
+const canCreateFolder = computed(()=>!filteredMode.value &&
+  (location.value ? Boolean(current.value?.folder?.writable) : auth.isSuperAdmin))
+const canCreateJob = computed(()=>canCreateFolder.value && Boolean(location.value)
+  && Boolean(current.value?.folder) && !current.value?.folder?.job_id
+  && Boolean(current.value?.departmentId))
 const visibleRows = computed(()=>{
   const allowed=new Set(filtered.value.map(job=>job.id))
   return [...nodes.value.values()].filter(node=>{
@@ -322,14 +325,13 @@ function dateText(value:string) {
           <span v-if="filteredMode" class="hire-muted">搜索结果</span>
         </nav>
         <span v-if="catalog.synced_at" class="hire-muted job-sync-time">最近同步 {{ dateText(catalog.synced_at) }}</span>
-        <ElDropdown v-if="canCreate" trigger="click" @command="openCreate">
-          <ElButton :icon="AddOutline">新建</ElButton>
-          <template #dropdown><ElDropdownMenu>
-            <ElDropdownItem v-if="!location" command="department">部门</ElDropdownItem>
-            <ElDropdownItem v-else command="folder">子级分类</ElDropdownItem>
-            <ElDropdownItem v-if="current?.departmentId" command="job">岗位</ElDropdownItem>
-          </ElDropdownMenu></template>
-        </ElDropdown>
+        <span v-else-if="!catalog.enabled" class="hire-muted job-create-note">未配置文件服务器，新建暂不可用</span>
+        <div class="job-create-actions">
+          <ElButton v-if="canCreateFolder" :icon="FolderOpenOutline" :disabled="!catalog.enabled"
+            @click="openCreate(location ? 'folder' : 'department')">新建文件夹</ElButton>
+          <ElButton v-if="canCreateJob" type="primary" :icon="AddOutline" :disabled="!catalog.enabled"
+            @click="openCreate('job')">新增岗位</ElButton>
+        </div>
       </div>
       <div class="hire-toolbar job-toolbar">
         <ElSelect v-model="processType" placeholder="招聘流程" clearable aria-label="招聘流程">
@@ -622,6 +624,9 @@ function dateText(value:string) {
 .job-location {display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid var(--hire-line)}
 .job-location nav {display:flex;align-items:center;gap:8px;flex:1;flex-wrap:wrap}
 .job-location nav span {color:var(--hire-muted)}
+.job-create-actions {display:flex;align-items:center;gap:8px;margin-inline-start:auto;flex:none}
+.job-create-note {font-size:12px;white-space:nowrap}
+.job-create-actions :deep(.el-button+.el-button) {margin-inline-start:0}
 .job-sync-time {font-size:12px}
 .folder-title {text-align:left;white-space:normal;overflow-wrap:anywhere}
 .folder-title svg {color:#a67322}

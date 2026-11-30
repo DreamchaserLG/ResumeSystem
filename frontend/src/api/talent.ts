@@ -6,6 +6,7 @@ export interface TalentStatusOption { code: string; label: string; color: string
 export interface TalentCard {
   id: number; candidate_id: number; status: string; status_label: string | null
   entered_at: string; updated_at: string
+  onboarded_month?: string | null
   application_id: number; job_title: string | null; department_id: number; department_name: string
   name: string | null; city: string | null; target_role: string | null
   version_id: number; parse_status: string
@@ -21,6 +22,7 @@ export interface TalentSearchPage extends Omit<ResumeCardPage,'items'> {
 export interface TalentFollowup {
   id: number; author_id: number | null; author_name: string; body: string
   status: string | null; status_label: string | null; created_at: string
+  onboarded_month?: string | null
 }
 
 export interface TalentInterview {
@@ -29,6 +31,7 @@ export interface TalentInterview {
 
 export interface TalentWorkspace extends Pick<Detail,'rounds'|'original_mime_type'> {
   version_id: number | null
+  onboarded_month?: string | null
   interviews: TalentInterview[]
   followups: { items: TalentFollowup[]; next: number | null }
 }
@@ -49,8 +52,14 @@ export const listTalent = (params: { status?: string; capability?: string; depar
 
 export const talentDetail = (id: number) => api.get<TalentCard & { interviews: TalentInterview[] }>(`/talent/${id}`)
 export const talentWorkspace = (id: number) => api.get<TalentWorkspace>(`/talent/${id}/workspace`)
-export const searchTalent = (body: object, status?: string) =>
-  api.post<TalentSearchPage>('/talent/search' + (status ? '?status=' + encodeURIComponent(status) : ''), body)
+export const searchTalent = (body: object, filters:{status?:string; enteredMonth?:string; onboardedMonth?:string; talentId?:number}={}) => {
+  const params = new URLSearchParams()
+  if (filters.status) params.set('status', filters.status)
+  if (filters.enteredMonth) params.set('entered_month', filters.enteredMonth)
+  if (filters.onboardedMonth) params.set('onboarded_month', filters.onboardedMonth)
+  if (filters.talentId) params.set('talent_id', String(filters.talentId))
+  return api.post<TalentSearchPage>('/talent/search' + (params.size ? '?' + params : ''), body)
+}
 
 export const addTalent = (body: { application_id: number }) =>
   api.post<{ id: number; duplicate: boolean }>('/talent', body)
@@ -58,11 +67,16 @@ export const addTalent = (body: { application_id: number }) =>
 export const talentFollowups = (id: number, before?: number) =>
   api.get<{ items: TalentFollowup[]; next: number | null }>(`/talent/${id}/followups${before ? '?before=' + before : ''}`)
 
-export const addTalentFollowup = (id: number, body: {content:string; status?:string; status_label?:string}) =>
+export const addTalentFollowup = (id: number, body: {content:string; status?:string; status_label?:string; onboarded_month?:string}) =>
   api.post<TalentFollowup>(`/talent/${id}/followups`, body)
 
 export const deleteTalentFollowup = (talentId: number, noteId: number) =>
   api.delete(`/talent/${talentId}/followups/${noteId}`)
 
-export const scheduleTalentInterview = (id: number, body: { scheduled_at: string; note?: string | null }) =>
-  api.post<{ id: number }>(`/talent/${id}/interview`, body)
+export interface InterviewSchedule {scheduled_at:string;note:string|null}
+
+export const scheduleTalentInterview = (id: number, body: InterviewSchedule) =>
+  api.post<TalentInterview>(`/talent/${id}/interview`, body)
+
+export const scheduleApplicationInterview = (id:number, body:InterviewSchedule) =>
+  api.post<TalentInterview & {talent_id:number;talent_status:string}>('/talent/interviews', {application_id:id,...body})

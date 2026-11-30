@@ -189,6 +189,7 @@ def workspace_matches(session, departments, applications, policy, allowed, end_m
 
 
 def cards(session, auth, request, *, show_match=False, card_matches=False, talent_pool=False, talent_status=None,
+          talent_entered_month=None, talent_onboarded_month=None, talent_id=None,
           ranked_ids=None, unassigned_only=False):
     session.execute(text("SET LOCAL jit=off"))
     policy = session.execute(text("SELECT policy_version FROM search_state WHERE singleton")).scalar_one()
@@ -422,6 +423,19 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
                     WHERE id=coalesce(a.pending_version_id,a.active_version_id,a.submitted_version_id)
                       AND status=:parse_status)
     """ if request.parse_status else ""
+    talent_filters = []
+    if talent_pool and talent_entered_month is not None:
+        params["talent_entered_month"] = talent_entered_month
+        talent_filters.append("""
+          AND t.entered_at >= (CAST(:talent_entered_month AS date)::timestamp AT TIME ZONE 'Asia/Shanghai')
+          AND t.entered_at < ((CAST(:talent_entered_month AS date) + INTERVAL '1 month') AT TIME ZONE 'Asia/Shanghai')
+        """)
+    if talent_pool and talent_onboarded_month is not None:
+        params["talent_onboarded_month"] = talent_onboarded_month
+        talent_filters.append("AND t.status='hired' AND t.onboarded_month=:talent_onboarded_month")
+    if talent_pool and talent_id is not None:
+        params["talent_id"] = talent_id
+        talent_filters.append("AND t.id=:talent_id")
     scoped = f"""
         SELECT a.id,a.candidate_id,a.active_version_id AS version_id,a.job_id,coalesce(j.title,'简历库') AS job_title,a.status,a.submitted_at,
                a.pending_version_id,a.submitted_version_id,a.workflow_version,a.recruitment_stage,a.interview_round_id,
@@ -439,7 +453,7 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
           AND (cardinality(CAST(:followup_values AS text[]))=0 OR recent.body=ANY(CAST(:followup_values AS text[])))
           AND (CAST(:followup AS text) IS NULL OR (recent.body IS NOT NULL)=(:followup='recorded'))
           AND (CAST(:department AS bigint) IS NULL OR a.handling_department_id=:department)
-          {parse_filter} {stage_filter}
+          {parse_filter} {stage_filter} {" ".join(talent_filters)}
           {"AND recruitment_stalled(a.id)" if request.stalled else ""}
     """
     sql = "WITH scoped AS (" + scoped + ")"

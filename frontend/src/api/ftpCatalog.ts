@@ -1,4 +1,4 @@
-import { api } from './client'
+import { api, ApiError } from './client'
 
 export interface CatalogFolder {
   path: string
@@ -19,7 +19,14 @@ export type SyncStatus =
   | { status: 'complete'; folders: number; added: number; updated: number; deleted: number;
       unchanged: number; skipped: number; queued?: number; message?: string }
 
-export const fetchCatalog = () => api.get<FtpCatalog>('/job-catalog')
+export async function fetchCatalog(): Promise<FtpCatalog> {
+  try {
+    return await api.get<FtpCatalog>('/job-catalog')
+  } catch (error) {
+    if (error instanceof ApiError && error.status===404) return {enabled:false,synced_at:null,folders:[]}
+    throw error
+  }
+}
 export interface CatalogJobDetails {
   jd: string; requirements: string; required_skills: string[]; experience_tags: string[]
   recruitment_type: string; planned_headcount: number | null; target_date: string | null; source_category: string

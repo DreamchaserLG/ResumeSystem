@@ -1,4 +1,6 @@
 <script lang="ts">
+import { degreeCategory, degreeOptions, type Job } from '@/api/hr'
+
 type Facet = 'degree' | 'school' | 'domain' | 'gender'
 type Bounds = [number | null, number | null]
 export type FilterSelection = Partial<Record<Facet, string[]>> & {
@@ -7,10 +9,13 @@ export type FilterSelection = Partial<Record<Facet, string[]>> & {
   salaryRange?: Bounds
   experienceRange?: Bounds
   abilityQuery?: string
+  enteredMonth?: string
+  onboardedMonth?: string
 }
 export function filterSize(filters:FilterSelection) {
   return (filters.jobs?.length ?? 0) + Number(Boolean(filters.department))
-    + Number(Boolean(filters.salaryRange)) + Number(Boolean(filters.experienceRange))
+    + Number(Boolean(filters.salaryRange)) + Number(Boolean(filters.experienceRange)) + Number(Boolean(filters.enteredMonth))
+    + Number(Boolean(filters.onboardedMonth))
     + (filters.degree?.length ?? 0) + (filters.school?.length ?? 0)
     + (filters.domain?.length ?? 0) + Number(Boolean(filters.abilityQuery)) + (filters.gender?.length ?? 0)
 }
@@ -18,7 +23,9 @@ export function filterSize(filters:FilterSelection) {
 export function filterSearchBody(filters:FilterSelection) {
   const {department,jobs,salaryRange,experienceRange,abilityQuery,degree,school,domain,gender}=filters
   return {
-    department_id:department, job_ids:jobs?.map(Number) ?? [], facets:{degree,school,domain,gender},
+    department_id:department, job_ids:jobs?.map(Number) ?? [],
+    facets:{degree:degree && [...new Set(degree.flatMap(value=>value==='other' ? ['other','high_school'] : [value]))],
+      school,domain,gender},
     ability_query:abilityQuery,
     salary_min:salaryRange?.[0],salary_max:salaryRange?.[1],
     experience_min_months:experienceRange?.[0],experience_max_months:experienceRange?.[1],
@@ -28,13 +35,13 @@ export function filterSearchBody(filters:FilterSelection) {
 
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { ElButton, ElInput, ElSlider } from 'element-plus'
+import { ElButton, ElConfigProvider, ElDatePicker, ElInput, ElSlider } from 'element-plus'
+import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import { ChevronBackOutline } from '@vicons/ionicons5'
 import { api } from '@/api/client'
-import type { Job } from '@/api/hr'
 
 const props = defineProps<{ title:string; selected:FilterSelection; available:string[]; departments:{id:number;name:string}[];
-  jobs:Job[]; requiresDepartment:boolean }>()
+  jobs:Job[]; requiresDepartment:boolean; showEnteredMonth?:boolean; showOnboardedMonth?:boolean }>()
 const emit = defineEmits<{ close:[]; apply:[filters:FilterSelection] }>()
 const panel = ref<HTMLElement>()
 const salaryMax = 100000
@@ -43,7 +50,10 @@ const salary = ref<[number, number]>([props.selected.salaryRange?.[0] ?? 0, prop
 const experience = ref<[number, number]>([props.selected.experienceRange?.[0] ?? 0, props.selected.experienceRange?.[1] ?? experienceMax])
 const facets: Facet[] = ['degree', 'school', 'domain', 'gender']
 const draft = ref<Partial<Record<Facet, string[]>>>(
-  Object.fromEntries(facets.map(key => [key, [...(props.selected[key] ?? [])]])),
+  Object.fromEntries(facets.map(key => {
+    const values = props.selected[key] ?? []
+    return [key, key==='degree' ? [...new Set(values.map(degreeCategory))] : [...values]]
+  })),
 )
 
 type Choice = { facet:Facet; value:string; label:string }
@@ -51,9 +61,8 @@ type FilterGroup = { key:Facet; title:string; options:Choice[] }
 function choices(facet:Facet, values:[string, string][]): Choice[] {
   return values.map(([value,label]) => ({facet,value,label}))
 }
-const degrees = computed(() => props.available.includes('degree') ? choices('degree', [
-  ['high_school','高中'], ['associate','大专'], ['bachelor','本科'], ['master','硕士'], ['phd','博士'], ['other','其他学历'],
-]) : [])
+const degrees = computed(() => props.available.includes('degree')
+  ? degreeOptions.map(option=>({...option,facet:'degree' as const})) : [])
 const schools = computed(() => props.available.includes('school') ? choices('school', [
   ['is_985','985'], ['is_211','211'], ['is_double_first_class','双一流'], ['study_abroad','留学'], ['qs_top100','QS 前 100'],
 ]) : [])
@@ -79,6 +88,8 @@ watch(capabilityEnabled, async enabled => {
 
 const draftDepartment = ref(props.selected.department)
 const draftJobs = ref([...(props.selected.jobs ?? [])])
+const enteredMonth = ref(props.selected.enteredMonth ?? '')
+const onboardedMonth = ref(props.selected.onboardedMonth ?? '')
 const jobChoices = computed(()=>props.jobs.filter(job=>!props.requiresDepartment || job.department_id===draftDepartment.value))
 function selectDepartment(department?:number) {
   draftDepartment.value=department
@@ -117,6 +128,8 @@ function rangeText(range:[number,number], ceiling:number, format:(n:number)=>str
 }
 function clear() {
   abilityQuery.value=''
+  enteredMonth.value=''
+  onboardedMonth.value=''
   draft.value = {}
   selectDepartment()
   salary.value = [0, salaryMax]
@@ -131,6 +144,8 @@ function apply() {
   }
   if (props.available.includes('salary')) filters.salaryRange = bounds(salary.value, salaryMax)
   if (props.available.includes('experience')) filters.experienceRange = bounds(experience.value, experienceMax)
+  if (props.showEnteredMonth && enteredMonth.value) filters.enteredMonth = enteredMonth.value
+  if (props.showOnboardedMonth && onboardedMonth.value) filters.onboardedMonth = onboardedMonth.value
   if (props.departments.length && draftDepartment.value) filters.department=draftDepartment.value
   const jobs=jobChoices.value.map(job=>String(job.id))
   const selectedJobs=draftJobs.value.filter(job=>jobs.includes(job))
@@ -146,6 +161,22 @@ onMounted(() => panel.value?.focus({ preventScroll:true }))
       <h2>{{ title }}</h2>
     </header>
     <div class="filter-options">
+      <section v-if="showEnteredMonth" class="filter-group" aria-labelledby="filter-entered-month">
+        <header class="group-heading"><h3 id="filter-entered-month">入库月份</h3>
+          <button type="button" :aria-pressed="!enteredMonth" @click="enteredMonth=''">全部</button></header>
+        <ElConfigProvider :locale="zhCn">
+          <ElDatePicker v-model="enteredMonth" class="filter-month" type="month" format="YYYY 年 MM 月" value-format="YYYY-MM"
+            placeholder="选择入库月份" aria-label="入库月份" :editable="false" :append-to="panel"/>
+        </ElConfigProvider>
+      </section>
+      <section v-if="showOnboardedMonth" class="filter-group" aria-labelledby="filter-onboarded-month">
+        <header class="group-heading"><h3 id="filter-onboarded-month">入职月份</h3>
+          <button type="button" :aria-pressed="!onboardedMonth" @click="onboardedMonth=''">全部</button></header>
+        <ElConfigProvider :locale="zhCn">
+          <ElDatePicker v-model="onboardedMonth" class="filter-month" type="month" format="YYYY 年 MM 月" value-format="YYYY-MM"
+            placeholder="选择入职月份" aria-label="入职月份" :editable="false" :append-to="panel"/>
+        </ElConfigProvider>
+      </section>
       <section v-if="departments.length" class="filter-group" aria-labelledby="filter-department">
         <header class="group-heading"><h3 id="filter-department">部门</h3>
           <button type="button" :aria-pressed="!draftDepartment" @click="selectDepartment()">全部</button></header>
@@ -165,7 +196,7 @@ onMounted(() => panel.value?.focus({ preventScroll:true }))
         </div>
       </section>
       <section v-if="degrees.length" class="filter-group" aria-labelledby="filter-degree">
-        <header class="group-heading"><h3 id="filter-degree">学历要求</h3>
+        <header class="group-heading"><h3 id="filter-degree">学历</h3>
           <button type="button" :aria-pressed="!draft.degree?.length" @click="draft.degree=[]">全部</button></header>
         <div class="filter-choices">
           <button v-for="choice in degrees" :key="choice.value" type="button" class="facet-choice"
@@ -235,6 +266,7 @@ onMounted(() => panel.value?.focus({ preventScroll:true }))
 .group-heading h3 {font-size:13px}
 .group-heading button:not(.el-button) {border:1px solid #e1e8eb;border-radius:5px;padding:3px 7px;background:#fff;font-size:11px;cursor:pointer;color:var(--hire-muted)}
 .group-heading button[aria-pressed=true] {border-color:#badbd4;background:#edf8f5;color:var(--hire-accent-dark)}
+.filter-group :deep(.filter-month) {width:100%}
 .ability-history {margin-top:9px}
 .ability-history small {color:var(--hire-muted)}
 .filter-choices {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}

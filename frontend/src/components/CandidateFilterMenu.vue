@@ -6,7 +6,7 @@ import type { Job } from '@/api/hr'
 import ResumeFilters, { filterSize, type FilterSelection } from './ResumeFilters.vue'
 
 const props = defineProps<{ title:string; selected:FilterSelection; available:string[]; jobs:Job[];
-  departments:{id:number;name:string}[]; requiresDepartment:boolean; searchQuery:string }>()
+  departments:{id:number;name:string}[]; requiresDepartment:boolean; searchQuery:string; showEnteredMonth?:boolean; showOnboardedMonth?:boolean }>()
 const emit = defineEmits<{ apply:[filters:FilterSelection]; search:[query:string] }>()
 const open = ref(false)
 const button = ref<InstanceType<typeof ElButton>>()
@@ -43,7 +43,8 @@ function apply(filters:FilterSelection) {
     <ElInput v-model="searchDraft" class="candidate-search" placeholder="搜索姓名或岗位" aria-label="搜索姓名或岗位"
       :prefix-icon="SearchOutline" :maxlength="80" clearable @keyup.enter="submitSearch" @clear="submitSearch"/>
     <ElPopover v-model:visible="open" placement="bottom-end" trigger="click" :persistent="false"
-      width="min(384px, calc(100vw - 22px))" :show-arrow="false" popper-class="candidate-filter-popover">
+      width="min(384px, calc(100vw - 22px))" :show-arrow="false"
+      :popper-class="showEnteredMonth ? 'candidate-filter-popover calendar-filter-popover' : 'candidate-filter-popover'">
       <template #reference>
         <ElButton ref="button" class="candidate-filter-button" :icon="FunnelOutline"
           aria-haspopup="dialog" :aria-expanded="open">
@@ -51,7 +52,8 @@ function apply(filters:FilterSelection) {
         </ElButton>
       </template>
       <ResumeFilters v-if="open" :title="title" :selected="selected" :available="available"
-        :jobs="jobs" :departments="departments" :requires-department="requiresDepartment" @apply="apply" @close="close"/>
+        :jobs="jobs" :departments="departments" :requires-department="requiresDepartment"
+        :show-entered-month="showEnteredMonth" :show-onboarded-month="showOnboardedMonth" @apply="apply" @close="close"/>
     </ElPopover>
   </div>
 </template>
@@ -66,4 +68,6 @@ function apply(filters:FilterSelection) {
   padding:0;height:min(590px,calc(100dvh - 156px));display:grid;min-height:180px;overflow:hidden;
   border:1px solid #d6e2e6;border-radius:14px;box-shadow:0 15px 45px rgba(33,55,68,.18)
 }
+:global(.el-popper.calendar-filter-popover) {overflow:visible}
+:global(.calendar-filter-popover .local-filters) {border-radius:inherit}
 </style>

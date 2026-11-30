@@ -1,6 +1,18 @@
 import { api } from './client'
 
 export interface Department { id: number; name: string; company_id?: number; company_name?: string }
+export const degreeOptions = [
+  { value:'associate', label:'大专' },
+  { value:'bachelor', label:'本科' },
+  { value:'master', label:'硕士' },
+  { value:'phd', label:'博士' },
+  { value:'other', label:'其他' },
+] as const
+export type DegreeCategory = typeof degreeOptions[number]['value']
+export const degreeCategory = (value:string):DegreeCategory =>
+  degreeOptions.find(option=>option.value===value)?.value ?? 'other'
+export const degreeLabel = (value:string) => degreeOptions.find(option=>option.value===degreeCategory(value))?.label
+
 export const jobStatusOptions = [
   { value: 'paused', label: '未开始' },
   { value: 'open', label: '进行中' },

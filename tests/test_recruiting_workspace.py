@@ -1,4 +1,5 @@
 """Exercise upload retries, OR facets and private follow-ups against a migrated database."""
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 import json
 from types import SimpleNamespace
@@ -176,3 +177,50 @@ def test_workspace_resume_roundtrip_and_analysis(monkeypatch):
                 client.post(f"/api/v1/hr/applications/{application_id}/purge",headers=hr,json={"reason":"清理测试简历"})
             with owner_engine.begin() as connection:
                 connection.execute(text("DELETE FROM job WHERE id=:id"),{"id":job_id})
+
+
+def test_talent_workspace_restores_interview_timeline_and_lookup(monkeypatch):
+    monkeypatch.setattr(uploads, "schedule_parse", lambda version: process_resume.run(version))
+    with TestClient(app) as client:
+        admin = login(client, "admin@company.internal", "admin123")
+        hr = login(client, "hr.tech@company.internal", "hr123456")
+        other = login(client, "hr.market@company.internal", "dev123456")
+        created = client.post("/api/v1/hr/jobs", headers=admin, json={
+            "title": f"人才工作台验收-{uuid4().hex[:8]}", "department_id": 1, "jd": "负责技术支持", "rounds": [],
+        })
+        assert created.status_code == 201, created.text
+        job_id = created.json()["id"]
+        application_id = None
+        try:
+            uploaded = client.post("/api/v1/applications", headers=hr, params={"job_id": job_id}, files={
+                "file": ("workspace.docx", docx_bytes(["姓名：验收样例", "技能：Python"]),
+                         "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+            })
+            assert uploaded.status_code == 202, uploaded.text
+            application_id = uploaded.json()["application_id"]
+            added = client.post("/api/v1/talent", headers=hr, json={"application_id": application_id})
+            assert added.status_code == 201, added.text
+            talent_id = added.json()["id"]
+            base = f"/api/v1/talent/{talent_id}"
+            first = (datetime.now(timezone.utc) + timedelta(days=2)).replace(microsecond=0)
+            payload = {"scheduled_at": first.isoformat(), "note": "已确认面试时间"}
+            assert client.post(base+"/interview", headers=other, json=payload).status_code == 404
+            booked = client.post(base+"/interview", headers=hr, json=payload)
+            assert booked.status_code == 201, booked.text
+            assert booked.json()["created_at"] and booked.json()["note"] == payload["note"]
+            assert client.post(base+"/interview", headers=hr, json=payload).status_code == 422
+            note = client.post(base+"/followups", headers=hr,
+                               json={"content": "面试通过", "status": "pending_onboard"})
+            assert note.status_code == 201, note.text
+            workspace = client.get(base+"/workspace", headers=hr).json()
+            assert workspace["interviews"] == [booked.json()]
+            assert workspace["followups"]["items"][0]["id"] == note.json()["id"]
+            search = "/api/v1/talent/search"
+            located = client.post(search, headers=hr, params={"talent_id": talent_id}, json={"size": 1}).json()
+            assert located["items"][0]["talent_status"] == "pending_onboard"
+            assert client.post(search, headers=other, params={"talent_id": talent_id}, json={}).json()["total"] == 0
+        finally:
+            if application_id is not None:
+                client.post(f"/api/v1/hr/applications/{application_id}/purge", headers=admin, json={"reason": "清理验收数据"})
+            with owner_engine.begin() as connection:
+                connection.execute(text("DELETE FROM job WHERE id=:id"), {"id": job_id})

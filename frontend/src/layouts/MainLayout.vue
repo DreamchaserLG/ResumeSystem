@@ -13,8 +13,6 @@ import {
   PeopleOutline,
   GitNetworkOutline,
   GridOutline,
-  PersonAddOutline,
-  WalletOutline,
   ListOutline,
 } from '@vicons/ionicons5'
 import ProfileMenu from '@/components/ProfileMenu.vue'
@@ -59,9 +57,7 @@ const menuItems = computed(()=>[
   { label: '简历管理', key: 'applications', icon: DocumentsOutline },
   { label: '人才管理', key: 'talent', icon: GitNetworkOutline },
   ...(auth.isSuperAdmin ? [
-    {label:'入职人员',key:'hires',icon:PersonAddOutline},
     {label:'招聘看板',key:'recruitment-board',icon:GridOutline},
-    {label:'招聘花费',key:'recruitment-costs',icon:WalletOutline},
     {label:'操作日志',key:'audit',icon:ListOutline},
   ] : []),
 ])

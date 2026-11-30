@@ -28,6 +28,7 @@ const actionNames: Record<string,string> = {
   resume_batch_reconstruction_import:'导入批量重建简历', resume_hq_candidate_suggestion:'导入待关联简历',
   resume_reparse:'重新解析简历', resume_gender_backfill:'补录简历性别字段', view_resume_detail:'查看简历详情',
   view_resume_preview:'预览简历', view_original_pdf:'查看简历原件', download_original:'下载简历原件',
+  ftp_resume_layout_updated:'更新 FTP 简历版式',
   original_grant:'授权查看简历原件', view_job_candidate_evidence:'查看岗位匹配详情', recruiting_match:'分析岗位匹配',
   field_review:'复核简历字段', application_purge:'清理简历申请', application_transfer:'调剂候选人',
   application_hq_consolidation:'归集总部简历申请', recruitment_stage_change:'调整招聘阶段', recruiting_followup:'记录招聘跟进',

@@ -5,7 +5,7 @@ from unicodedata import normalize
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
@@ -253,14 +253,43 @@ def _rendered_image(session, key):
         raise HTTPException(404, "脱敏预览不可用，请重新解析") from exc
 
 
+def _full_resume_page(session, version, page):
+    from app.parsing.preview import render_full_page
+
+    document = session.execute(text("""
+        SELECT d.object_key,d.mime_type,p.full_object_key
+        FROM resume_version v JOIN resume_document d ON d.id=v.document_id
+        LEFT JOIN resume_preview_page p ON p.version_id=v.id AND p.page_no=:page
+        WHERE v.id=:version
+    """), {"version": version, "page": page}).mappings().one_or_none()
+    if document is None:
+        raise HTTPException(404, "简历原版预览不可用")
+    try:
+        if document["full_object_key"]:
+            return FileResponse(open_file(document["full_object_key"]), media_type="image/png", headers=SAFE_HEADERS)
+        content = render_full_page(open_file(document["object_key"]), document["mime_type"], page)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise HTTPException(404, "简历原版预览不可用，请核对文件") from exc
+    if content is None:
+        raise HTTPException(404, "简历原版预览不可用，Word 文件可重新解析后再查看")
+    return Response(content, media_type="image/png", headers=SAFE_HEADERS)
+
+
 @router.get("/applications/{application_id}/preview")
 def preview(application_id: int, page: int = Query(1, ge=1, le=40), version: int | None = Query(None, gt=0),
+            layout: Literal["masked", "original"] = "masked",
             auth: AuthContext = Depends(require_recruitment_access)):
     with _scope(auth) as s:
         app = _get(s, auth, application_id)
         current = app["active_version_id"]
         if version is not None and current != version:
             raise HTTPException(409, "简历版本已更新，请刷新")
+        if layout == "original":
+            result = _full_resume_page(s, current, page)
+            if page == 1:
+                audit(s, auth.user_id, "view_resume_preview", application_id,
+                      {"version_id": current, "layout": layout})
+            return result
         key = s.execute(text("""
             SELECT coalesce((SELECT CASE WHEN pp.photo_object_key IS NOT NULL AND EXISTS (
                     SELECT 1 FROM field_usage_policy p JOIN search_state st USING(policy_version)

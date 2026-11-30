@@ -112,9 +112,10 @@ def process_resume(version_id: int):
         if not any(s.raw_text and not s.is_sensitive and s.raw_text.strip("█ ") for s in pd.spans):
             raise ValueError("未取得可用文本")
         from app.parsing.preview import render_preview
+        full_word_pages = {}
         try:
             # Generated files stay private; current preview policy is checked when served.
-            pages, avatar = render_preview(path, mime_type, pd, True)
+            pages, avatar = render_preview(path, mime_type, pd, True, full_word_pages=full_word_pages)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             logger.warning("Page preview could not be rendered for version %s", version_id)
             pages, avatar = [], None
@@ -137,7 +138,12 @@ def process_resume(version_id: int):
                 photo_key = save_preview(photo, f"resume-photo-version-{version_id}-{index}") if photo else None
                 if photo_key:
                     rendered_keys.append(photo_key)
-                page_rows.append({"version_id": version_id, "page_no": index, "object_key": key, "photo_object_key":photo_key})
+                full_key = None
+                if full_page := full_word_pages.pop(index, None):
+                    full_key = save_preview(full_page, f"resume-full-version-{version_id}-{index}")
+                    rendered_keys.append(full_key)
+                page_rows.append({"version_id": version_id, "page_no": index, "object_key": key,
+                                  "photo_object_key": photo_key, "full_object_key": full_key})
             avatar_key = save_preview(avatar, f"resume-avatar-{version_id}") if avatar else None
             if avatar_key:
                 rendered_keys.append(avatar_key)

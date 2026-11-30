@@ -8,7 +8,6 @@ import sys
 from tempfile import TemporaryDirectory
 
 from app.core.extraction import PRIVATE_LABELS, SENSITIVE, masked, norm, sensitive_regions
-from app.parsing import pipeline
 
 MAX_PAGES = 40
 MAX_SIDE = 1800
@@ -115,9 +114,35 @@ def _pdf_text_boxes(page, scale):
     return boxes
 
 
-def _pdf(path, doc, avatar_allowed):
+def _pdf_image(page, *, annotations=False):
     import pymupdf
     from PIL import Image
+
+    zoom = min(2.0, MAX_SIDE / max(page.rect.width, page.rect.height))
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False, annots=annotations)
+    return Image.frombytes("RGB", (pix.width, pix.height), pix.samples), zoom
+
+
+def render_full_page(path, mime, page_no):
+    """Render one page from the stored original for the authorized HR viewer."""
+    import pymupdf
+    from PIL import Image, ImageOps
+
+    if mime == "application/pdf":
+        with pymupdf.open(path) as pdf:
+            if page_no > len(pdf):
+                return None
+            return _encoded(_pdf_image(pdf[page_no - 1], annotations=True)[0])
+    if mime.startswith("image/") and page_no == 1:
+        with Image.open(path) as original:
+            image = ImageOps.exif_transpose(original).convert("RGB")
+            image.thumbnail((MAX_SIDE, MAX_SIDE))
+            return _encoded(image)
+    return None
+
+
+def _pdf(path, doc, avatar_allowed, full_pages=None):
+    import pymupdf
 
     pages = []
     avatar = None
@@ -127,9 +152,9 @@ def _pdf(path, doc, avatar_allowed):
                 break
             if not page.rect.width or not page.rect.height:
                 continue
-            zoom = min(2.0, MAX_SIDE/max(page.rect.width, page.rect.height))
-            pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False, annots=False)
-            image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            image, zoom = _pdf_image(page)
+            if full_pages is not None:
+                full_pages[index] = _encoded(image)
             spans = [span for span in doc.spans if span.locator.get("page") == index
                      and (span.extraction_method == "ocr" or span.span_kind == "photo")]
             photos, boxes = _span_boxes(spans, lambda s: 72*zoom/s.locator["ocr_dpi"] if s.locator.get("ocr_dpi") else zoom/2)
@@ -226,7 +251,7 @@ def _text_preview(document):
     return pages
 
 
-def render_preview(path, mime, document, avatar_allowed):
+def render_preview(path, mime, document, avatar_allowed, *, full_word_pages=None):
     if mime.startswith("image/"):
         from PIL import Image
 
@@ -240,6 +265,8 @@ def render_preview(path, mime, document, avatar_allowed):
     office = shutil.which("libreoffice") or shutil.which("soffice")
     if not office:
         return _text_preview(document), None
+    from app.parsing import pipeline
+
     with TemporaryDirectory(prefix="resume-word-preview-") as directory:
         try:
             subprocess.run([sys.executable, "-m", "app.parsing.doc_convert", path, directory, "pdf"],
@@ -249,6 +276,6 @@ def render_preview(path, mime, document, avatar_allowed):
             for page in mapped.pages[:MAX_PAGES]:
                 if page.page_no not in mapped.meta.get("ocr_pages", []):
                     mapped.spans.extend(pipeline.detect_photo_on_pdf_page(converted, page.page_no))
-            return _pdf(converted, mapped, avatar_allowed)
+            return _pdf(converted, mapped, avatar_allowed, full_word_pages)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             return _text_preview(document), None

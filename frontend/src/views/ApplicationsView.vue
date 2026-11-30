@@ -131,6 +131,7 @@ const menuFilters=computed(()=>{
     department:auth.isSuperAdmin ? filters.value.department ?? shortcut.department_id : undefined }
 })
 const displayName=(row:ResumeCard)=>row.name || '申请 #'+row.id
+const genderLabels:Record<string,string>={male:'男',female:'女',other:'非二元'}
 const currentMatchHits=computed(()=>current.value?.match_skills?.filter(skill=>skill.matched).length ?? 0)
 const preferredImportJob=computed(()=>incomingJob.value ??
   (menuFilters.value.jobs?.length===1 ? positive(menuFilters.value.jobs[0]) : undefined))
@@ -436,6 +437,7 @@ function tagValue(tag:ResumeCard['tags'][number]) {
                 <section v-if="candidateOverview" class="candidate-info" aria-label="基本信息">
                   <h3>基本信息</h3>
                   <dl class="candidate-summary">
+                    <div v-if="current.gender"><dt>性别</dt><dd>{{ genderLabels[current.gender] || current.gender }}</dd></div>
                     <div v-if="candidateOverview.degree"><dt>最高学历</dt><dd>{{ candidateOverview.degree }}</dd></div>
                     <div v-if="current.tags.some(tag=>tag.type==='experience')"><dt>工作经验</dt><dd>{{ current.tags.filter(tag=>tag.type==='experience').map(tagValue).join('') }}</dd></div>
                     <div v-if="current.current_company || current.recent_company"><dt>当前公司</dt><dd>{{ current.current_company || current.recent_company }}</dd></div>

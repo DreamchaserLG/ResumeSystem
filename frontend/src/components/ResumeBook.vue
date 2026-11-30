@@ -96,7 +96,7 @@ async function getPage(page: number, epoch: number) {
   const cached = images.get(page)
   if (cached) return cached
   const { id, version_id } = props.resume
-  const blob = await api.get<Blob>(`/hr/applications/${id}/preview?page=${page}&version=${version_id}`)
+  const blob = await api.get<Blob>(`/hr/applications/${id}/preview?page=${page}&version=${version_id}&layout=original`)
   if (epoch !== generation) return ''
   const url = URL.createObjectURL(blob)
   images.set(page, url)
@@ -161,7 +161,7 @@ function turnPage() { return flip(current.value < count.value ? current.value + 
       </div>
       <div class="reader-actions"><RouterLink v-if="!embedded" :to="'/applications/' + resume.id">申请详情</RouterLink>
         <button v-if="pdfOriginal" type="button" class="reader-fit" :disabled="pdfLoading" :aria-pressed="pdfMode"
-          @click="openPdf">{{ pdfLoading?'载入中…':pdfMode?'脱敏预览':'查看 PDF 原件' }}</button>
+          @click="openPdf">{{ pdfLoading?'载入中…':pdfMode?'逐页预览':'查看 PDF 原件' }}</button>
         <div v-if="active && !pdfMode" class="reader-zoom" aria-label="简历缩放">
           <button type="button" aria-label="缩小简历" :disabled="zoom<=.6" @click="zoomBy(-.1)">−</button>
           <span>{{ Math.round(zoom*100) }}%</span>

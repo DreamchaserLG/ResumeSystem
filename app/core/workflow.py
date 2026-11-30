@@ -212,8 +212,8 @@ def corrected_version(connection, application, correction):
         SELECT :new,gender,address FROM resume_card_private WHERE version_id=:old
     """), {"new": new, "old": old})
     connection.execute(text("""
-        INSERT INTO resume_preview_page(version_id,page_no,object_key,photo_object_key)
-        SELECT :new,page_no,object_key,photo_object_key FROM resume_preview_page WHERE version_id=:old
+        INSERT INTO resume_preview_page(version_id,page_no,object_key,photo_object_key,full_object_key)
+        SELECT :new,page_no,object_key,photo_object_key,full_object_key FROM resume_preview_page WHERE version_id=:old
     """), {"new": new, "old": old})
     anchor = ensure_review_anchor(connection, new, correction.record_no)
     apply_correction(connection, new, correction.record_no, correction.field_key, correction.value, correction.action,
@@ -331,6 +331,8 @@ def purge_application(connection, row, actor, reason):
                   JOIN resume_document d ON d.id=v.document_id WHERE d.candidate_id=:c
             UNION SELECT p.photo_object_key FROM resume_preview_page p JOIN resume_version v ON v.id=p.version_id
                   JOIN resume_document d ON d.id=v.document_id WHERE d.candidate_id=:c AND p.photo_object_key IS NOT NULL
+            UNION SELECT p.full_object_key FROM resume_preview_page p JOIN resume_version v ON v.id=p.version_id
+                  JOIN resume_document d ON d.id=v.document_id WHERE d.candidate_id=:c AND p.full_object_key IS NOT NULL
             ON CONFLICT DO NOTHING
         """), {"c": candidate})
         connection.execute(text("DELETE FROM resume_version USING resume_document d WHERE d.id=document_id AND d.candidate_id=:c"), {"c": candidate})

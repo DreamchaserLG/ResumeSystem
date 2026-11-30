@@ -7,7 +7,7 @@ from PIL import Image
 from app.core.extraction import masked, sensitive_regions
 from app.parsing.ir import ParsedDocument, Span
 from app.parsing.docx_parser import parse_docx
-from app.parsing.preview import render_preview
+from app.parsing.preview import render_full_page, render_preview
 
 
 def test_labelled_contact_masks_only_the_value():
@@ -65,6 +65,11 @@ def test_pdf_redacts_contact_glyphs_and_can_show_photo(tmp_path):
         assert sum(r < 100 and g < 100 and b < 100 for r,g,b in image.crop((45,83,128,114)).getdata()) > 12
         assert (237,241,245) in set(image.crop((130,82,425,116)).getdata())
         assert sum(r < 100 and g < 100 and b < 100 for r,g,b in image.crop((245,83,500,114)).getdata()) > 12
+    full_page = render_full_page(str(path), "application/pdf", 1)
+    full = Image.open(BytesIO(full_page)).convert("RGB")
+    assert full.getpixel((650, 250)) == (100, 149, 237)
+    assert (237, 241, 245) not in set(full.crop((130, 82, 425, 116)).getdata())
+    assert render_full_page(str(path), "application/pdf", 2) is None
 
 
 def test_image_keeps_non_sensitive_lines_and_removes_sensitive_pixels(tmp_path):

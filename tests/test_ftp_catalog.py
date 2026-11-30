@@ -63,8 +63,16 @@ def test_windows_listing_fallback_and_filename_rules():
 
     source = ftp.FtpSource(IIS())
     directory, file = source.list("")
-    assert directory == ftp.Entry("2026入职", True)
-    assert source.fingerprint(file.name, file) == (125, "20260822071000")
+    assert directory == ftp.Entry("2026入职", True, 0, "20260822151000")
+    assert file == ftp.Entry("简历 1.pdf", False, 125, "20260822151000")
+    # 目录列表已带时间，fingerprint 不再单独发 MDTM
+    assert source.fingerprint(file.name, file) == (125, "20260822151000")
+    # 列表未给时间时仍回退到 MDTM
+    blank = ftp.Entry("简历 2.pdf", False, 88, "")
+    assert source.fingerprint(blank.name, blank) == (88, "20260822071000")
+    # 比对统一截到分钟，兼容库里的秒级历史值
+    assert ftp.modified_minute("20260822151000") == ftp.modified_minute("20260822151059")
+    assert ftp.modified_minute(None) == ""
     assert ftp.valid_name("技术研发 / Linux") is False
     assert ftp.valid_name("COM1.txt") is False
     assert ftp.valid_name("技术研发") is True

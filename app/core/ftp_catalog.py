@@ -185,7 +185,8 @@ def _write_file(connection, source, folder, job_id, entry, previous, created_obj
     if len(path.encode()) > 1200:
         raise ftp.CatalogError("FTP 简历路径超出限制")
     size, modified = source.fingerprint(path, entry)
-    if previous and previous["present"] and (previous["file_size"], previous["modified"]) == (size, modified):
+    if (previous and previous["present"] and previous["file_size"] == size
+            and ftp.modified_minute(previous["modified"]) == ftp.modified_minute(modified)):
         return "unchanged", None
     params = {"path": path, "folder": folder.path, "job": job_id, "department": folder.department,
               "size": size, "modified": modified, "filename": entry.name, "mime": ftp.file_mime(entry.name)}

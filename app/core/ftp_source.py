@@ -20,10 +20,32 @@ MIME = {
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
 }
-DOS_ENTRY = re.compile(r"^\d{2}-\d{2}-\d{2,4}\s+\d{1,2}:\d{2}(?:AM|PM)\s+(<DIR>|\d+)\s+(.+)$", re.I)
+DOS_ENTRY = re.compile(r"^(\d{2}-\d{2}-\d{2,4})\s+(\d{1,2}:\d{2})\s*(AM|PM)\s+(<DIR>|\d+)\s+(.+)$", re.I)
 UNIX_ENTRY = re.compile(r"^([d-])[rwxstST-]{9}\s+\d+\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\S+\s+\S+\s+(.+)$")
 MODIFIED = re.compile(r"\d{14}(?:\.\d+)?")
 DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)", re.I)
+
+
+def dos_modified(date: str, clock: str, meridiem: str) -> str:
+    """把 IIS 的 11-30-26 11:42AM 规范成 14 位时间戳（DOS 精度只到分钟，秒补 00）。
+
+    有了它，目录列表里的时间就能直接参与比对，不必再为每个文件单独发 MDTM。
+    """
+    month, day, year = date.split("-")
+    hour_text, minute = clock.split(":")
+    year_value = int(year)
+    if year_value < 100:
+        year_value += 2000
+    hour_value = int(hour_text) % 12
+    if meridiem.upper() == "PM":
+        hour_value += 12
+    return f"{year_value:04d}{int(month):02d}{int(day):02d}{hour_value:02d}{int(minute):02d}00"
+
+
+def modified_minute(value: str | None) -> str:
+    """时间戳比对统一截到分钟：库里的旧值是 MDTM 的精确秒，列表值是分钟，截断后才可比。"""
+    return (value or "")[:12]
+
 
 
 class CatalogError(Exception):
@@ -97,16 +119,18 @@ class FtpSource:
             dos = DOS_ENTRY.fullmatch(line)
             unix = UNIX_ENTRY.fullmatch(line)
             if dos:
-                size, name = dos.groups()
+                date, clock, meridiem, size, name = dos.groups()
                 directory = size.upper() == "<DIR>"
+                modified = dos_modified(date, clock, meridiem)
             elif unix:
                 kind, size, name = unix.groups()
                 directory = kind == "d"
+                modified = ""
             elif line.startswith("l"):
                 continue
             else:
                 raise CatalogError("FTP 返回了无法识别的目录列表")
-            result.append(Entry(name, directory, 0 if directory else int(size)))
+            result.append(Entry(name, directory, 0 if directory else int(size), modified))
         return self._validated(result)
 
     @staticmethod
@@ -145,7 +169,7 @@ class FtpSource:
             data.extend(block)
 
         self.client.retrbinary(f"RETR {path}", append)
-        if len(data) != size or self.modified(path) != modified:
+        if len(data) != size or modified_minute(self.modified(path)) != modified_minute(modified):
             raise CatalogError("FTP 文件在同步期间发生变化，请稍后重试")
         return bytes(data)
 

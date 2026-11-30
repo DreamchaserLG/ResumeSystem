@@ -362,12 +362,13 @@ function tagValue(tag:ResumeCard['tags'][number]) {
       :class="{ 'mobile-details':mobileDetails && current }">
       <aside class="candidate-aside" aria-label="候选人列表">
         <header class="candidate-toolbar">
-            <div class="candidate-toolbar-main"><strong>候选人</strong><span>{{ total }}</span>
-              <CandidateFilterMenu title="筛选简历" :selected="menuFilters" :available="available" :search-query="searchQuery"
-                :jobs="jobs" :requires-department="auth.isSuperAdmin"
-                :departments="auth.isSuperAdmin ? directoryDepartments : []" @apply="applyFilters" @search="searchCandidates"/>
-            </div>
+          <div class="candidate-toolbar-main">
+            <strong>候选人</strong><span>{{ total }}</span>
             <small class="candidate-order">按岗位匹配度排序</small>
+          </div>
+          <CandidateFilterMenu title="筛选简历" :selected="menuFilters" :available="available" :search-query="searchQuery"
+            :jobs="jobs" :requires-department="auth.isSuperAdmin"
+            :departments="auth.isSuperAdmin ? directoryDepartments : []" @apply="applyFilters" @search="searchCandidates"/>
         </header>
           <div ref="candidateScroll" class="candidate-list" :aria-busy="listLoading">
             <CandidateListCard v-for="row in list" :key="row.id" :row="row" :active="current?.id===row.id"
@@ -510,19 +511,22 @@ function tagValue(tag:ResumeCard['tags'][number]) {
 .import-actions {gap:8px}
 .import-actions :deep(.el-button+.el-button) {margin-left:0}
 .candidate-workspace {display:grid;grid-template-columns:minmax(0,var(--candidate-width)) 7px minmax(0,1fr);min-height:0;overflow:hidden}
-.candidate-aside {display:grid;grid-template-rows:auto minmax(0,1fr) auto;min-height:0;min-width:0}
-.candidate-toolbar {position:relative;padding:12px;border-bottom:1px solid var(--hire-line);background:linear-gradient(180deg,#fff,#fbfdfd)}
+.candidate-aside {display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr) auto;min-height:0;min-width:0}
+.candidate-toolbar {display:grid;grid-template-columns:minmax(0,1fr);gap:6px;padding:10px 12px;border-bottom:1px solid var(--hire-line);background:linear-gradient(180deg,#fff,#fbfdfd)}
 .candidate-toolbar-main,.candidate-pagination{display:flex;align-items:center;gap:8px;min-width:0}
+.candidate-toolbar-main {flex-wrap:wrap;row-gap:3px}
 .candidate-toolbar-main>span {font-size:12px;color:var(--hire-muted)}
 .candidate-toolbar-main>strong {white-space:nowrap}
-.candidate-order {display:block;margin-top:5px;color:var(--hire-muted);font-size:11px}
+.candidate-order {margin-inline-start:auto;color:var(--hire-muted);font-size:11px}
+.candidate-toolbar :deep(.candidate-filter-tools) {margin-inline-start:0}
+.candidate-toolbar :deep(.candidate-search) {flex:1}
 .aside-toggle{display:grid;place-items:center;width:30px;height:30px;border:1px solid var(--hire-line);border-radius:7px;background:white;color:var(--hire-accent-dark);cursor:pointer;flex:none;transition:background-color var(--rs-motion-fast),border-color var(--rs-motion-fast),transform var(--rs-motion-fast)}
 .aside-toggle:hover{background:var(--hire-soft);border-color:#9ac9c3;transform:scale(1.04)}
 .aside-toggle svg {width:14px;height:14px}
 .candidate-list {display:grid;grid-template-columns:minmax(0,1fr);align-content:start;gap:8px;padding:10px;overflow:auto;min-width:0;background:#f7faf9;scrollbar-width:thin}
 .talent-badge {flex:none;display:inline-flex;align-items:center;gap:3px;padding:1px 7px;border-radius:20px;
   background:linear-gradient(135deg,#e8f1ff,#f0e8ff);border:1px solid #c7d4f0;color:#4a5f9e;font-size:10.5px;font-weight:600;line-height:1.6;white-space:nowrap}
-.candidate-pagination{padding:9px 10px;justify-content:space-between;border-top:1px solid var(--hire-line)}
+.candidate-pagination{padding:9px 10px;justify-content:space-between;flex-wrap:wrap;border-top:1px solid var(--hire-line)}
 .candidate-resize,.candidate-document-resize {position:relative;background:#edf2f2;cursor:col-resize;touch-action:none;outline:0}
 .candidate-resize::after,.candidate-document-resize::after {content:'';position:absolute;inset:50% auto auto 50%;width:2px;height:38px;border-radius:2px;background:#b8c9c8;transform:translate(-50%,-50%);transition:height var(--rs-motion-fast),background-color var(--rs-motion-fast),box-shadow var(--rs-motion-fast)}
 .candidate-resize:hover::after,.candidate-resize:focus-visible::after,.candidate-document-resize:hover::after,.candidate-document-resize:focus-visible::after {height:54px;background:var(--hire-accent);box-shadow:0 0 0 3px rgba(13,137,126,.1)}

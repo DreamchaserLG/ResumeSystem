@@ -56,3 +56,20 @@ services:
       timeout: 5s
       retries: 3
       start_period: 120s
+  retrieval-indexer:
+    image: ${EMBED_IMAGE:-resume-embed-cpu:latest}
+    restart: unless-stopped
+    working_dir: /srv
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-resume}:${POSTGRES_PASSWORD:-resume}@pg:5432/${POSTGRES_DB:-resume}
+      PYTHONPATH: /srv:/home/resume/.local/lib/python3.12/site-packages
+      PYTHONUNBUFFERED: "1"
+      TRANSFORMERS_OFFLINE: "1"
+    volumes:
+      - "${EMBED_MODEL_DIR:-/opt/resume-lan/embed-models/bge-m3}:/models/bge-m3:ro"
+      - "./scripts/backfill_retrieval.py:/index/backfill_retrieval.py:ro,z"
+      - "embed_sock:/run/resume-embedding"
+    command: ["python3", "/index/backfill_retrieval.py", "--model-dir", "/models/bge-m3", "--embedding-socket", "/run/resume-embedding/model.sock", "--follow"]
+    depends_on:
+      pg: {condition: service_healthy}
+      embedding: {condition: service_healthy}

@@ -164,15 +164,12 @@ job_retrieval_index         27   （= 岗位总数）
 
 ### 增量索引
 
-新简历发布后，`worker` 提交事务会发 `NOTIFY resume_retrieval_refresh`。
-要让新简历自动编码，需要常驻 `--follow`：
+新简历发布后，后台进程通知索引服务更新。使用同一组 Compose 文件启动 `retrieval-indexer`。它从已经确认的模型套接字获取向量，并每三分钟检查一次漏掉的通知。已有索引通过内容指纹跳过。
 
 ```bash
-# 把上面命令里的末尾改成：
-python3 /code/backfill_retrieval.py --model-dir ... --embedding-socket ... --follow
+docker compose -f docker-compose.yml -f docker-compose.ftp.yml \
+  -f /opt/resume-lan/compose-lan.yml -f docker-compose.embedding.yml up -d retrieval-indexer
 ```
-容器建议 `--restart unless-stopped`。不跑 `--follow` 也不会坏，
-只是新简历在下次手动回填前没有向量（`status=unindexed`）。
 
 ---
 

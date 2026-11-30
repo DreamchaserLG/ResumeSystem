@@ -32,6 +32,14 @@ def test_board_selection_period_status_and_scope(monkeypatch):
         main = create_job("看板筛选岗位", 1, "open")
         other = create_job("另一部门岗位", 2, "closed")
 
+        school = db.execute(text("INSERT INTO school(canonical_name) VALUES (:name) RETURNING id"),
+                            {"name": f"测试院校-{uuid4()}"}).scalar_one()
+        db.execute(text("""
+            INSERT INTO school_tag(school_id,tag_code,list_version,source)
+            SELECT :id,tag,'test','test'
+            FROM unnest(ARRAY['is_985','is_211','is_double_first_class']) tag
+        """), {"id": school})
+
         def applicant(dept, job, days, tracked=False):
             candidate = db.execute(text("INSERT INTO candidate DEFAULT VALUES RETURNING id")).scalar_one()
             sha = uuid4().hex
@@ -40,14 +48,22 @@ def test_board_selection_period_status_and_scope(monkeypatch):
                 VALUES(:person,:key,'application/pdf',:key) RETURNING id
             """), {"person": candidate, "key": sha}).scalar_one()
             version = db.execute(text("""
-                INSERT INTO resume_version(document_id,version_no,parser_version)
-                VALUES (:doc,1,'test') RETURNING id
+                INSERT INTO resume_version(document_id,version_no,parser_version,status,published_at)
+                VALUES (:doc,1,'test','published',now()) RETURNING id
             """), {"doc": document}).scalar_one()
+            if tracked:
+                db.execute(text("""
+                    INSERT INTO resume_record(version_id,record_no,kind) VALUES (:version,1,'education')
+                """), {"version": version})
+                db.execute(text("""
+                    INSERT INTO resume_education(version_id,record_no,school_raw,school_id,degree_level)
+                    VALUES (:version,1,'测试院校',:school,'master')
+                """), {"version": version, "school": school})
             for day in days:
                 application = db.execute(text("""
                     INSERT INTO application(job_id,candidate_id,submitted_department_id,handling_department_id,
-                                            submitted_version_id,submitted_at)
-                    VALUES (:job,:person,:dept,:dept,:version,CAST(:day AS timestamptz)) RETURNING id
+                                            submitted_version_id,active_version_id,submitted_at)
+                    VALUES (:job,:person,:dept,:dept,:version,:version,CAST(:day AS timestamptz)) RETURNING id
                 """), {"job": job, "person": candidate, "dept": dept, "version": version,
                         "day": day+"T09:00:00+08:00"}).scalar_one()
             if tracked:
@@ -72,12 +88,17 @@ def test_board_selection_period_status_and_scope(monkeypatch):
             week = select("week", department_id=1, job_id=main)
             assert week["period"]["start"] == "2024-03-11"
             assert week["selection"]["people"] == week["profiles"]["covered"] == 1
+            assert week["profiles"]["tier"] == {"is_985": 1}
+            assert week["profiles"]["degree"] == [{"code": "master", "people": 1}]
+            assert "schools" not in week["profiles"]
             assert week["selection"]["statuses"] == {"interviewing": 1}
             assert week["totals"]["applications"] == 2
             month = select("month", job_id=main, status="unassigned")
             assert month["scope"]["status"] == "unassigned" and month["selection"]["people"] == 1
             assert month["selection"]["jobs"][0]["id"] == main
-            assert select("year", job_id=main)["selection"]["people"] == 3
+            year = select("year", job_id=main)
+            assert year["selection"]["people"] == 3
+            assert year["profiles"]["tier"] == {"is_985": 1, "unknown": 2}
             assert select("week", job_id=other, job_status="open")["selection"]["people"] == 0
             assert select("week", job_id=other, job_status="closed")["selection"]["people"] == 1
             assert "demographics" not in week

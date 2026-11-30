@@ -375,7 +375,7 @@ function dateText(value:string) {
       <ElTable :data="board" row-key="key" size="default"
         :row-class-name="({row}:{row:Node})=>row.kind==='job'?'job-row':'folder-row'"
         :empty-text="loading?'正在加载岗位…':filteredMode?'没有符合条件的岗位':'此文件夹为空'"
-        @row-dblclick="(row:Node)=>!row.job && openFolder(row.key)" @row-click="(row:Node)=>{ if (row.job) selectedJob=row.job.id }">
+        @row-click="(row:Node)=>{ if (row.job) selectedJob=row.job.id; else openFolder(row.key) }">
         <ElTableColumn prop="title" label="岗位名称" min-width="205">
           <template #default="{row}">
             <button v-if="row.job" type="button" class="job-title hire-inline-button" @click.stop="selectedJob=row.job.id">{{ row.title }}</button>
@@ -591,7 +591,7 @@ function dateText(value:string) {
 .job-board :deep(th.el-table__cell) {background:#f6f8fa;font-size:12px;color:#526478}
 .job-board :deep(.folder-row td) {background:#f8fafb;font-weight:650}
 .job-board :deep(.department td) {background:#fff;font-weight:550}
-.job-board :deep(.job-row) {cursor:pointer}
+.job-board :deep(:is(.job-row,.folder-row)) {cursor:pointer}
 .selected-job {margin:0 16px 16px;padding:16px;border:1px solid var(--hire-line);border-radius:9px;background:#fbfdfd}
 .selected-job header {display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap}
 .selected-job h2 {font-size:18px}

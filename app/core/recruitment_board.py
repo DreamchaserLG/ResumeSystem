@@ -170,7 +170,6 @@ BOARD_QUERY = text("""
     ), profile_policy AS (
         SELECT coalesce(bool_or(p.field_key='profile.gender'),false) AS gender,
                coalesce(bool_or(p.field_key='education.degree_level'),false) AS degree,
-               coalesce(bool_or(p.field_key='education.school_raw'),false) AS school,
                coalesce(bool_or(p.field_key='education.school_tags'),false) AS tags
         FROM search_state s JOIN field_usage_policy p USING(policy_version)
         JOIN field_definition f USING(field_key)
@@ -180,21 +179,27 @@ BOARD_QUERY = text("""
         FROM selected_candidates ORDER BY candidate_id,active_version_id DESC NULLS LAST,id DESC
     ), profile_rows AS MATERIALIZED (
         SELECT CASE WHEN policy.gender THEN to_jsonb(private)->>'gender' END AS gender,
-               coalesce(education.degree_level,'unknown') AS degree, edu_school.id AS school_id,
-               CASE WHEN policy.school THEN edu_school.canonical_name END AS school_name,
-               policy.tags
+               coalesce(education.degree_level,'unknown') AS degree,
+               CASE WHEN education.school_id IS NULL THEN 'unknown'
+                    ELSE coalesce(tier.tag_code,'other') END AS tier
         FROM profile_candidates c CROSS JOIN profile_policy policy
         LEFT JOIN resume_card_private private ON policy.gender AND private.version_id=c.active_version_id
         LEFT JOIN LATERAL (
             SELECT CASE WHEN policy.degree THEN e.degree_level END AS degree_level,
-                   CASE WHEN policy.school OR policy.tags THEN e.school_id END AS school_id
+                   CASE WHEN policy.tags THEN e.school_id END AS school_id
             FROM resume_education e
-            WHERE (policy.degree OR policy.school OR policy.tags) AND e.version_id=c.active_version_id
+            WHERE (policy.degree OR policy.tags) AND e.version_id=c.active_version_id
             ORDER BY array_position(ARRAY['phd','master','bachelor','associate','high_school','other'],e.degree_level) NULLS LAST,
                      e.record_no
             LIMIT 1
         ) education ON true
-        LEFT JOIN school edu_school ON edu_school.id=education.school_id
+        LEFT JOIN LATERAL (
+            SELECT t.tag_code FROM school_tag t
+            WHERE t.school_id=education.school_id AND t.scope='school'
+              AND t.tag_code IN ('is_985','is_211','is_double_first_class')
+            ORDER BY array_position(ARRAY['is_985','is_211','is_double_first_class'],t.tag_code)
+            LIMIT 1
+        ) tier ON true
     ), cohort_talent AS (
         SELECT p.id,p.candidate_id,greatest(c.applied_at,p.entered_at) AS started_at
         FROM cohort c JOIN people p USING (candidate_id)
@@ -312,18 +317,8 @@ BOARD_QUERY = text("""
                    (SELECT gender,count(*) AS people FROM profile_rows WHERE gender IS NOT NULL GROUP BY gender) g),
                'degree',(SELECT coalesce(jsonb_agg(to_jsonb(d) ORDER BY d.people DESC,d.code),'[]') FROM
                    (SELECT degree AS code,count(*) AS people FROM profile_rows GROUP BY degree) d),
-               'tier',(SELECT jsonb_build_object(
-                   'is_985',count(*) FILTER (WHERE EXISTS (SELECT 1 FROM school_tag t
-                       WHERE tags AND t.school_id=p.school_id AND t.scope='school' AND t.tag_code='is_985')),
-                   'is_211',count(*) FILTER (WHERE EXISTS (SELECT 1 FROM school_tag t
-                       WHERE tags AND t.school_id=p.school_id AND t.scope='school' AND t.tag_code='is_211')),
-                   'is_double_first_class',count(*) FILTER (WHERE EXISTS (SELECT 1 FROM school_tag t
-                       WHERE tags AND t.school_id=p.school_id AND t.scope='school' AND t.tag_code='is_double_first_class')),
-                   'unknown',count(*) FILTER (WHERE school_id IS NULL)
-               ) FROM profile_rows p),
-               'schools',(SELECT coalesce(jsonb_agg(to_jsonb(s) ORDER BY s.people DESC,s.name),'[]') FROM
-                   (SELECT school_name AS name,count(*) AS people FROM profile_rows WHERE school_name IS NOT NULL
-                    GROUP BY 1 ORDER BY 2 DESC,1 LIMIT 12) s)
+               'tier',(SELECT coalesce(jsonb_object_agg(tier,people),'{}') FROM
+                   (SELECT tier,count(*) AS people FROM profile_rows GROUP BY tier) t)
            ) AS profiles,
            (SELECT coalesce(jsonb_agg(to_jsonb(d) ORDER BY d.applications DESC,d.name,d.id),'[]') FROM department_rows d) AS departments,
            (SELECT coalesce(jsonb_agg(to_jsonb(j) ORDER BY j.gap DESC NULLS LAST,j.applications DESC,j.title,j.id),'[]') FROM job_rows j) AS jobs

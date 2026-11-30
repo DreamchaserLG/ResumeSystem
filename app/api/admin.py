@@ -5,6 +5,7 @@
 import base64
 import binascii
 import re
+from datetime import date
 from typing import Literal
 from uuid import uuid4
 
@@ -206,20 +207,48 @@ def revoke_dept_hr(body: GrantIn, auth: AuthContext = Depends(require_super_admi
 def query_audit(
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    actor: str = Query("", max_length=80, pattern=r"^[^\x00]*$"),
+    action: str = Query("", max_length=96, pattern=r"^[^\x00]*$"),
+    start_date: date | None = None,
+    end_date: date | None = None,
     auth: AuthContext = Depends(require_super_admin),
 ):
-    with rls_session(user_id=auth.user_id) as s:
-        rows = s.execute(
-            text(
-                "SELECT a.id, a.action, a.target_type, a.target_id, a.result, a.created_at,"
-                " u.display_name AS actor"
-                " FROM audit_log a LEFT JOIN app_user u ON u.id = a.actor_id"
-                " ORDER BY a.id DESC LIMIT :l OFFSET :o"
-            ),
-            {"l": min(limit, 200), "o": offset},
-        ).mappings().all()
-        total = s.execute(text("SELECT count(*) FROM audit_log")).scalar_one()
-    return {"total": total, "items": [dict(r) for r in rows]}
+    if start_date and end_date and start_date > end_date:
+        raise HTTPException(422, "开始日期不能晚于结束日期")
+    conditions = []
+    params = {"limit":limit,"offset":offset}
+    if actor.strip():
+        conditions.append("u.display_name ILIKE :actor ESCAPE '!'")
+        params["actor"] = "%" + actor.strip().replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+    if action:
+        conditions.append("a.action=:action")
+        params["action"] = action
+    if start_date:
+        conditions.append("a.created_at >= (CAST(:start_date AS date)::timestamp AT TIME ZONE 'Asia/Shanghai')")
+        params["start_date"] = start_date
+    if end_date:
+        conditions.append("a.created_at < ((CAST(:end_date AS date)+1)::timestamp AT TIME ZONE 'Asia/Shanghai')")
+        params["end_date"] = end_date
+
+    source = "FROM audit_log a LEFT JOIN app_user u ON u.id=a.actor_id"
+    if conditions:
+        source += " WHERE " + " AND ".join(conditions)
+    with rls_session(user_id=auth.user_id, repeatable_read=True) as s:
+        rows = s.execute(text(f"""
+            SELECT a.id,a.action,a.target_type,a.target_id,a.result,a.created_at,a.actor_id,
+                   u.display_name AS actor,
+                   CASE a.action
+                     WHEN 'talent_status' THEN a.detail->>'status'
+                     WHEN 'user_status_change' THEN a.detail->>'to'
+                     WHEN 'recruitment_stage_change' THEN a.detail->'to'->>'label'
+                     WHEN 'talent_interview' THEN a.detail->>'scheduled_at'
+                   END AS operation_value
+            {source}
+            ORDER BY a.created_at DESC,a.id DESC LIMIT :limit OFFSET :offset
+        """), params).mappings().all()
+        total = s.execute(text(f"SELECT count(*) {source}"), params).scalar_one()
+        actions = s.execute(text("SELECT DISTINCT action FROM audit_log ORDER BY action")).scalars().all()
+    return {"total":total,"items":[dict(row) for row in rows],"actions":actions}
 
 
 class DepartmentIn(BaseModel):

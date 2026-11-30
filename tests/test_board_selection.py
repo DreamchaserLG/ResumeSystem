@@ -99,3 +99,20 @@ def test_board_reads_the_live_database_session(monkeypatch):
     assert response.status_code == 200, response.text
     assert response.json()["period"]["kind"] == "month"
     assert "selection" in response.json()
+
+
+def test_explicit_gender_from_private_pdf_text():
+    from types import SimpleNamespace
+
+    from app.core.extraction import private_card_fields
+
+    def span(raw, confidence=None):
+        return SimpleNamespace(raw_text=raw, is_sensitive=True, ocr_confidence=confidence)
+
+    document = SimpleNamespace(spans=[span("性别：女", 0.98)])
+    assert private_card_fields(document, {"gender"}) == {"gender": "female"}
+    assert private_card_fields(document, set()) == {}
+    document.spans.append(span("Gender: male", 0.95))
+    assert private_card_fields(document, {"gender"}) == {}
+    document.spans = [span("性别：男", 0.5)]
+    assert private_card_fields(document, {"gender"}) == {}

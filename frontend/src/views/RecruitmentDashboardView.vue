@@ -85,7 +85,7 @@ const stageRows = computed(()=>{
 const maxStage = computed(()=>Math.max(1,...stageRows.value.map(item=>item.count)))
 const shares = (part:number,total:number) => total ? Math.round(part*100/total)+'%' : '0%'
 
-// —— 候选人画像：性别 / 学历 / 院校层级 / 地区 ——
+// —— 候选人画像：性别 / 学历 / 院校层级 ——
 const profiles = computed(()=>report.value?.profiles)
 const genderLabels:Record<string,string> = {male:'男',female:'女',other:'其他'}
 const genderColors:Record<string,string> = {male:'#3f7f8f',female:'#b4685f',other:'#8a7f9e'}
@@ -119,22 +119,6 @@ const tierRows = computed(()=>{
   ].filter(item=>item.count>0)
   const max = Math.max(1,...rows.map(item=>item.count))
   return rows.map(item=>({...item,width:shares(item.count,max)}))
-})
-const regionNames:Record<string,string> = {
-  '110000':'北京','120000':'天津','130000':'河北','140000':'山西','150000':'内蒙古',
-  '210000':'辽宁','220000':'吉林','230000':'黑龙江','310000':'上海','320000':'江苏',
-  '330000':'浙江','340000':'安徽','350000':'福建','360000':'江西','370000':'山东',
-  '410000':'河南','420000':'湖北','430000':'湖南','440000':'广东','450000':'广西',
-  '460000':'海南','500000':'重庆','510000':'四川','520000':'贵州','530000':'云南',
-  '540000':'西藏','610000':'陕西','620000':'甘肃','630000':'青海','640000':'宁夏',
-  '650000':'新疆','710000':'台湾','810000':'中国香港','820000':'中国澳门',
-  overseas:'海外院校',unknown:'地区未识别',
-}
-const regionLabel = (code:string | null) => code ? (regionNames[code] ?? code) : '地区未识别'
-const regionRows = computed(()=>{
-  const rows = profiles.value?.regions ?? []
-  const max = Math.max(1,...rows.map(item=>item.people))
-  return rows.map(item=>({...item,label:regionLabel(item.code),width:shares(item.people,max)}))
 })
 const topSchools = computed(()=>profiles.value?.schools ?? [])
 const chartMax = computed(()=>{
@@ -580,28 +564,15 @@ function exportReport() {
             </ul>
             <p v-else class="hire-empty">当前筛选暂无院校数据。</p>
           </section>
-          <section class="dashboard-panel" aria-labelledby="profile-region">
-            <header class="panel-heading"><h3 id="profile-region">院校地区</h3></header>
-            <p class="panel-note">按毕业院校所在省份归类</p>
-            <ul v-if="regionRows.length" class="stage-list selection-stages">
-              <li v-for="item in regionRows" :key="item.code">
-                <span>{{ item.label }}</span>
-                <div class="stage-track" aria-hidden="true"><i :style="{width:item.width,background:'#7a6f4f'}"></i></div>
-                <strong>{{ number(item.people) }}</strong>
-              </li>
-            </ul>
-            <p v-else class="hire-empty">当前筛选暂无地区数据。</p>
-          </section>
         </div>
         <section v-if="topSchools.length" class="dashboard-panel profile-schools" aria-labelledby="profile-schools">
           <header class="panel-heading"><h3 id="profile-schools">院校分布 · 前 {{ topSchools.length }} 所</h3></header>
           <div class="dashboard-table-wrap" tabindex="0" aria-label="本期候选人院校分布">
             <table class="dashboard-table departments-table">
-              <thead><tr><th scope="col">院校</th><th scope="col">地区</th><th scope="col">候选人数</th></tr></thead>
+              <thead><tr><th scope="col">院校</th><th scope="col">候选人数</th></tr></thead>
               <tbody>
                 <tr v-for="item in topSchools" :key="item.name">
                   <th scope="row">{{ item.name }}</th>
-                  <td>{{ regionLabel(item.region) }}</td>
                   <td>{{ number(item.people) }}</td>
                 </tr>
               </tbody>
@@ -740,8 +711,8 @@ function exportReport() {
 .funnel-stage-rates {display:flex;flex-wrap:wrap;gap:2px 10px;color:#4b6269;font-size:11px;font-variant-numeric:tabular-nums}
 .funnel-stage-rates b {color:#293f45;font-weight:650}
 .analytics-grid.secondary {grid-template-columns:repeat(2,minmax(0,1fr));align-items:start}
-/* 候选人画像：四类维度并排，窄屏退化为两列 */
-.analytics-grid.profile-grid {grid-template-columns:repeat(4,minmax(0,1fr));align-items:start;margin-bottom:14px}
+/* 候选人画像：三类维度并排，窄屏退化为两列 */
+.analytics-grid.profile-grid {grid-template-columns:repeat(3,minmax(0,1fr));align-items:start;margin-bottom:14px}
 .profile-schools {width:100%}
 .selection-heading {margin-bottom:9px;padding-inline:2px}
 .selection-section h3 {font-size:14px;color:#214750}

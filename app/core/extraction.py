@@ -148,13 +148,15 @@ GENDER_LABEL = re.compile(r"(?<![\w])(?:gender|sex)\s*[:：]?\s*(male|female|non
 def private_card_fields(document, allowed):
     values = {}
     for span in document.spans:
-        if span.is_sensitive or (span.ocr_confidence is not None and span.ocr_confidence < .90):
+        if span.ocr_confidence is not None and span.ocr_confidence < .90:
             continue
         if "gender" in allowed:
             for match in GENDER_LABEL.finditer(span.raw_text or ""):
                 gender = GENDERS.get(norm(match[1] or match[2]).replace("non binary","nonbinary"))
                 if gender:
                     values.setdefault("gender", set()).add(gender)
+        if span.is_sensitive:
+            continue
         for fragment in PART.findall(span.raw_text or ""):
             match = PAIR.fullmatch(fragment)
             if not match:

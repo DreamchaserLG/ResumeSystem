@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
-import { BriefcaseOutline, FolderOpenOutline, SearchOutline, SettingsOutline, AddOutline, SyncOutline, EllipsisHorizontal } from '@vicons/ionicons5'
-import { ElButton, ElDialog, ElDrawer, ElDropdown, ElDropdownMenu, ElDropdownItem, ElInput, ElSelect, ElOption, ElTable, ElTableColumn, ElTag, ElPagination, ElPopover, ElCheckbox, ElMessage } from 'element-plus'
+import { useRoute } from 'vue-router'
+import { BriefcaseOutline, FolderOpenOutline, SearchOutline, AddOutline, SyncOutline, EllipsisHorizontal } from '@vicons/ionicons5'
+import { ElButton, ElDialog, ElDrawer, ElDropdown, ElDropdownMenu, ElDropdownItem, ElInput, ElSelect, ElOption, ElTable, ElTableColumn, ElTag, ElPagination, ElMessage } from 'element-plus'
 import { api } from '@/api/client'
 import { dateLabel, jobStatusLabel, jobStatusOptions, type Job } from '@/api/hr'
 import { jobDirectory, type JobDirectory, type Recruiter } from '@/api/recruiting'
@@ -25,7 +25,6 @@ let mounted = true
 onBeforeUnmount(()=>{ mounted=false; clearTimeout(syncTimer); clearInterval(refreshTimer) })
 const auth = useAuthStore()
 const route = useRoute()
-const router = useRouter()
 const directory = ref<JobDirectory>({items:[],departments:[],companies:[],recruiters:[]})
 const search = ref('')
 const status = ref('')
@@ -34,7 +33,8 @@ const category = ref('')
 const categories = computed(()=>[...new Set(directory.value.items.flatMap(job=>job.category ? [job.category] : []))].sort((a,b)=>a.localeCompare(b,'zh-CN')))
 const processType = ref('')
 const page = ref(1)
-const pageSize = ref(50)
+const pageSize = ref(12)
+const selectedJob = ref<number>()
 const loadError = ref('')
 const editorError = ref('')
 const loading = ref(false)
@@ -45,35 +45,6 @@ const active = ref<Job>()
 const roundName = ref('')
 const experienceOptions=['在校生','应届生','1年以内','1–3年','3–5年','5–10年','10年以上','不限']
 const types:Record<string,string> = {social:'社会招聘',campus:'校园招聘',internship:'实习招聘',internal:'内部招聘'}
-const columns = ref([
-  { id:'category', label:'岗位分类', min:120, visible:true },
-  { id:'department', label:'所属部门', min:100, visible:true },
-  { id:'headcount', label:'计划人数', min:90, visible:true },
-  { id:'status', label:'招聘状态', min:100, visible:true },
-  { id:'flow', label:'招聘流程', min:250, visible:true },
-  { id:'owner', label:'负责人', min:128, visible:true },
-  { id:'resumes', label:'简历', min:80, visible:true },
-  { id:'updated', label:'更新时间', min:155, visible:true },
-])
-const prefs = localStorage.getItem('recruiting-job-columns')
-if (prefs) {
-  try {
-    const saved = JSON.parse(prefs) as {id:string;visible:boolean}[]
-    const ordered = saved.flatMap(preference => {
-      const column = columns.value.find(item=>item.id===preference.id)
-      return column ? [{...column,visible:preference.visible!==false}] : []
-    })
-    columns.value = [...ordered,...columns.value.filter(column=>!ordered.some(item=>item.id===column.id))]
-  } catch { /* Use the default columns if the preference is invalid. */ }
-}
-watch(columns,value=>localStorage.setItem('recruiting-job-columns',JSON.stringify(value)),{deep:true})
-function moveColumn(index:number,direction:number) {
-  const target=index+direction
-  if(target<0 || target>=columns.value.length) return
-  const [column]=columns.value.splice(index,1)
-  columns.value.splice(target,0,column)
-}
-
 const filtered = computed(()=>directory.value.items.filter(job=>{
   const term=search.value.trim().toLocaleLowerCase()
   return (!status.value || job.status===status.value) && (!kind.value || job.recruitment_type===kind.value)
@@ -103,19 +74,17 @@ const nodes = computed(()=>{
       rows.set(key,{key,title,kind:'folder',parent,folder,departmentId:folder.department_id ?? undefined})
     }
   }
-  const legacyRoot = catalog.value.enabled ? 'legacy' : ''
   for (const job of directory.value.items) {
     if (placed.has(job.id)) continue
-    if (legacyRoot && !rows.has(legacyRoot)) rows.set(legacyRoot,{key:legacyRoot,title:'系统岗位',kind:'folder',parent:''})
-    const company='company:'+job.company_id
-    const dept='department:'+job.department_id
-    if (!rows.has(company)) rows.set(company,{key:company,title:job.company_name,kind:'folder',parent:legacyRoot})
-    if (!rows.has(dept)) rows.set(dept,{key:dept,title:job.department_name,kind:'folder',parent:company,departmentId:job.department_id})
+    const real=rows.get('ftp:'+job.department_name)
+    const dept=real?.key ?? 'department:'+job.department_id
+    if (!rows.has(dept)) rows.set(dept,{key:dept,title:job.department_name,kind:'folder',parent:'',departmentId:job.department_id})
     rows.set('job:'+job.id,{key:'job:'+job.id,title:job.title,kind:'job',parent:dept,job})
   }
   return rows
 })
 const current = computed(()=>nodes.value.get(location.value))
+const selectedSummary = computed(()=>directory.value.items.find(job=>job.id===selectedJob.value))
 const breadcrumbs = computed(()=>{
   const trail:Node[] = []
   let node=current.value
@@ -141,6 +110,7 @@ watch([search,status,kind,category,processType,pageSize,location,()=>route.query
 watch(()=>visibleJobs.value.length,total=>{page.value=Math.min(page.value,Math.max(1,Math.ceil(total/pageSize.value)))})
 function openFolder(key:string) {
   location.value=key
+  selectedJob.value=undefined
   search.value=status.value=kind.value=category.value=processType.value=''
 }
 const counts = computed(()=>[
@@ -300,7 +270,7 @@ function addRound() {
   roundName.value=''
 }
 async function command(action:string,job:Job) {
-  if(action==='view') {openJob('view',job);return}
+  if(action==='view') {selectedJob.value=job.id;return}
   if(action==='edit') {openJob('edit',job);return}
   try {
     await api.put('/hr/jobs/'+job.id,{title:job.title,department_id:job.department_id,jd:job.jd || '',status:action})
@@ -366,50 +336,45 @@ function dateText(value:string) {
         </ElSelect>
         <ElInput v-model="search" :prefix-icon="SearchOutline" clearable placeholder="岗位、部门或负责人" aria-label="查找岗位"/>
         <RouterLink v-if="route.query.job || route.query.department" class="hire-inline-button" to="/jobs">查看全部</RouterLink>
-        <ElPopover placement="bottom-end" trigger="click" :width="250">
-          <template #reference><ElButton class="column-trigger" :icon="SettingsOutline">表头设置</ElButton></template>
-          <div v-for="(column,index) in columns" :key="column.id" class="column-edit">
-            <ElCheckbox v-model="column.visible">{{ column.label }}</ElCheckbox>
-            <button type="button" class="hire-inline-button" :aria-label="'上移'+column.label" :disabled="index===0" @click="moveColumn(index,-1)">↑</button>
-            <button type="button" class="hire-inline-button" :aria-label="'下移'+column.label" :disabled="index===columns.length-1" @click="moveColumn(index,1)">↓</button>
-          </div>
-        </ElPopover>
       </div>
+      <section v-if="selectedSummary" class="selected-job" aria-label="岗位资料">
+        <header><div><h2>{{ selectedSummary.title }}</h2>
+          <p>{{ selectedSummary.department_name }} · {{ jobStatusLabel(selectedSummary.status) }}</p></div>
+          <RouterLink class="el-button" :to="{name:'job-candidates',params:{jobId:selectedSummary.id}}">查看候选人</RouterLink>
+        </header>
+        <dl class="job-facts">
+          <div><dt>岗位分类</dt><dd>{{ selectedSummary.category || '—' }}</dd></div>
+          <div><dt>岗位属性</dt><dd>{{ types[selectedSummary.recruitment_type] }}</dd></div>
+          <div><dt>计划招聘</dt><dd>{{ selectedSummary.planned_headcount ?? '—' }}</dd></div>
+          <div><dt>负责人</dt><dd>{{ selectedSummary.department_recruiter_name || '待分配' }}</dd></div>
+          <div><dt>招聘期限</dt><dd>{{ selectedSummary.recruitment_start || '—' }} 至 {{ selectedSummary.recruitment_end || '—' }}</dd></div>
+          <div><dt>目标日期</dt><dd>{{ selectedSummary.target_date || '—' }}</dd></div>
+          <div><dt>面试流程</dt><dd>{{ selectedSummary.rounds.map(round=>round.name).join(' → ') || '—' }}</dd></div>
+          <div><dt>最近更新</dt><dd>{{ dateText(selectedSummary.updated_at) }}</dd></div>
+        </dl>
+        <JobPostingDetails :job="selectedSummary"/>
+        <div class="job-tag-details"><strong>必备技能</strong>
+          <ElTag v-for="tag in selectedSummary.required_skills" :key="tag" effect="plain">{{ tag }}</ElTag>
+          <small v-if="!selectedSummary.required_skills.length">未设置</small>
+        </div>
+        <div class="job-tag-details"><strong>工作经验</strong>
+          <ElTag v-for="tag in selectedSummary.experience_tags" :key="tag" effect="plain">{{ tag }}</ElTag>
+          <small v-if="!selectedSummary.experience_tags.length">未设置</small>
+        </div>
+      </section>
       <ElTable :data="board" row-key="key" size="default"
         :row-class-name="({row}:{row:Node})=>row.kind==='job'?'job-row':'folder-row'"
         :empty-text="loading?'正在加载岗位…':filteredMode?'没有符合条件的岗位':'此文件夹为空'"
-        @row-dblclick="(row:Node)=>!row.job && openFolder(row.key)" @row-click="(row:Node)=>row.job && router.push({name:'job-candidates',params:{jobId:row.job.id}})">
-        <ElTableColumn prop="title" label="岗位名称" min-width="220">
+        @row-dblclick="(row:Node)=>!row.job && openFolder(row.key)" @row-click="(row:Node)=>{ if (row.job) selectedJob=row.job.id }">
+        <ElTableColumn prop="title" :label="location || filteredMode ? '岗位与子目录' : '部门目录'" min-width="220">
           <template #default="{row}">
-            <RouterLink v-if="row.job" class="job-title hire-inline-button"
-              :to="{name:'job-candidates',params:{jobId:row.job.id}}" @click.stop>{{ row.title }}</RouterLink>
+            <button v-if="row.job" type="button" class="job-title hire-inline-button" @click.stop="selectedJob=row.job.id">{{ row.title }}</button>
             <button v-else type="button" class="folder-title hire-inline-button" @click.stop="openFolder(row.key)">
               <FolderOpenOutline/>{{ row.title }}
             </button>
           </template>
         </ElTableColumn>
-        <ElTableColumn v-for="column in columns.filter(item=>item.visible)" :key="column.id" :label="column.label" :min-width="column.min">
-          <template #default="{row}">
-            <template v-if="row.job">
-              <span v-if="column.id==='category'">{{ row.job.category || '—' }}</span>
-              <span v-else-if="column.id==='department'">{{ row.job.department_name }}</span>
-              <span v-else-if="column.id==='headcount'">{{ row.job.planned_headcount===null ? '—' : row.job.planned_headcount+' 人' }}</span>
-              <ElTag v-else-if="column.id==='status'" effect="light" :type="row.job.status==='open'?'success':row.job.status==='paused'?'warning':'info'">
-                {{ jobStatusLabel(row.job.status) }}
-              </ElTag>
-              <span v-else-if="column.id==='flow'" class="recruitment-flow">
-                {{ ['简历审核', ...row.job.rounds.map((r:{name:string})=>r.name), '录取'].join(' → ') }}
-              </span>
-              <span v-else-if="column.id==='owner'">{{ row.job.department_recruiter_name || '待分配' }}</span>
-              <span v-else-if="column.id==='updated'" class="job-numbers">{{ dateText(row.job.updated_at) }}</span>
-              <RouterLink v-else-if="column.id==='resumes'"  :to="{name:'job-candidates',params:{jobId:row.job.id}}"
-                class="hire-inline-button" @click.stop>{{ row.job.application_count }} 份</RouterLink>
-            </template>
-            <RouterLink v-else-if="column.id==='resumes' && row.departmentId" :to="{name:'applications',query:{department:row.departmentId}}"
-              class="hire-inline-button" @click.stop>查看简历</RouterLink>
-          </template>
-        </ElTableColumn>
-        <ElTableColumn label="操作" width="90" align="center">
+        <ElTableColumn v-if="location || filteredMode" label="操作" width="90" align="center">
           <template #default="{row}">
             <div v-if="row.job?.manageable" @click.stop>
               <ElDropdown trigger="click" @command="command($event,row.job)">
@@ -604,6 +569,10 @@ function dateText(value:string) {
 .job-board :deep(.folder-row td) {background:#f8fafb;font-weight:650}
 .job-board :deep(.department td) {background:#fff;font-weight:550}
 .job-board :deep(.job-row) {cursor:pointer}
+.selected-job {margin:0 16px 16px;padding:16px;border:1px solid var(--hire-line);border-radius:9px;background:#fbfdfd}
+.selected-job header {display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap}
+.selected-job h2 {font-size:18px}
+.selected-job header p {color:var(--hire-muted);font-size:13px}
 .folder-title {display:inline-flex;vertical-align:middle;gap:7px;align-items:center}
 .folder-title svg,.job-detail-title svg {width:17px;height:17px;color:var(--hire-accent);flex:none}
 .job-title {font-weight:630;text-align:left;text-decoration:none}

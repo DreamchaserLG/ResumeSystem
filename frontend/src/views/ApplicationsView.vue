@@ -103,18 +103,20 @@ const candidateOverview=computed(()=>{
   }
 })
 const bounded=(value:number|undefined,min:number,max:number,fallback:number)=>Math.min(max,Math.max(min,value ?? fallback))
-/* 打开工作台时按可用空间计算最合适的栏宽；用户拖动过的宽度只在同一屏幕宽度下沿用。 */
-const viewportWidth=()=>window.innerWidth-300
-/* 换了屏幕（窗口宽度相差超过 160px）就重新自适应，避免沿用别处拖出来的窄栏。 */
+const viewportWidth=()=>Math.max(0,window.innerWidth-300)
 const sameViewport=!restored?.viewportWidth || Math.abs(restored.viewportWidth-window.innerWidth)<=160
 const widthTuned=ref(Boolean(restored?.widthTuned) && sameViewport)
+const workspaceWidth=ref(viewportWidth())
+const listMin=computed(()=>Math.min(260,Math.round(workspaceWidth.value*.29)))
+const listMax=computed(()=>Math.max(listMin.value,Math.min(520,Math.floor(workspaceWidth.value*.46))))
 function fitWidth(container:number,share:number,min:number,max:number) {return Math.round(Math.min(max,Math.max(min,container*share)))}
-const fitListWidth=()=>fitWidth(viewportWidth(),.26,260,520)
+const fitListWidth=()=>fitWidth(workspaceWidth.value,.30,listMin.value,listMax.value)
 const fitDetailWidth=()=>fitWidth(viewportWidth(),.36,340,780)
-const listWidth=ref(widthTuned.value?bounded(restored?.listWidth,260,520,fitListWidth()):fitListWidth())
+const listWidth=ref(widthTuned.value?bounded(restored?.listWidth,listMin.value,listMax.value,fitListWidth()):fitListWidth())
 const detailWidth=ref(widthTuned.value?bounded(restored?.detailWidth,340,780,fitDetailWidth()):fitDetailWidth())
 const mobileDetails=ref(Boolean(restored?.mobileDetails))
 const candidateWorkspace=ref<HTMLElement>()
+let workspaceObserver: ResizeObserver | undefined
 const candidateDocument=ref<HTMLElement>()
 const candidateScroll=ref<HTMLElement>()
 const avatar=ref('')
@@ -256,14 +258,22 @@ onMounted(()=>{
   }).catch(cause=>{error.value=(cause as Error).message})
   jobDirectory().then(result=>{jobs.value=result.items}).catch(cause=>{error.value=(cause as Error).message})
   talentStatusOptions().then(result=>{statuses.value=result}).catch(cause=>{error.value=(cause as Error).message})
+  if(candidateWorkspace.value) {
+    workspaceObserver=new ResizeObserver(([entry])=>{
+      workspaceWidth.value=entry.contentRect.width
+      listWidth.value=widthTuned.value
+        ? bounded(listWidth.value,listMin.value,listMax.value,fitListWidth())
+        : fitListWidth()
+    })
+    workspaceObserver.observe(candidateWorkspace.value)
+  }
   if(!widthTuned.value) void nextTick(()=>{
-    const workspace=candidateWorkspace.value?.clientWidth
-    if(workspace) listWidth.value=fitWidth(workspace,.26,260,Math.min(520,Math.max(260,workspace-720)))
     const doc=candidateDocument.value?.clientWidth
     if(doc) detailWidth.value=fitWidth(doc,.36,340,Math.min(780,Math.max(340,doc-340)))
   })
 })
 onBeforeUnmount(()=>{
+  workspaceObserver?.disconnect()
   detailVersion++;listVersion++
   if(refreshTimer)clearTimeout(refreshTimer)
   if(avatar.value)URL.revokeObjectURL(avatar.value)
@@ -291,14 +301,13 @@ function horizontalResize(event:PointerEvent,current:number,min:number,max:numbe
   dragEnd=end
 }
 function resizeList(event:PointerEvent) {
-  const available=candidateWorkspace.value?.clientWidth ?? 1200
-  horizontalResize(event,listWidth.value,260,Math.max(260,Math.min(520,available-720)),value=>{widthTuned.value=true;listWidth.value=value})
+  horizontalResize(event,listWidth.value,listMin.value,listMax.value,value=>{widthTuned.value=true;listWidth.value=value})
 }
 function resizeDetail(event:PointerEvent) {
   const available=candidateDocument.value?.clientWidth ?? 980
   horizontalResize(event,detailWidth.value,340,Math.max(340,Math.min(780,available-340)),value=>{widthTuned.value=true;detailWidth.value=value})
 }
-function nudgeList(delta:number) {widthTuned.value=true;listWidth.value=Math.min(520,Math.max(260,listWidth.value+delta))}
+function nudgeList(delta:number) {widthTuned.value=true;listWidth.value=bounded(listWidth.value+delta,listMin.value,listMax.value,fitListWidth())}
 function nudgeDetail(delta:number) {widthTuned.value=true;detailWidth.value=Math.min(780,Math.max(340,detailWidth.value+delta))}
 async function putInTalent() {
   const row=current.value
@@ -369,7 +378,7 @@ function tagValue(tag:ResumeCard['tags'][number]) {
           <footer class="candidate-pagination"><span>{{ total }} 份</span><ElPagination v-model:current-page="page" :page-size="size" :total="total" layout="prev, pager, next" :pager-count="3" small/></footer>
       </aside>
       <div class="candidate-resize" role="separator" aria-label="调整列表宽度" aria-orientation="vertical" tabindex="0"
-        title="拖动调整候选人栏宽度" :aria-valuemin="260" :aria-valuemax="520" :aria-valuenow="listWidth" @pointerdown="resizeList"
+        title="拖动调整候选人栏宽度" :aria-valuemin="listMin" :aria-valuemax="listMax" :aria-valuenow="listWidth" @pointerdown="resizeList"
         @keydown.left.prevent="nudgeList(-12)" @keydown.right.prevent="nudgeList(12)"></div>
       <section v-if="current" class="candidate-details" aria-label="候选简历详情">
         <div class="candidate-detail-body">
@@ -500,7 +509,7 @@ function tagValue(tag:ResumeCard['tags'][number]) {
 .candidate-page:has(.candidate-error){grid-template-rows:auto auto minmax(0,1fr)}
 .import-actions {gap:8px}
 .import-actions :deep(.el-button+.el-button) {margin-left:0}
-.candidate-workspace {display:grid;grid-template-columns:min(var(--candidate-width),38%) 7px minmax(0,1fr);min-height:0;overflow:hidden}
+.candidate-workspace {display:grid;grid-template-columns:minmax(0,var(--candidate-width)) 7px minmax(0,1fr);min-height:0;overflow:hidden}
 .candidate-aside {display:grid;grid-template-rows:auto minmax(0,1fr) auto;min-height:0;min-width:0}
 .candidate-toolbar {position:relative;padding:12px;border-bottom:1px solid var(--hire-line);background:linear-gradient(180deg,#fff,#fbfdfd)}
 .candidate-toolbar-main,.candidate-pagination{display:flex;align-items:center;gap:8px;min-width:0}
@@ -510,7 +519,7 @@ function tagValue(tag:ResumeCard['tags'][number]) {
 .aside-toggle{display:grid;place-items:center;width:30px;height:30px;border:1px solid var(--hire-line);border-radius:7px;background:white;color:var(--hire-accent-dark);cursor:pointer;flex:none;transition:background-color var(--rs-motion-fast),border-color var(--rs-motion-fast),transform var(--rs-motion-fast)}
 .aside-toggle:hover{background:var(--hire-soft);border-color:#9ac9c3;transform:scale(1.04)}
 .aside-toggle svg {width:14px;height:14px}
-.candidate-list {display:grid;align-content:start;gap:8px;padding:10px;overflow:auto;min-width:0;background:#f7faf9;scrollbar-width:thin}
+.candidate-list {display:grid;grid-template-columns:minmax(0,1fr);align-content:start;gap:8px;padding:10px;overflow:auto;min-width:0;background:#f7faf9;scrollbar-width:thin}
 .talent-badge {flex:none;display:inline-flex;align-items:center;gap:3px;padding:1px 7px;border-radius:20px;
   background:linear-gradient(135deg,#e8f1ff,#f0e8ff);border:1px solid #c7d4f0;color:#4a5f9e;font-size:10.5px;font-weight:600;line-height:1.6;white-space:nowrap}
 .candidate-pagination{padding:9px 10px;justify-content:space-between;border-top:1px solid var(--hire-line)}

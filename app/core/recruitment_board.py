@@ -182,7 +182,6 @@ BOARD_QUERY = text("""
         SELECT CASE WHEN policy.gender THEN to_jsonb(private)->>'gender' END AS gender,
                coalesce(education.degree_level,'unknown') AS degree, edu_school.id AS school_id,
                CASE WHEN policy.school THEN edu_school.canonical_name END AS school_name,
-               CASE WHEN policy.school THEN edu_school.atlas_region END AS region,
                policy.tags
         FROM profile_candidates c CROSS JOIN profile_policy policy
         LEFT JOIN resume_card_private private ON policy.gender AND private.version_id=c.active_version_id
@@ -322,11 +321,9 @@ BOARD_QUERY = text("""
                        WHERE tags AND t.school_id=p.school_id AND t.scope='school' AND t.tag_code='is_double_first_class')),
                    'unknown',count(*) FILTER (WHERE school_id IS NULL)
                ) FROM profile_rows p),
-               'regions',(SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.people DESC,r.code),'[]') FROM
-                   (SELECT coalesce(region,'unknown') AS code,count(*) AS people FROM profile_rows GROUP BY 1) r),
                'schools',(SELECT coalesce(jsonb_agg(to_jsonb(s) ORDER BY s.people DESC,s.name),'[]') FROM
-                   (SELECT school_name AS name,region,count(*) AS people FROM profile_rows WHERE school_name IS NOT NULL
-                    GROUP BY 1,2 ORDER BY 3 DESC,1 LIMIT 12) s)
+                   (SELECT school_name AS name,count(*) AS people FROM profile_rows WHERE school_name IS NOT NULL
+                    GROUP BY 1 ORDER BY 2 DESC,1 LIMIT 12) s)
            ) AS profiles,
            (SELECT coalesce(jsonb_agg(to_jsonb(d) ORDER BY d.applications DESC,d.name,d.id),'[]') FROM department_rows d) AS departments,
            (SELECT coalesce(jsonb_agg(to_jsonb(j) ORDER BY j.gap DESC NULLS LAST,j.applications DESC,j.title,j.id),'[]') FROM job_rows j) AS jobs

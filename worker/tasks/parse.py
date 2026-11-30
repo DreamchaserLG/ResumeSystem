@@ -102,7 +102,10 @@ def process_resume(version_id: int):
         with owner_engine.connect() as cn:
             allowed = set(cn.execute(text("""
                 SELECT split_part(f.field_key,'.',2) FROM field_usage_policy f JOIN search_state st USING(policy_version)
-                WHERE f.allowed AND f.purpose='preview' AND f.field_key IN ('profile.gender','profile.address','profile.avatar')
+                WHERE f.allowed AND (
+                    (f.purpose='preview' AND f.field_key IN ('profile.gender','profile.address','profile.avatar'))
+                    OR (f.purpose='filter' AND f.field_key='profile.gender')
+                )
             """)).scalars())
             card = private_card_fields(pd, allowed)
             records = prepare_extraction(cn, pd)

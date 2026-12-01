@@ -155,6 +155,26 @@ def put_job(connection, job, source, requirements, vectors):
               for number, item in enumerate(requirements, 1)])
 
 
+def resume_vectors(connection, chunks, get_encoder):
+    # 同一模型与同一段正文可复用向量，新版本仍使用自己的证据位置。
+    bodies = sorted({chunk.body: chunk.token_count for chunk in chunks}.items(), key=lambda item: item[1])
+    if not bodies:
+        return {}, 0
+    texts = {digest(body): body for body, _ in bodies}
+    saved = connection.execute("""
+        SELECT DISTINCT ON (e.input_hash) e.input_hash,c.body,e.embedding::text AS embedding
+        FROM resume_chunk_embedding e JOIN resume_retrieval_chunk c ON c.id=e.chunk_id
+        WHERE e.model_version=%s AND e.input_hash=ANY(%s)
+        ORDER BY e.input_hash,e.chunk_id
+    """, (MODEL_VERSION, list(texts)))
+    vectors = {row["body"]: row["embedding"] for row in saved if texts[row["input_hash"]] == row["body"]}
+    reused = len(vectors)
+    missing = [body for body, _ in bodies if body not in vectors]
+    if missing:
+        vectors.update(get_encoder().encode(missing))
+    return vectors, reused
+
+
 def put_resume(connection, policy, version, fingerprint, chunks, vectors):
     # An input change invalidates all embeddings derived from the old chunks.
     if connection.execute("""
@@ -323,7 +343,7 @@ def backfill(connection, args, should_replan=None):
             for job, source, requirements in todo_jobs:
                 put_job(connection, job, source, requirements, vectors)
         print(f"jobs_indexed={len(todo_jobs)} query_vectors={len(vectors)}", flush=True)
-    chunk_count = 0
+    chunk_count, reused_count = 0, 0
     for offset in range(0, len(todo_resumes), args.commit_size):
         batch = todo_resumes[offset:offset + args.commit_size]
         prepared = []
@@ -331,13 +351,15 @@ def backfill(connection, args, should_replan=None):
             chunks = [(record, number, chunk) for record, rows in records.items()
                       for number, chunk in enumerate(make_chunks(get_encoder().tokenizer, rows), 1)]
             prepared.append((version, fingerprint, chunks))
-        bodies = [chunk.body for _, _, chunks in prepared for _, _, chunk in chunks]
-        vectors = get_encoder().encode(bodies) if bodies else {}
+        chunks_to_index = [chunk for _, _, chunks in prepared for _, _, chunk in chunks]
+        vectors, reused = resume_vectors(connection, chunks_to_index, get_encoder)
+        reused_count += reused
         with connection.transaction():
             for version, fingerprint, chunks in prepared:
                 put_resume(connection, policy, version, fingerprint, chunks, vectors)
-        chunk_count += len(bodies)
-        print(f"resumes_indexed={offset + len(batch)}/{len(todo_resumes)} chunks_indexed={chunk_count}", flush=True)
+        chunk_count += len(chunks_to_index)
+        print(f"resumes_indexed={offset + len(batch)}/{len(todo_resumes)} chunks_indexed={chunk_count} "
+              f"embeddings_reused={reused_count}", flush=True)
         if should_replan is not None and should_replan():
             return True
     return backfill_ability(connection, policy, get_encoder, args.commit_size, should_replan)

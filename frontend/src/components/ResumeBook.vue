@@ -57,12 +57,15 @@ function imageFailed(back=false) {
 const turning = ref(false), backwards = ref(false), loading = ref(false)
 const images = new Map<number, string>()
 let generation = 0
+let request = new AbortController()
 let timer: ReturnType<typeof setTimeout> | undefined
 const count = computed(() => props.resume.page_count)
 const reduced = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches
 
 function clear() {
   generation++
+  request.abort()
+  request = new AbortController()
   if (timer) clearTimeout(timer)
   images.forEach(url => URL.revokeObjectURL(url))
   images.clear()
@@ -81,7 +84,7 @@ async function openPdf() {
   pdfError.value = ''
   pdfLoading.value = true
   try {
-    const blob = await api.get<Blob>(`/hr/applications/${id}/original?inline=true&version=${version_id}`)
+    const blob = await api.get<Blob>(`/hr/applications/${id}/original?inline=true&version=${version_id}`, request.signal)
     if (epoch === generation) {
       pdfUrl.value = URL.createObjectURL(blob)
       pdfMode.value = true
@@ -96,7 +99,7 @@ async function getPage(page: number, epoch: number) {
   const cached = images.get(page)
   if (cached) return cached
   const { id, version_id } = props.resume
-  const blob = await api.get<Blob>(`/hr/applications/${id}/preview?page=${page}&version=${version_id}&layout=original`)
+  const blob = await api.get<Blob>(`/hr/applications/${id}/preview?page=${page}&version=${version_id}&layout=original`, request.signal)
   if (epoch !== generation) return ''
   const url = URL.createObjectURL(blob)
   images.set(page, url)

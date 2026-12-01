@@ -38,4 +38,4 @@ if settings.resume_ftp_host:
     }
 
 # 导入任务模块，保证任务注册
-from worker.tasks import attachment, ftp_catalog, job_import, parse, ping, scan_dropdir  # noqa: E402,F401
+from worker.tasks import attachment, ftp_catalog, job_import, parse, ping, scan_dropdir, workspace_matches  # noqa: E402,F401

@@ -45,3 +45,34 @@ def test_workspace_score_cache_respects_changes_and_reuses_missing_scores(monkey
     redis.mget.side_effect = RedisError()
     assert fetch([SimpleNamespace(**first)]) == original
     assert retrieve.call_count == 9
+
+
+def test_workspace_score_cache_defers_missing_scores_without_changing_cached_scores(monkeypatch):
+    cache = MagicMock()
+    cache.mget.return_value = ['{"version_id":6,"score":{"total":60},"match_skills":[]}', None, 'null']
+    monkeypatch.setattr(cards, "get_redis", lambda: cache)
+    monkeypatch.setattr(cards, "catalog_for", lambda _: {})
+    compute = MagicMock()
+    monkeypatch.setattr(cards, "_compute_workspace_matches", compute)
+    refresh = MagicMock()
+    rows = [
+        SimpleNamespace(id=app_id, job_id=2, version_id=6, job_revision="3", resume_revision="4")
+        for app_id in (1, 2, 3)
+    ]
+
+    def fetch():
+        return cards.workspace_matches(None, [1], rows, 1, set(), 2026 * 12 + 12, defer=refresh)
+
+    assert fetch() == {1: {"version_id": 6, "score": {"total": 60}, "match_skills": []}}
+    refresh.assert_called_once_with()
+    compute.assert_not_called()
+
+    cache.mget.return_value[1] = 'null'
+    refresh.reset_mock()
+    assert list(fetch()) == [1]
+    refresh.assert_not_called()
+
+    cache.mget.side_effect = RedisError()
+    assert fetch() == {}
+    refresh.assert_called_once_with()
+    compute.assert_not_called()

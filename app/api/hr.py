@@ -4,7 +4,7 @@ from typing import Literal
 from unicodedata import normalize
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import text
@@ -37,7 +37,10 @@ BASE = f"""
               WHERE p.version_id=a.active_version_id LIMIT 1) AS name
     FROM application a LEFT JOIN job j ON j.id=a.job_id CROSS JOIN search_state st
     LEFT JOIN job_interview_round ir ON ir.id=a.interview_round_id
-    LEFT JOIN resume_version v ON v.id=coalesce(a.pending_version_id,a.active_version_id,a.submitted_version_id)
+    LEFT JOIN LATERAL (
+        SELECT status,extractor_version,fail_reason FROM resume_version
+        WHERE id=coalesce(a.pending_version_id,a.active_version_id,a.submitted_version_id) LIMIT 1
+    ) v ON true
     WHERE {VISIBLE} AND st.singleton
 """
 
@@ -237,7 +240,8 @@ def _issues(session, version, policy):
 
 
 @router.get("/applications/{application_id}")
-def detail(application_id: int, include_evidence: bool = True, auth: AuthContext = Depends(require_recruitment_access)):
+def detail(application_id: int, include_evidence: bool = True, include_card: bool = False,
+           auth: AuthContext = Depends(require_recruitment_access)):
     with _scope(auth) as s:
         app = _get(s, auth, application_id)
         version = app["active_version_id"]
@@ -257,17 +261,48 @@ def detail(application_id: int, include_evidence: bool = True, auth: AuthContext
             SELECT v.preview_key IS NOT NULL AS has_preview, d.mime_type
             FROM resume_version v JOIN resume_document d ON d.id=v.document_id WHERE v.id=:v
         """), {"v": version}).mappings().one_or_none()
+        extra = {}
+        if include_card:
+            rows = cards(s, auth, CardQuery(application_id=application_id, size=1))["items"]
+            if rows and rows[0]["version_id"] == version:
+                row = rows[0]
+                extra["card_profile"] = {field: row[field] for field in (
+                    "city", "gender", "address", "phone", "salary_midpoint", "recent_company", "current_company", "tags",
+                )}
         audit(s, auth.user_id, "view_resume_detail", application_id, {"version_id": version})
-    return {**app, "evidence": fields, "issues": issues, "reviewed_extensions":reviewed_extensions,
+    return {**app, **extra, "evidence": fields, "issues": issues, "reviewed_extensions":reviewed_extensions,
             "education": education, "stage": current, "rounds": rounds,
             "has_preview": bool(document and document["has_preview"]),
             "original_mime_type": document["mime_type"] if document else None}
 
 
 @router.post("/resume-cards/search")
-def resume_cards(body: CardQuery, auth: AuthContext = Depends(require_recruitment_access)):
+def resume_cards(body: CardQuery, background: BackgroundTasks, workspace_view: bool = False,
+                 auth: AuthContext = Depends(require_recruitment_access)):
+    pending = False
+
+    def defer():
+        nonlocal pending
+        pending = True
+
     with rls_session(departments=auth.departments, user_id=auth.user_id, repeatable_read=True) as session:
-        return cards(session, auth, body, card_matches=True)
+        result = cards(session, auth, body, card_matches=True, compact=workspace_view,
+                       defer_matches=defer if workspace_view else None)
+    if pending:
+        from worker.tasks.workspace_matches import queue_workspace_matches
+
+        background.add_task(queue_workspace_matches, auth)
+        result["matches_pending"] = True
+    return result
+
+
+def _active_version(session, auth, application_id):
+    row = session.execute(text(f"""
+        SELECT a.active_version_id FROM application a WHERE a.id=:id AND {VISIBLE}
+    """), {"id": application_id, "deps": auth.departments}).one_or_none()
+    if row is None:
+        raise HTTPException(404, "申请不存在")
+    return row.active_version_id
 
 
 def _rendered_image(session, key):
@@ -306,8 +341,7 @@ def preview(application_id: int, page: int = Query(1, ge=1, le=40), version: int
             layout: Literal["masked", "original"] = "masked",
             auth: AuthContext = Depends(require_recruitment_access)):
     with _scope(auth) as s:
-        app = _get(s, auth, application_id)
-        current = app["active_version_id"]
+        current = _active_version(s, auth, application_id)
         if version is not None and current != version:
             raise HTTPException(409, "简历版本已更新，请刷新")
         if layout == "original":
@@ -335,8 +369,7 @@ def preview(application_id: int, page: int = Query(1, ge=1, le=40), version: int
 @router.get("/applications/{application_id}/avatar")
 def avatar(application_id: int, version: int | None = Query(None, gt=0), auth: AuthContext = Depends(require_recruitment_access)):
     with _scope(auth) as s:
-        app = _get(s, auth, application_id)
-        current = app["active_version_id"]
+        current = _active_version(s, auth, application_id)
         if version is not None and current != version:
             raise HTTPException(409, "简历版本已更新，请刷新")
         key = s.execute(text("""

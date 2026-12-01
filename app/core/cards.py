@@ -26,6 +26,13 @@ from app.core.vector_retrieval import retrieval
 
 SCHOOL_FILTERS = ("is_985", "is_211", "is_double_first_class", "study_abroad", "qs_top100")
 WORKSPACE_SCORE_CACHE_SECONDS = 7 * 24 * 60 * 60
+SCORE_INDEX_JOINS = """
+    JOIN job_retrieval_index j ON j.job_id=a.job_id AND j.model_version=:model AND j.definition_version=:definition
+    JOIN resume_retrieval_index i ON i.version_id=a.version_id AND i.model_version=:model
+                                 AND i.slice_version=:slice AND i.policy_version=:policy
+"""
+SCORE_INDEX_COLUMNS = "a.id,a.job_id,a.version_id,j.xmin::text AS job_revision,i.xmin::text AS resume_revision"
+SCORE_INDEX_PARAMS = {"model": MODEL_VERSION, "definition": DEFINITION_VERSION, "slice": SLICE_VERSION}
 
 # Each domain tag requires a term in the approved text of a work or project record.
 DOMAINS = {
@@ -156,7 +163,7 @@ def _compute_workspace_matches(session, departments, applications, catalog):
     return matches
 
 
-def workspace_matches(session, departments, applications, policy, allowed, end_month):
+def workspace_matches(session, departments, applications, policy, allowed, end_month, *, defer=None):
     if not applications:
         return {}
     catalog = catalog_for(session)
@@ -169,12 +176,27 @@ def workspace_matches(session, departments, applications, policy, allowed, end_m
     cache = get_redis()
     try:
         saved = cache.mget(keys)
-        loaded = [json.loads(value) if value is not None else None for value in saved]
-    except (RedisError, ValueError):
+    except RedisError:
+        if defer is not None:
+            defer()
+            return {}
         return _compute_workspace_matches(session, departments, applications, catalog)
-    matches = {row.id: item for row, item in zip(applications, loaded, strict=True) if item is not None}
-    missing = [(row, key) for row, key, value in zip(applications, keys, saved, strict=True) if value is None]
+    matches, missing = {}, []
+    for row, key, value in zip(applications, keys, saved, strict=True):
+        if value is not None:
+            try:
+                item = json.loads(value)
+            except ValueError:
+                pass
+            else:
+                if item is not None:
+                    matches[row.id] = item
+                continue
+        missing.append((row, key))
     if missing:
+        if defer is not None:
+            defer()
+            return matches
         computed = _compute_workspace_matches(session, departments, [row for row, _ in missing], catalog)
         matches.update(computed)
         try:
@@ -188,15 +210,42 @@ def workspace_matches(session, departments, applications, policy, allowed, end_m
     return matches
 
 
-def cards(session, auth, request, *, show_match=False, card_matches=False, talent_pool=False, talent_status=None,
-          talent_entered_month=None, talent_onboarded_month=None, talent_id=None,
-          ranked_ids=None, unassigned_only=False):
-    session.execute(text("SET LOCAL jit=off"))
+def card_policy(session):
     policy = session.execute(text("SELECT policy_version FROM search_state WHERE singleton")).scalar_one()
     allowed = {(key, purpose) for key, purpose in session.execute(text("""
         SELECT p.field_key,p.purpose FROM field_usage_policy p JOIN field_definition f USING(field_key)
         WHERE p.policy_version=:p AND p.allowed AND f.status='active'
     """), {"p": policy})}
+    return policy, allowed
+
+
+def end_month():
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    return today.year * 12 + today.month
+
+
+def warm_workspace_matches(session, departments):
+    session.execute(text("SET LOCAL jit=off"))
+    policy, allowed = card_policy(session)
+    applications = session.execute(text(f"""
+        SELECT {SCORE_INDEX_COLUMNS}
+        FROM (
+            SELECT a.id,a.job_id,a.active_version_id AS version_id
+            FROM application a WHERE {VISIBLE} AND a.status<>'closed'
+        ) a {SCORE_INDEX_JOINS}
+        ORDER BY a.job_id,a.id
+    """), {**SCORE_INDEX_PARAMS, "policy": policy, "deps": departments}).all()
+    month = end_month()
+    # 长队列按批写入，已算出的分数可立即复用。
+    for offset in range(0, len(applications), 256):
+        workspace_matches(session, departments, applications[offset:offset + 256], policy, allowed, month)
+
+
+def cards(session, auth, request, *, show_match=False, card_matches=False, talent_pool=False, talent_status=None,
+          talent_entered_month=None, talent_onboarded_month=None, talent_id=None,
+          ranked_ids=None, unassigned_only=False, compact=False, defer_matches=None):
+    session.execute(text("SET LOCAL jit=off"))
+    policy, allowed = card_policy(session)
     field_map = {"degree":"education.degree_level", "school":"education.school_tags",
                  "experience":"work.period", "domain":"experience.domain", "skill":"skill.name",
                  "capability":"skill.name", "language":"skill.name", "salary":"profile.expected_salary",
@@ -232,14 +281,16 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
         if category == "gender" and value not in facet_options["gender"]:
             raise HTTPException(422, "无效的性别筛选项")
 
-    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
     params = {"deps": auth.departments, "job": request.job_id, "department": request.department_id,
               "parse_status": request.parse_status, "policy": policy,
               "size": request.size, "offset": (request.page-1)*request.size, "tags": selected,
-              "end_month": today.year*12+today.month, "jobs":request.job_ids,"followup":request.followup,"application":request.application_id,
+              "end_month": end_month(), "jobs":request.job_ids,"followup":request.followup,"application":request.application_id,
               "followup_values":request.followup_values}
     preview = lambda key: (key, "preview") in allowed
+    # 卡片只展示学历、能力与主语言，其他资料由选中候选人的详情提供。
+    full = lambda key: not compact and preview(key)
     field = lambda key, expression: expression if preview(key) else "NULL::text"
+    detail_field = lambda key, expression: expression if full(key) else "NULL::text"
     education = f"""ARRAY(SELECT e.degree_level FROM resume_education e
         WHERE e.version_id=a.version_id AND e.degree_level IS NOT NULL AND {_trusted("e","education.degree_level")}
         ORDER BY array_position(ARRAY['phd','master','bachelor','associate','high_school','other'],e.degree_level) LIMIT 1)"""
@@ -327,28 +378,28 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
                              WHERE id=coalesce(a.pending_version_id,a.submitted_version_id))
                   END AS parse_status,
              {field("profile.name", "p.name")} AS name,
-             {field("profile.city", "p.city")} AS city,
+             {detail_field("profile.city", "p.city")} AS city,
              {field("profile.target_role", "p.target_role")} AS target_role,
-             {field("profile.gender", "private.gender")} AS gender,
-             {field("profile.address", "private.address")} AS address,
-             {field("contact.phone", "(SELECT c.value FROM resume_contact c WHERE c.version_id=a.version_id AND c.type='phone' AND NOT EXISTS (SELECT 1 FROM resume_field_issue i WHERE i.version_id=c.version_id AND i.record_no=c.record_no AND i.field_key='contact.phone') ORDER BY c.record_no LIMIT 1)")} AS phone,
+             {detail_field("profile.gender", "private.gender")} AS gender,
+             {detail_field("profile.address", "private.address")} AS address,
+             {detail_field("contact.phone", "(SELECT c.value FROM resume_contact c WHERE c.version_id=a.version_id AND c.type='phone' AND NOT EXISTS (SELECT 1 FROM resume_field_issue i WHERE i.version_id=c.version_id AND i.record_no=c.record_no AND i.field_key='contact.phone') ORDER BY c.record_no LIMIT 1)")} AS phone,
              {"v.avatar_key IS NOT NULL" if preview("profile.avatar") else "false"} AS has_avatar,
              (SELECT count(*) FROM resume_preview_page pp WHERE pp.version_id=a.version_id) AS page_count,
              v.preview_key IS NOT NULL AS legacy_preview,
              {education if preview("education.degree_level") or ("education.degree_level","filter") in allowed else "ARRAY[]::text[]"} AS degrees,
-             {school if preview("education.school_tags") or ("education.school_tags","filter") in allowed else "ARRAY[]::text[]"} AS schools,
-             {best_qs_rank if preview("education.school_tags") else "NULL::smallint"} AS qs_rank,
+             {school if full("education.school_tags") else "ARRAY[]::text[]"} AS schools,
+             {best_qs_rank if full("education.school_tags") else "NULL::smallint"} AS qs_rank,
              {capabilities if preview("skill.name") else "ARRAY[]::text[]"} AS capabilities,
              {main_language if preview("skill.name") else "NULL::text"} AS main_language,
-             {domains if preview("experience.domain") or ("experience.domain","filter") in allowed else "ARRAY[]::text[]"} AS domains,
-             {company if preview("work.company") else "NULL::text"} AS recent_company,
-             {current_company if preview("work.company") else "NULL::text"} AS current_company,
-             {salary if preview("profile.expected_salary") else "NULL::integer"} AS salary_midpoint,
-             {f"({_months('a',lower_bound=True)})" if preview("work.period") or ("work.period","filter") in allowed else "NULL::bigint"} AS work_months
+             {domains if full("experience.domain") else "ARRAY[]::text[]"} AS domains,
+             {company if full("work.company") else "NULL::text"} AS recent_company,
+             {current_company if full("work.company") else "NULL::text"} AS current_company,
+             {salary if full("profile.expected_salary") else "NULL::integer"} AS salary_midpoint,
+             {f"({_months('a',lower_bound=True)})" if full("work.period") else "NULL::bigint"} AS work_months
       FROM {{source}} a
       LEFT JOIN resume_version v ON v.id=a.version_id
       LEFT JOIN resume_profile p ON p.version_id=a.version_id
-      LEFT JOIN resume_card_private private ON private.version_id=a.version_id
+      {"LEFT JOIN resume_card_private private ON private.version_id=a.version_id" if not compact else ""}
     """
     words = re.split(r"[\s,，;；]+", request.query.strip()) if request.query.strip() else []
     if len(words) > 8:
@@ -512,19 +563,14 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
             status_filter = "WHERE talent_status=:talent_status"
             params["talent_status"] = talent_status
     scored = {}
-    index_joins = """
-        JOIN job_retrieval_index j ON j.job_id=a.job_id AND j.model_version=:model AND j.definition_version=:definition
-        JOIN resume_retrieval_index i ON i.version_id=a.version_id AND i.model_version=:model
-                                     AND i.slice_version=:slice AND i.policy_version=:policy
-    """
-    index_columns = "a.id,a.job_id,a.version_id,j.xmin::text AS job_revision,i.xmin::text AS resume_revision"
-    score_params = {**params, "model": MODEL_VERSION, "definition": DEFINITION_VERSION, "slice": SLICE_VERSION}
+    score_params = {**params, **SCORE_INDEX_PARAMS}
     if request.sort == "relevance" and not talent_pool:
         applications = session.execute(text(sql + f"""
-            SELECT {index_columns} FROM {source} a {index_joins}
+            SELECT {SCORE_INDEX_COLUMNS} FROM {source} a {SCORE_INDEX_JOINS}
             WHERE a.status<>'closed'
         """), score_params).all()
-        scored = workspace_matches(session, auth.departments, applications, policy, allowed, params["end_month"])
+        scored = workspace_matches(session, auth.departments, applications, policy, allowed, params["end_month"],
+                                   defer=defer_matches)
         params["scored_ids"] = list(scored)
         params["scored_scores"] = [item["score"]["total"] for item in scored.values()]
         params["scored_versions"] = [item["version_id"] for item in scored.values()]
@@ -549,10 +595,10 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
         total = session.execute(text(sql.rsplit(", slice AS (", 1)[0] + f" SELECT count(*) FROM {source}"), params).scalar_one()
     if talent_pool and card_matches and rows:
         applications = session.execute(text(f"""
-            SELECT {index_columns}
+            SELECT {SCORE_INDEX_COLUMNS}
             FROM application a0
             JOIN LATERAL (SELECT a0.id,a0.job_id,a0.active_version_id AS version_id) a ON true
-            {index_joins}
+            {SCORE_INDEX_JOINS}
             WHERE a0.id=ANY(CAST(:page_ids AS bigint[])) AND a0.deleted_at IS NULL AND a0.status<>'closed'
         """), {**score_params, "page_ids": [row["id"] for row in rows]}).all()
         scored = workspace_matches(session, auth.departments, applications, policy, allowed, params["end_month"])

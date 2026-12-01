@@ -60,6 +60,8 @@ export const schoolTagLabels: Record<string,string> = {
 }
 export interface Detail extends Application {
   original_mime_type?: string | null
+  card_profile?: Pick<ResumeCard, 'city' | 'gender' | 'address' | 'phone' | 'salary_midpoint' |
+    'recent_company' | 'current_company' | 'tags'>
   education: { record_no:number; school:string; degree:string | null; tags:string[]; qs_rank:number | null; qs_edition:number | null }[]
   evidence: Evidence[]; issues: Issue[]; has_preview: boolean
   reviewed_extensions: { record_no:number; raw_label:string; value:string }[]
@@ -109,7 +111,7 @@ export interface ResumeCard {
   match_score?: JobMatchScore | null
   match_skills?: { name:string; matched:boolean }[]
 }
-export interface ResumeCardPage { items: ResumeCard[]; total: number; page: number; size: number; school_filters: boolean; available_facets?: string[]; semantic_degraded?: boolean; ability_degraded?: boolean }
+export interface ResumeCardPage { items: ResumeCard[]; total: number; page: number; size: number; school_filters: boolean; available_facets?: string[]; semantic_degraded?: boolean; ability_degraded?: boolean; matches_pending?: boolean }
 export interface ImportedResume { id: number; filename: string }
 
 

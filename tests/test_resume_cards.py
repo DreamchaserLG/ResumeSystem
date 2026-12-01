@@ -99,6 +99,17 @@ def test_resume_cards_scope_filter_pagination_and_preview(monkeypatch):
             beyond = client.post(path, headers=hr, json={"query":"Resume QA","page":2,"size":1}).json()
             assert beyond["total"] == 1 and beyond["items"] == []
             base = f"/api/v1/hr/applications/{app_id}"
+            compact = client.post(path+"?workspace_view=true", headers=hr,
+                                  json={"query":"Resume QA","size":1,"sort":"relevance"}).json()
+            assert compact["total"] == 1
+            card = compact["items"][0]
+            assert card["id"] == app_id and card["gender"] is None
+            assert card["tags"] == [tag for tag in row["tags"] if tag["type"] in {"degree","language","capability"}]
+            detail = client.get(base+"?include_card=true",headers=hr).json()
+            assert detail["card_profile"] == {key: row[key] for key in (
+                "city", "gender", "address", "phone", "salary_midpoint", "recent_company", "current_company", "tags",
+            )}
+            assert client.get(base+"?include_card=true", headers=other).status_code == 404
             image1 = client.get(base+f"/preview?page=1&version={version}", headers=hr)
             image2 = client.get(base+f"/preview?page=2&version={version}", headers=hr)
             assert image1.status_code == image2.status_code == 200

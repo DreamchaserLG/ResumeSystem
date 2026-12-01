@@ -6,7 +6,7 @@ import { ElButton, ElDropdown, ElDropdownMenu, ElDropdownItem, ElPagination, ElT
 import { api } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
 import { readResumeView, saveResumeView } from '@/api/session'
-import { dateLabel, label, locationText, schoolTagLabels, targetRoleLabel, type Detail, type ImportedResume, type Job, type ResumeCard, type ResumeCardPage, type Options } from '@/api/hr'
+import { dateLabel, label, locationText, schoolTagLabels, targetRoleLabel, type Detail, type ImportedResume, type Job, type ResumeCard, type ResumeCardPage } from '@/api/hr'
 import { jobDirectory } from '@/api/recruiting'
 import { addTalent, talentStatusOptions, type TalentStatusOption } from '@/api/talent'
 import ResumeBook from '@/components/ResumeBook.vue'
@@ -62,6 +62,7 @@ const listLoading=ref(false), detailLoading=ref(false)
 const error=ref(''), detailError=ref('')
 const semanticDegraded=ref(false)
 const abilityDegraded=ref(false)
+const matchesPending=ref(false)
 const tab=ref<ResumeTab>(restored?.tab || 'overview')
 const talentAdding=ref(false)
 const evidenceGroups=computed(()=>{
@@ -83,6 +84,7 @@ const groupNames:Record<string,string>={profile:'基本信息',work:'工作经�
 const candidateOverview=computed(()=>{
   const row=current.value
   if(!row) return
+  const profile=details.value?.card_profile ?? row
   const evidence=details.value?.evidence ?? []
   const valueFor=(key:string,record?:number)=>evidence.find(item=>item.field_key===key && (record==null || item.record_no===record))?.text
   const highest=row.tags.find(item=>item.type==='degree')?.value
@@ -93,7 +95,7 @@ const candidateOverview=computed(()=>{
   return {
     education,degree:highest?label(highest):'',major:education&&valueFor('education.major',education.record_no),
     role:targetRoleLabel(row.target_role), summary:formatResumeText(evidence.filter(item=>item.field_key==='profile.summary')),
-    tags:row.tags.filter(item=>['language','capability','domain'].includes(item.type)),skills,
+    tags:profile.tags.filter(item=>['language','capability','domain'].includes(item.type)),skills,profile,
   }
 })
 const bounded=(value:number|undefined,min:number,max:number,fallback:number)=>Math.min(max,Math.max(min,value ?? fallback))
@@ -115,7 +117,9 @@ const candidateDocument=ref<HTMLElement>()
 const candidateScroll=ref<HTMLElement>()
 const avatar=ref('')
 let listVersion=0
-let detailVersion=0
+let listRequest:AbortController|undefined
+let detailRequest:AbortController|undefined
+const cardSearch='/hr/resume-cards/search?workspace_view=true'
 let refreshTimer:ReturnType<typeof setTimeout>|undefined
 let dragEnd:(()=>void)|undefined
 const menuFilters=computed(()=>{
@@ -143,51 +147,62 @@ function followupStatus(row:ResumeCard) {
 
 async function pick(row:ResumeCard, bringForward=true) {
   if(bringForward) mobileDetails.value=true
-  if(current.value?.id===row.id && current.value.version_id===row.version_id
-    && details.value?.workflow_version===row.workflow_version && details.value.parse_status===row.parse_status) {
-    current.value=row
-    return
-  }
-  const sequence=++detailVersion
-  const id=row.id
+  const previous=current.value
   current.value=row
+  if(previous?.id===row.id && previous.version_id===row.version_id
+    && previous.workflow_version===row.workflow_version && previous.parse_status===row.parse_status
+    && (detailLoading.value || details.value)) return
+
+  detailRequest?.abort()
+  const request=new AbortController()
+  detailRequest=request
+  const {id,version_id}=row
   if(avatar.value) URL.revokeObjectURL(avatar.value)
   avatar.value=''
   details.value=undefined
   detailError.value=''
   detailLoading.value=true
-  const requests = [
-    api.get<Detail>('/hr/applications/'+id),
-    row.has_avatar && row.version_id ? api.get<Blob>('/hr/applications/'+id+'/avatar?version='+row.version_id) : Promise.resolve(undefined),
-  ] as const
-  const [detail, photo]=await Promise.allSettled(requests)
-  if(sequence!==detailVersion) return
-  if(detail.status==='fulfilled') details.value=detail.value
-  else detailError.value=(detail.reason as Error).message
-  if(photo.status==='fulfilled' && photo.value) avatar.value=URL.createObjectURL(photo.value)
-  detailLoading.value=false
+  // 独立显示详情和头像，头像读取不会阻塞结构化字段。
+  if(row.has_avatar && version_id) {
+    void api.get<Blob>(`/hr/applications/${id}/avatar?version=${version_id}`,request.signal).then(photo=>{
+      if(!request.signal.aborted) avatar.value=URL.createObjectURL(photo)
+    }).catch(()=>{})
+  }
+  try {
+    const result=await api.get<Detail>(`/hr/applications/${id}?include_card=true`,request.signal)
+    if(!request.signal.aborted) details.value=result
+  } catch(cause) {
+    if(!request.signal.aborted) detailError.value=(cause as Error).message
+  } finally {
+    if(!request.signal.aborted) detailLoading.value=false
+  }
 }
 
 function resetCurrent() {
+  detailRequest?.abort()
   current.value=undefined
   details.value=undefined
-  detailVersion++
+  detailLoading.value=false
   if(avatar.value) URL.revokeObjectURL(avatar.value)
   avatar.value=''
 }
-async function load(preferred?:number, bringForward?:boolean) {
+async function load(preferred?:number, bringForward?:boolean, background=false) {
   const sequence=++listVersion
+  listRequest?.abort()
+  const request=new AbortController()
+  listRequest=request
   if(refreshTimer) clearTimeout(refreshTimer)
   listLoading.value=true;error.value='';semanticDegraded.value=false;abilityDegraded.value=false
   try {
-    const records=await api.post<ResumeCardPage>('/hr/resume-cards/search',{
+    const records=await api.post<ResumeCardPage>(cardSearch,{
       ...filterSearchBody(filters.value),page:page.value,size:size.value,job_id:incomingJob.value,sort:'relevance',
       semantic_query:searchQuery.value || undefined,
       department_id:auth.isSuperAdmin ? filters.value.department : undefined,
-    })
+    },request.signal)
     if(sequence!==listVersion) return
     list.value=records.items
     total.value=records.total
+    matchesPending.value=Boolean(records.matches_pending)
     semanticDegraded.value=Boolean(records.semantic_degraded)
     abilityDegraded.value=Boolean(records.ability_degraded)
     available.value=records.available_facets || []
@@ -196,16 +211,20 @@ async function load(preferred?:number, bringForward?:boolean) {
     const explicit=searchQuery.value ? undefined : incomingCandidate.value
     const requested=preferred ?? explicit
     let row=records.items.find(row=>row.id===(requested ?? current.value?.id))
-    if(!row && requested && explicit===requested) {
-      const direct=await api.post<ResumeCardPage>('/hr/resume-cards/search',{application_id:requested,size:1,sort:'relevance'})
+    if(!row && requested && (explicit===requested || background)) {
+      const direct=await api.post<ResumeCardPage>(cardSearch,{application_id:requested,size:1,sort:'relevance'},request.signal)
       if(sequence!==listVersion) return
       row=direct.items[0]
-      if(!row) error.value='该候选申请不存在，或超出当前可查看范围。'
+      if(direct.matches_pending) matchesPending.value=true
+      if(!row && explicit===requested) error.value='该候选申请不存在，或超出当前可查看范围。'
     }
     if(row || records.items[0]) void pick(row || records.items[0],bringForward ?? Boolean(requested))
     else resetCurrent()
-    if(records.items.some(row=>['parsing','parsed'].includes(row.parse_status))) {
-      refreshTimer=setTimeout(()=>void load(),5000)
+    if(matchesPending.value || records.items.some(row=>['parsing','parsed'].includes(row.parse_status))) {
+      refreshTimer=setTimeout(()=>{
+        if(mobileDetails.value) void load(current.value?.id,true,true)
+        else void load()
+      },5000)
     }
   } catch(cause) {if(sequence===listVersion)error.value=(cause as Error).message}
   finally {if(sequence===listVersion)listLoading.value=false}
@@ -264,10 +283,10 @@ watch([page,filters,tab,()=>current.value?.id,mobileDetails,listWidth,detailWidt
 },{deep:true,flush:'post'})
 onMounted(()=>{
   void load(incomingCandidate.value ?? restored?.candidate,restored?.mobileDetails)
-  api.get<Options>('/hr/options').then(result=>{
-    directoryDepartments.value=result.departments
+  jobDirectory().then(result=>{
+    jobs.value=result.items
+    directoryDepartments.value=[...result.departments].sort((a,b)=>a.id-b.id)
   }).catch(cause=>{error.value=(cause as Error).message})
-  jobDirectory().then(result=>{jobs.value=result.items}).catch(cause=>{error.value=(cause as Error).message})
   talentStatusOptions().then(result=>{statuses.value=result}).catch(cause=>{error.value=(cause as Error).message})
   if(candidateWorkspace.value) {
     workspaceObserver=new ResizeObserver(([entry])=>{
@@ -285,7 +304,9 @@ onMounted(()=>{
 })
 onBeforeUnmount(()=>{
   workspaceObserver?.disconnect()
-  detailVersion++;listVersion++
+  listVersion++
+  listRequest?.abort()
+  detailRequest?.abort()
   if(refreshTimer)clearTimeout(refreshTimer)
   if(avatar.value)URL.revokeObjectURL(avatar.value)
   dragEnd?.()
@@ -382,7 +403,7 @@ function tagValue(tag:ResumeCard['tags'][number]) {
         <header class="candidate-toolbar">
           <div class="candidate-toolbar-main">
             <strong>候选人</strong><span>{{ total }}</span>
-            <small class="candidate-order">按岗位匹配度排序</small>
+            <small class="candidate-order" aria-live="polite">{{ matchesPending ? '匹配度更新中' : '按岗位匹配度排序' }}</small>
           </div>
           <CandidateFilterMenu title="筛选简历" :selected="menuFilters" :available="available" :search-query="searchQuery"
             :jobs="jobs" :requires-department="auth.isSuperAdmin"
@@ -433,22 +454,22 @@ function tagValue(tag:ResumeCard['tags'][number]) {
                 <p v-if="detailError" class="hire-error" role="alert">{{ detailError }}</p>
               <template v-if="tab==='overview' || tab==='resume'">
                 <JobMatchDetails :score="current.match_score" :percent="current.match_percent" :matched-skills="matchedSkills">
-                  <p v-if="current.match_percent==null" class="match-caption">{{ !current.job_id ? '关联岗位后显示匹配结果。' : !current.version_id ? '简历解析完成后显示匹配结果。' : '匹配结果待生成。' }}</p>
+                  <p v-if="current.match_percent==null" class="match-caption">{{ !current.job_id ? '关联岗位后显示匹配结果。' : !current.version_id ? '简历解析完成后显示匹配结果。' : matchesPending ? '匹配度更新中。' : '匹配结果待生成。' }}</p>
                 </JobMatchDetails>
                 <section v-if="candidateOverview" class="candidate-info" aria-label="基本信息">
                   <h3>基本信息</h3>
                   <dl class="candidate-summary">
-                    <div v-if="current.gender"><dt>性别</dt><dd>{{ genderLabels[current.gender] || current.gender }}</dd></div>
+                    <div v-if="candidateOverview.profile.gender"><dt>性别</dt><dd>{{ genderLabels[candidateOverview.profile.gender] || candidateOverview.profile.gender }}</dd></div>
                     <div v-if="candidateOverview.degree"><dt>最高学历</dt><dd>{{ candidateOverview.degree }}</dd></div>
-                    <div v-if="current.tags.some(tag=>tag.type==='experience')"><dt>工作经验</dt><dd>{{ current.tags.filter(tag=>tag.type==='experience').map(tagValue).join('') }}</dd></div>
-                    <div v-if="current.current_company || current.recent_company"><dt>当前公司</dt><dd>{{ current.current_company || current.recent_company }}</dd></div>
-                    <div v-if="current.salary_midpoint!=null"><dt>期望月薪</dt><dd>约 {{ current.salary_midpoint.toLocaleString('zh-CN') }} 元</dd></div>
+                    <div v-if="candidateOverview.profile.tags.some(tag=>tag.type==='experience')"><dt>工作经验</dt><dd>{{ candidateOverview.profile.tags.filter(tag=>tag.type==='experience').map(tagValue).join('') }}</dd></div>
+                    <div v-if="candidateOverview.profile.current_company || candidateOverview.profile.recent_company"><dt>当前公司</dt><dd>{{ candidateOverview.profile.current_company || candidateOverview.profile.recent_company }}</dd></div>
+                    <div v-if="candidateOverview.profile.salary_midpoint!=null"><dt>期望月薪</dt><dd>约 {{ candidateOverview.profile.salary_midpoint.toLocaleString('zh-CN') }} 元</dd></div>
                     <div v-if="candidateOverview.education"><dt>毕业院校 / 院校信息</dt><dd>{{ candidateOverview.education.school }}</dd></div>
                     <div v-if="candidateOverview.major"><dt>所学专业</dt><dd>{{ candidateOverview.major }}</dd></div>
                     <div v-if="candidateOverview.role"><dt>求职意向</dt><dd>{{ candidateOverview.role }}</dd></div>
-                    <div v-if="current.city"><dt>所在城市</dt><dd>{{ current.city }}</dd></div>
-                    <div v-if="current.phone"><dt>手机号</dt><dd>{{ current.phone }}</dd></div>
-                    <div v-if="current.address"><dt>地址</dt><dd>{{ current.address }}</dd></div>
+                    <div v-if="candidateOverview.profile.city"><dt>所在城市</dt><dd>{{ candidateOverview.profile.city }}</dd></div>
+                    <div v-if="candidateOverview.profile.phone"><dt>手机号</dt><dd>{{ candidateOverview.profile.phone }}</dd></div>
+                    <div v-if="candidateOverview.profile.address"><dt>地址</dt><dd>{{ candidateOverview.profile.address }}</dd></div>
                   </dl>
                   <div v-if="candidateOverview.summary" class="candidate-extra">
                     <h4>个人简介</h4><p class="profile-summary-text">{{ candidateOverview.summary }}</p>

@@ -4,15 +4,19 @@ import re
 import ssl
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from ftplib import FTP, FTP_TLS, Error, error_perm
 from io import BytesIO
 from pathlib import PurePosixPath
 from uuid import uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.core.config import get_settings
 
 ROOT_MARKER = ".resume-catalog-v1"
 JOB_MARKER = ".resume-job-"
+PORTABLE_JOB_MARKER = ".resume-position-v2"
+WINDOWS_NAMES = str.maketrans('/\\<>:"|?*', '／＼＜＞：＂｜？＊')
 MAX_DEPTH = 20
 MAX_FILE = 20 * 1024 * 1024
 MIME = {
@@ -26,11 +30,8 @@ MODIFIED = re.compile(r"\d{14}(?:\.\d+)?")
 DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)", re.I)
 
 
-def dos_modified(date: str, clock: str, meridiem: str) -> str:
-    """把 IIS 的 11-30-26 11:42AM 规范成 14 位时间戳（DOS 精度只到分钟，秒补 00）。
-
-    有了它，目录列表里的时间就能直接参与比对，不必再为每个文件单独发 MDTM。
-    """
+def dos_modified(date: str, clock: str, meridiem: str, zone: ZoneInfo) -> str:
+    """把 IIS 本地目录时间转换到 MDTM 使用的 UTC。"""
     month, day, year = date.split("-")
     hour_text, minute = clock.split(":")
     year_value = int(year)
@@ -39,7 +40,8 @@ def dos_modified(date: str, clock: str, meridiem: str) -> str:
     hour_value = int(hour_text) % 12
     if meridiem.upper() == "PM":
         hour_value += 12
-    return f"{year_value:04d}{int(month):02d}{int(day):02d}{hour_value:02d}{int(minute):02d}00"
+    local = datetime(year_value, int(month), int(day), hour_value, int(minute), tzinfo=zone)
+    return local.astimezone(timezone.utc).strftime("%Y%m%d%H%M%S")
 
 
 def modified_minute(value: str | None) -> str:
@@ -73,6 +75,10 @@ def valid_name(name):
     )
 
 
+def windows_name(name):
+    return name.translate(WINDOWS_NAMES).strip().rstrip(".")
+
+
 def join(parent, name):
     return f"{parent}/{name}" if parent else name
 
@@ -87,8 +93,9 @@ def check_root(entries):
 
 
 class FtpSource:
-    def __init__(self, client):
+    def __init__(self, client, zone=ZoneInfo("Asia/Shanghai")):
         self.client = client
+        self.zone = zone
         self.use_mlsd = True
 
     def list(self, path):
@@ -121,7 +128,7 @@ class FtpSource:
             if dos:
                 date, clock, meridiem, size, name = dos.groups()
                 directory = size.upper() == "<DIR>"
-                modified = dos_modified(date, clock, meridiem)
+                modified = dos_modified(date, clock, meridiem, self.zone)
             elif unix:
                 kind, size, name = unix.groups()
                 directory = kind == "d"
@@ -179,25 +186,35 @@ class FtpSource:
     def marker(self, path):
         self.client.storbinary(f"STOR {path}", BytesIO())
 
-    def upload(self, folder, name, data, *, existing=None, listed=False):
+    def upload(self, folder, name, data, *, existing=None, listed=False, replace=False):
         path = join(folder, name)
         if not listed:
             existing = next((entry for entry in self.list(folder) if entry.name.casefold() == name.casefold()), None)
         if existing is not None:
-            if existing.directory or existing.size != len(data):
+            if existing.directory:
                 raise CatalogError("FTP 已有同名文件，请重新选择文件")
-            size, modified = self.fingerprint(path, existing)
-            if self.read(path, size, modified) != data:
+            path = join(folder, existing.name)
+            if existing.size == len(data) and self.read(path, *self.fingerprint(path, existing)) == data:
+                return
+            if not replace:
                 raise CatalogError("FTP 已有同名文件，请重新选择文件")
-            return
         temporary = join(folder, f".upload-{uuid4().hex}.tmp")
+        backup = join(folder, f".backup-{uuid4().hex}.tmp") if existing else None
         try:
             self.client.storbinary(f"STOR {temporary}", BytesIO(data))
+            if backup:
+                self.client.rename(path, backup)
             self.client.rename(temporary, path)
         except Exception:
+            if backup:
+                with suppress(Error, OSError, EOFError):
+                    self.client.rename(backup, path)
             with suppress(Error, OSError, EOFError):
                 self.client.delete(temporary)
             raise
+        if backup:
+            with suppress(Error, OSError, EOFError):
+                self.client.delete(backup)
 
 
 @contextmanager
@@ -207,6 +224,10 @@ def open_source(settings=None):
         raise CatalogError("FTP 服务尚未配置")
     if any(char in settings.resume_ftp_root for char in "\r\n"):
         raise CatalogError("FTP 根目录配置无效")
+    try:
+        zone = ZoneInfo(settings.resume_ftp_timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise CatalogError("FTP 服务器时区配置无效") from None
     client = (
         FTP_TLS(context=ssl.create_default_context(cafile=settings.resume_ftp_ca_file or None),
                 encoding=settings.resume_ftp_encoding)
@@ -224,4 +245,4 @@ def open_source(settings=None):
                 if str(error)[:3] not in {"500", "501", "502", "504"}:
                     raise
         client.cwd(settings.resume_ftp_root or "/")
-        yield FtpSource(client)
+        yield FtpSource(client, zone)

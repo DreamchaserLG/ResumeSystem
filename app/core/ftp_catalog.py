@@ -11,6 +11,7 @@ from sqlalchemy import text
 
 from app.api.uploads import validate_upload
 from app.core import ftp_source as ftp
+from app.core import ftp_job_description as description
 from app.core.db import owner_engine
 from app.core.recruitment import DEFAULT_ROUNDS, RoundInput, save_rounds
 from app.core.resume_pipeline import bump_search
@@ -60,12 +61,18 @@ def snapshot(source, active, previous):
                  and not entry.name.startswith(".") and ftp.file_mime(entry.name)]
         markers = [None if entry.directory else DEPARTMENT_MARKER.fullmatch(entry.name)
                    for entry in entries if entry.name.lower().startswith(ftp.JOB_MARKER)]
-        if markers:
-            if len(markers) != 1 or not markers[0] or depth < 2 or children:
+        portable = next((entry for entry in entries if entry.name.casefold() == ftp.PORTABLE_JOB_MARKER), None)
+        if portable is not None or markers:
+            if depth < 2 or children or (markers and (len(markers) != 1 or not markers[0])):
                 raise ftp.CatalogError("带部门标记的岗位必须是子目录中的叶子节点")
-            department = int(markers[0][1])
-            if department not in active or inherited not in {None, department}:
-                raise ftp.CatalogError("FTP 岗位的部门标记无效或与上级部门不符")
+            if portable is not None:
+                if portable.directory or not named_department(path.rpartition("/")[0], inherited, active):
+                    raise ftp.CatalogError("岗位必须位于已识别的部门名称目录下")
+                department = inherited
+            else:
+                department = int(markers[0][1])
+                if department not in active or inherited not in {None, department}:
+                    raise ftp.CatalogError("FTP 岗位的部门标记无效或与上级部门不符")
             folders.append(Folder(path, department, True, files))
             return
         if path:
@@ -84,6 +91,11 @@ def snapshot(source, active, previous):
     return folders
 
 
+def named_department(parent, department, active):
+    name = active.get(department)
+    return name is not None and name.casefold() in {part.casefold() for part in parent.split("/")}
+
+
 def _write_folder(connection, folder, previous):
     data = {"path": folder.path, "department": folder.department, "job": None, "managed": False}
     if folder.job:
@@ -97,12 +109,14 @@ def _write_folder(connection, folder, previous):
             data["title"] = folder.path.rsplit("/", 1)[-1]
             if len(data["title"]) > 120:
                 raise ftp.CatalogError("FTP 岗位名称不能超过 120 个字符")
-            matches = connection.execute(text("""
-                SELECT j.id FROM job j WHERE j.department_id=:department AND NOT j.hidden
-                  AND lower(j.title)=lower(:title)
+            existing = connection.execute(text("""
+                SELECT j.id,j.title FROM job j WHERE j.department_id=:department AND NOT j.hidden
                   AND NOT EXISTS (SELECT 1 FROM ftp_catalog_folder f WHERE f.job_id=j.id)
-                ORDER BY j.id LIMIT 2 FOR UPDATE OF j
-            """), data).scalars().all()
+                ORDER BY j.id FOR UPDATE OF j
+            """), data)
+            matches = [job.id for job in existing if ftp.windows_name(job.title).casefold() == data["title"].casefold()]
+            if len(matches) > 1:
+                raise ftp.CatalogError("同一部门有多个岗位对应同一文件夹，请先核对岗位名称")
             if len(matches) == 1:
                 data["job"] = matches[0]
             else:
@@ -320,7 +334,8 @@ def create_folder(parent, name, department, auth, details=None):
             root_entries = source.list("")
             ftp.check_root(root_entries)
             entries = source.list(parent) if parent else root_entries
-            if any(entry.name.lower().startswith(ftp.JOB_MARKER) for entry in entries):
+            if any(entry.name.casefold() == ftp.PORTABLE_JOB_MARKER or entry.name.lower().startswith(ftp.JOB_MARKER)
+                   for entry in entries):
                 raise HTTPException(422, "岗位是叶子节点，不能新建子目录")
             if any(entry.name.casefold() == name.casefold() for entry in entries):
                 raise HTTPException(409, "该名称已存在，请同步目录或更换名称")
@@ -348,10 +363,15 @@ def create_folder(parent, name, department, auth, details=None):
                 bump_search(connection)
             source.mkdir(path)
             if department:
+                marker = ftp.PORTABLE_JOB_MARKER if named_department(parent, department, active) else f"{ftp.JOB_MARKER}{department}"
                 try:
-                    source.marker(ftp.join(path, f"{ftp.JOB_MARKER}{department}"))
+                    job = description.load_jobs(connection, job_id)[0]
+                    source.upload(path, description.DESCRIPTION, description.render(job))
+                    source.marker(ftp.join(path, marker))
                 except Exception:
-                    # 标记若已写完只丢失了响应，保留目录以便下次同步识别。
+                    for filename in (marker, description.DESCRIPTION):
+                        with suppress(Exception):
+                            source.client.delete(ftp.join(path, filename))
                     with suppress(Exception):
                         source.client.rmd(path)
                     raise

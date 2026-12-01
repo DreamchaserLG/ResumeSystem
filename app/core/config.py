@@ -37,6 +37,7 @@ class Settings(BaseSettings):
     resume_ftp_tls: bool = True
     resume_ftp_ca_file: str = ""
     resume_ftp_encoding: str = "utf-8"
+    resume_ftp_timezone: str = "Asia/Shanghai"
     resume_ftp_sync_minutes: int = Field(default=30, ge=1, le=1440)
     session_ttl_seconds: int = 8 * 3600
     password_pbkdf2_rounds: int = 60000

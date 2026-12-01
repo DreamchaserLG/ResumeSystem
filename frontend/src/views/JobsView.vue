@@ -75,7 +75,7 @@ const nodes = computed(()=>{
       rows.set(key,{key,title,kind:'folder',parent,folder,departmentId:folder.department_id ?? undefined})
     }
   }
-  if (catalog.value.enabled) return rows
+  if (catalog.value.enabled && (rows.size || catalog.value.synced_at)) return rows
   for (const job of directory.value.items) {
     const dept='department:'+job.department_id
     if (!rows.has(dept)) rows.set(dept,{key:dept,title:job.department_name,kind:'folder',parent:'',departmentId:job.department_id})

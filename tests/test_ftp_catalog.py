@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from ftplib import error_perm
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
@@ -63,10 +64,10 @@ def test_windows_listing_fallback_and_filename_rules():
 
     source = ftp.FtpSource(IIS())
     directory, file = source.list("")
-    assert directory == ftp.Entry("2026入职", True, 0, "20260822151000")
-    assert file == ftp.Entry("简历 1.pdf", False, 125, "20260822151000")
+    assert directory == ftp.Entry("2026入职", True, 0, "20260822071000")
+    assert file == ftp.Entry("简历 1.pdf", False, 125, "20260822071000")
     # 目录列表已带时间，fingerprint 不再单独发 MDTM
-    assert source.fingerprint(file.name, file) == (125, "20260822151000")
+    assert source.fingerprint(file.name, file) == (125, "20260822071000")
     # 列表未给时间时仍回退到 MDTM
     blank = ftp.Entry("简历 2.pdf", False, 88, "")
     assert source.fingerprint(blank.name, blank) == (88, "20260822071000")
@@ -76,6 +77,20 @@ def test_windows_listing_fallback_and_filename_rules():
     assert ftp.valid_name("技术研发 / Linux") is False
     assert ftp.valid_name("COM1.txt") is False
     assert ftp.valid_name("技术研发") is True
+
+
+def test_portable_job_under_named_department_resolves_local_id():
+    source = MemorySource()
+    source.mkdir("新百总部")
+    source.mkdir("新百总部/CTO／CIO")
+    source.marker("新百总部/CTO／CIO/.resume-job-5")
+    source.marker("新百总部/CTO／CIO/" + ftp.PORTABLE_JOB_MARKER)
+    jobs = [folder for folder in catalog.snapshot(source, {17: "新百总部"}, {}) if folder.job]
+    assert [(folder.path, folder.department) for folder in jobs] == [("新百总部/CTO／CIO", 17)]
+    assert ftp.windows_name("CTO/CIO") == "CTO／CIO"
+    source.mkdir("新百总部/CTO／CIO/误建分类")
+    with pytest.raises(ftp.CatalogError, match="叶子节点"):
+        catalog.snapshot(source, {17: "新百总部"}, {})
 
 
 def test_catalog_api_and_incremental_database(monkeypatch, tmp_path):
@@ -145,6 +160,8 @@ def test_catalog_api_and_incremental_database(monkeypatch, tmp_path):
             })
             assert created.status_code == 201, created.json()
             job = created.json()["job_id"]
+            assert "开发招聘系统" in source.folders[position]["岗位说明.md"].decode()
+            assert "Python" in source.folders[position]["岗位说明.md"].decode()
             assert tuple(connection.execute(text("""
                 SELECT jd,source_category,required_skills FROM job WHERE id=:id
             """), {"id": job}).one()) == ("开发招聘系统", "研发", ["Python"])

@@ -11,11 +11,10 @@ from app.core.db import owner_engine
 WRAPPER = "招聘简历"
 YEAR = "2026入职"
 UNASSIGNED = "待归类"
-WINDOWS_NAMES = str.maketrans('/\\<>:"|?*', '／＼＜＞：＂｜？＊')
 
 
 def target_name(title):
-    name = title.translate(WINDOWS_NAMES).strip().rstrip(".")
+    name = ftp.windows_name(title)
     if not ftp.valid_name(name) or name.startswith("."):
         raise ftp.CatalogError("岗位名称无法安全映射到 Windows 目录")
     return name

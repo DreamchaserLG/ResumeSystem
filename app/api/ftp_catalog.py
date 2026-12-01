@@ -1,4 +1,5 @@
 """岗位文件夹、同步任务及可见目录。"""
+import logging
 from ftplib import Error
 from uuid import UUID, uuid4
 
@@ -15,6 +16,7 @@ from app.core.workflow import fresh_departments
 from worker.tasks.ftp_catalog import sync_ftp_catalog
 
 router = APIRouter(prefix="/job-catalog", tags=["岗位文件夹"])
+logger = logging.getLogger(__name__)
 
 
 class FolderInput(BaseModel):
@@ -99,7 +101,8 @@ def start_sync(auth: AuthContext = Depends(require_auth)):
     task_id = uuid4()
     try:
         sync_ftp_catalog.apply_async(args=[auth.user_id], task_id=f"ftp-sync-{task_id}", retry=False)
-    except Exception:
+    except Exception as error:
+        logger.warning("FTP 同步任务入队失败，异常类型：%s", type(error).__name__)
         raise HTTPException(503, "同步队列暂不可用，请稍后重试") from None
     return {"id": task_id}
 
@@ -115,7 +118,8 @@ def sync_status(task_id: UUID, auth: AuthContext = Depends(require_auth)):
             return run.result
         if state in {"FAILURE", "REVOKED"}:
             return {"status": "failed", "message": "同步任务未完成，请重试"}
-    except Exception:
+    except Exception as error:
+        logger.warning("FTP 同步结果读取失败，异常类型：%s", type(error).__name__)
         raise HTTPException(503, "同步队列暂不可用，请稍后重试") from None
     return {"status": "running" if state == "STARTED" else "pending"}
 

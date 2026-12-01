@@ -1,16 +1,14 @@
 """Celery 应用（异步任务队列，M3 起承载解析/OCR/抽取流水线）。"""
-import os
-
 from datetime import timedelta
 
 from celery import Celery
 from celery.schedules import crontab
 from app.core.config import get_settings
 
-BROKER = os.environ.get("CELERY_BROKER_URL", "redis://localhost:6380/1")
-BACKEND = os.environ.get("CELERY_RESULT_BACKEND", "redis://localhost:6380/2")
-
-celery_app = Celery("resume_system", broker=BROKER, backend=BACKEND)
+settings = get_settings()
+celery_app = Celery("resume_system", broker=settings.celery_broker_url, backend=settings.celery_result_backend)
+# 同步 API 在请求线程中调用共享任务，线程需要使用同一套队列配置。
+celery_app.set_default()
 
 celery_app.conf.update(
     task_serializer="json",
@@ -24,7 +22,6 @@ celery_app.conf.update(
     task_soft_time_limit=840,
 )
 
-settings = get_settings()
 celery_app.conf.beat_schedule = {}
 if settings.resume_drop_dir:
     celery_app.conf.beat_schedule.update({

@@ -1,6 +1,7 @@
 """验证岗位目录接口、增量投影与 Windows 目录兼容。"""
 from contextlib import contextmanager
 from ftplib import error_perm
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -13,6 +14,7 @@ from app.core.auth import AuthContext, require_auth
 from app.core.config import Settings
 from app.core.db import owner_engine
 from app.main import app
+from worker.celery_app import celery_app
 
 
 class MemorySource:
@@ -91,6 +93,33 @@ def test_portable_job_under_named_department_resolves_local_id():
     source.mkdir("新百总部/CTO／CIO/误建分类")
     with pytest.raises(ftp.CatalogError, match="叶子节点"):
         catalog.snapshot(source, {17: "新百总部"}, {})
+
+
+def test_sync_request_threads_use_the_configured_celery_app(monkeypatch):
+    monkeypatch.setattr(api, "_require_config", lambda: None)
+    monkeypatch.setattr(api, "_admin", lambda auth: None)
+
+    actor = AuthContext(1, "", "", "super_admin", 1, [])
+    monkeypatch.setitem(app.dependency_overrides, require_auth, lambda: actor)
+    task = celery_app.tasks["worker.sync_ftp_job_catalog"]
+    submitted = []
+    result = {"status": "complete", "added": 0, "updated": 0, "deleted": 0}
+
+    def enqueue(*, args, task_id, retry):
+        submitted.append((task_id, args, retry))
+
+    def fetch(task_id):
+        assert task_id == submitted[0][0]
+        return SimpleNamespace(state="SUCCESS", result=result)
+
+    monkeypatch.setattr(task, "apply_async", enqueue)
+    monkeypatch.setattr(task, "AsyncResult", fetch)
+    with TestClient(app) as client:
+        response = client.post("/api/v1/job-catalog/sync")
+        assert response.status_code == 202
+        sync_id = response.json()["id"]
+        assert submitted == [(f"ftp-sync-{sync_id}", [1], False)]
+        assert client.get(f"/api/v1/job-catalog/sync/{sync_id}").json() == result
 
 
 def test_catalog_api_and_incremental_database(monkeypatch, tmp_path):

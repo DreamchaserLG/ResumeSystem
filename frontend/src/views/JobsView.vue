@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { BriefcaseOutline, FolderOpenOutline, SearchOutline, AddOutline, SyncOutline, EllipsisHorizontal } from '@vicons/ionicons5'
+import { BriefcaseOutline, FolderOpenOutline, SearchOutline, AddOutline, SyncOutline, EllipsisHorizontal, ArrowUpOutline } from '@vicons/ionicons5'
 import { ElButton, ElDialog, ElDrawer, ElDropdown, ElDropdownMenu, ElDropdownItem, ElInput, ElSelect, ElOption, ElTable, ElTableColumn, ElTag, ElPagination, ElMessage } from 'element-plus'
 import { api } from '@/api/client'
 import { dateLabel, jobStatusLabel, jobStatusOptions, type Job } from '@/api/hr'
@@ -120,6 +120,13 @@ function openFolder(key:string) {
   location.value=key
   selectedJob.value=undefined
   search.value=status.value=kind.value=category.value=processType.value=''
+}
+function goUp() {
+  if (selectedJob.value!==undefined) {
+    selectedJob.value=undefined
+    return
+  }
+  if (current.value) openFolder(current.value.parent)
 }
 const counts = computed(()=>[
   { title:'全部岗位', value:directory.value.items.length, filter:'' },
@@ -316,6 +323,8 @@ function dateText(value:string) {
     <p v-if="loadError" class="hire-error" role="alert">{{ loadError }} <button class="hire-inline-button" @click="load">重试</button></p>
     <section class="hire-surface job-board" aria-label="招聘岗位">
       <div class="job-location">
+        <ElButton v-if="current || selectedJob!==undefined" class="job-back" :icon="ArrowUpOutline"
+          @click="goUp">返回上一级</ElButton>
         <nav aria-label="岗位目录">
           <button type="button" class="hire-inline-button" @click="openFolder('')">岗位目录</button>
           <template v-for="folder in breadcrumbs" :key="folder.key">
@@ -622,6 +631,7 @@ function dateText(value:string) {
 .round-edit {margin-top:8px;display:flex;align-items:center;gap:8px;font-size:13px}
 .round-edit button {flex:none}
 .job-location {display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid var(--hire-line)}
+.job-back {flex:none}
 .job-location nav {display:flex;align-items:center;gap:8px;flex:1;flex-wrap:wrap}
 .job-location nav span {color:var(--hire-muted)}
 .job-create-actions {display:flex;align-items:center;gap:8px;margin-inline-start:auto;flex:none}

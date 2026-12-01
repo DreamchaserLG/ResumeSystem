@@ -29,7 +29,7 @@ class CreateUserIn(BaseModel):
     display_name: str = Field(min_length=1,max_length=80)
     email: str = Field(min_length=3,max_length=160)
     password: str = Field(min_length=8,max_length=128)
-    department_id: int | None = Field(default=None, gt=0)
+    folder_paths: list[str] | None = Field(default=None, max_length=200)
     phone: str = Field(default="", max_length=32)
     office: str = Field(default="", max_length=80)
     avatar_base64: str | None = None
@@ -38,6 +38,60 @@ class CreateUserIn(BaseModel):
 class GrantIn(BaseModel):
     user_id: int
     department_id: int
+
+
+class UserFoldersIn(BaseModel):
+    folders: list[str] = Field(max_length=200)
+
+
+FOLDER_ALL = "*"
+
+
+def _resolve_folder_grants(connection, folder_paths: list[str] | None) -> set[int]:
+    """顶层文件夹 path 列表 → 部门 id 集合（翻译层，落库仍写 department_admin）。
+
+    "*" 表示全公司 = 全部 active 部门；其余元素必须是 ftp_catalog_folder 中
+    present、不含 "/" 且绑定了部门的顶层文件夹。
+    """
+    if not folder_paths:
+        return set()
+    if FOLDER_ALL in folder_paths:
+        if len(folder_paths) > 1:
+            raise HTTPException(422, "全公司不能与其他文件夹同时选择")
+        return {row[0] for row in connection.execute(
+            text("SELECT id FROM department WHERE status='active'"))}
+    if len(folder_paths) != len(set(folder_paths)):
+        raise HTTPException(422, "文件夹权限存在重复项")
+    ids: set[int] = set()
+    for path in folder_paths:
+        if "/" in path:
+            raise HTTPException(422, f"只能授予顶层文件夹：{path}")
+        row = connection.execute(text("""
+            SELECT department_id FROM ftp_catalog_folder
+            WHERE path=:p AND present AND strpos(path,'/')=0
+        """), {"p": path}).first()
+        if row is None:
+            raise HTTPException(404, f"顶层文件夹不存在：{path}")
+        if row[0] is None:
+            raise HTTPException(422, f"顶层文件夹未绑定部门，无法授权：{path}")
+        ids.add(row[0])
+    return ids
+
+
+def _folders_for_departments(connection, dept_ids: set[int], super_admin: bool) -> list[str]:
+    """部门授权集合 → 顶层文件夹视图；覆盖全部 active 部门或超管时为 ["*"]。"""
+    active_count = connection.execute(
+        text("SELECT count(*) FROM department WHERE status='active'")).scalar_one()
+    if super_admin or (dept_ids and len(dept_ids) >= active_count > 0):
+        return [FOLDER_ALL]
+    if not dept_ids:
+        return []
+    rows = connection.execute(text("""
+        SELECT path FROM ftp_catalog_folder
+        WHERE present AND department_id=ANY(:ds) AND strpos(path,'/')=0
+        ORDER BY path
+    """), {"ds": sorted(dept_ids)}).scalars().all()
+    return list(rows)
 
 
 class UserStatusIn(BaseModel):
@@ -64,10 +118,7 @@ def create_user(body: CreateUserIn, auth: AuthContext = Depends(require_super_ad
             raise HTTPException(413, "头像不能超过 2 MB。")
         image = avatar_bytes(raw)
     with owner_engine.begin() as s:
-        if body.department_id is not None and not s.execute(text(
-            "SELECT 1 FROM department WHERE id=:d AND status='active' FOR SHARE"
-        ), {"d": body.department_id}).first():
-            raise HTTPException(404, "部门不存在或已停用")
+        folder_grants = _resolve_folder_grants(s, body.folder_paths)
         new_id = s.execute(text("""
             INSERT INTO app_user(display_name,email,password_hash) VALUES(:name,:email,:password)
             ON CONFLICT(email) DO NOTHING RETURNING id
@@ -79,12 +130,15 @@ def create_user(body: CreateUserIn, auth: AuthContext = Depends(require_super_ad
             VALUES(:id,:phone,:office,:avatar)
         """), {"id":new_id,"phone":phone,"office":office,"avatar":image})
         audit(s, auth.user_id, "user_create", new_id, target_type="user")
-        if body.department_id is not None:
+        for department_id in sorted(folder_grants):
             s.execute(text("""
                 INSERT INTO department_admin(department_id,user_id,granted_by) VALUES(:d,:u,:actor)
-            """), {"d": body.department_id, "u": new_id, "actor": auth.user_id})
-            audit(s, auth.user_id, "permission_grant", new_id, {"department_id": body.department_id}, "user")
-    return {"user_id": new_id, "department_id": body.department_id}
+            """), {"d": department_id, "u": new_id, "actor": auth.user_id})
+        if folder_grants:
+            audit(s, auth.user_id, "permission_grant", new_id,
+                  {"folders": body.folder_paths, "departments": sorted(folder_grants)}, "user")
+        folders_view = _folders_for_departments(s, folder_grants, False)
+    return {"user_id": new_id, "folders": folders_view}
 
 
 @router.get("/users/{user_id}/avatar")
@@ -159,6 +213,37 @@ def department_accounts(department_id: int, auth: AuthContext = Depends(require_
             WHERE da.department_id=:id AND u.status<>'deleted' AND NOT u.directory_hidden ORDER BY u.display_name,u.id
         """), {"id": department_id}).mappings()
         return {"items": [dict(row) for row in rows]}
+
+
+@router.put("/users/{user_id}/folders")
+def set_user_folders(user_id: int, body: UserFoldersIn, auth: AuthContext = Depends(require_super_admin)):
+    """全量替换账号的文件夹权限（翻译为部门授权差量写入）。"""
+    with owner_engine.begin() as s:
+        _lock_managed_account(s, auth, user_id)
+        current = {row[0] for row in s.execute(
+            text("SELECT department_id FROM department_admin WHERE user_id=:u"), {"u": user_id})}
+        desired = _resolve_folder_grants(s, body.folders)
+        added, removed = desired - current, current - desired
+        if added or removed:
+            for department_id in sorted(added):
+                s.execute(text("""
+                    INSERT INTO department_admin(department_id,user_id,granted_by)
+                    VALUES(:d,:u,:g) ON CONFLICT DO NOTHING
+                """), {"d": department_id, "u": user_id, "g": auth.user_id})
+            for department_id in sorted(removed):
+                s.execute(text("""
+                    DELETE FROM department_admin WHERE department_id=:d AND user_id=:u
+                """), {"d": department_id, "u": user_id})
+            s.execute(text("UPDATE app_user SET perm_version=perm_version+1 WHERE id=:u"), {"u": user_id})
+            if added:
+                audit(s, auth.user_id, "permission_grant", user_id,
+                      {"folders": [f for f in body.folders if f != FOLDER_ALL] or [FOLDER_ALL],
+                       "departments": sorted(added)}, "user")
+            if removed:
+                audit(s, auth.user_id, "permission_revoke", user_id,
+                      {"departments": sorted(removed)}, "user")
+        folders_view = _folders_for_departments(s, desired, False)
+    return {"ok": True, "folders": folders_view}
 
 
 @router.post("/grant-dept-hr")
@@ -289,7 +374,14 @@ def settings(auth: AuthContext = Depends(require_super_admin)):
             "school_tags": "SELECT DISTINCT tag_code FROM school_tag WHERE scope='school' ORDER BY tag_code",
             "school_filters": "SELECT job_id,tag_code,reason FROM job_school_filter ORDER BY job_id,tag_code",
         }
-        return {key: [dict(row) for row in s.execute(text(query)).mappings()] for key, query in queries.items()}
+        result = {key: [dict(row) for row in s.execute(text(query)).mappings()] for key, query in queries.items()}
+    # ftp_catalog_folder 对 rs_app 未授权，文件夹视图经 owner 通道计算
+    with owner_engine.connect() as owner:
+        for row in result["users"]:
+            dept_ids = set(row.pop("departments") or [])
+            row["departments"] = sorted(dept_ids)
+            row["folders"] = _folders_for_departments(owner, dept_ids, row["super_admin"])
+    return result
 
 
 @router.get("/organization")
@@ -310,7 +402,12 @@ def organization(auth: AuthContext = Depends(require_super_admin)):
                 ORDER BY (sa.user_id IS NOT NULL) DESC,u.display_name,u.id
             """,
         }
-        return {key:[dict(row) for row in s.execute(text(query)).mappings()] for key,query in queries.items()}
+        result = {key: [dict(row) for row in s.execute(text(query)).mappings()] for key, query in queries.items()}
+        for row in result["users"]:
+            dept_ids = set(row.pop("departments") or [])
+            row["departments"] = sorted(dept_ids)
+            row["folders"] = _folders_for_departments(s, dept_ids, row["super_admin"])
+        return result
 
 
 @router.post("/departments", status_code=201)

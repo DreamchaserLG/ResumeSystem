@@ -91,7 +91,7 @@
     "result_path": "logos/resources/verify/test-results.jsonl",
     "sandbox_mode": "auto",
     "sandbox_deny_workspace_write": true,
-    "pre_run_command": "pytest"
+    "pre_run_command": ".venv/bin/python -m pytest tests/test_folder_permissions.py -q"
   },
   "smoke": {
     "result_path": "logos/resources/verify/smoke-results.jsonl",

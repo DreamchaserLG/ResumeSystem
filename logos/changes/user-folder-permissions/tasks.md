@@ -8,4 +8,4 @@
 
 ## [code] 代码实现
 
-（本段在 plan 段留空：本提案需要代码实现——admin.py 端点、UserManagementView.vue 改版、conftest reporter 钩子、新测试、verify.pre_run_command 修复——但 `[code]` 切片由 merge 后的 `slice-planner` 基于已合并规格和真实 UT/ST ID 统一规划。此处仅保留 `## [code]` 标题，勿提前填写切片项。）
+- [ ] 单切片：实现文件夹权限授权端到端闭环——admin.py 新增 PUT /admin/users/{user_id}/folders（顶层文件夹→department 翻译、差量写入、perm_version 递增、审计）、POST /admin/users 改 folder_paths、organization/settings 增加 folders 反解字段、scripts/clear_department_grants.sql 清零脚本；前端 UserManagementView.vue 去部门筛选、文件夹权限列与多选编辑下拉、创建对话框文件夹多选、api 类型同步；tests/conftest.py 增加 OpenLogos JSONL reporter 钩子并修复 verify.pre_run_command 为 .venv/bin/python -m pytest tests -q。删后续自检：六维评分 8 分达大任务，但前端改版无前端测试管线（verify 仅 pytest），拆出前端片将产生零测试 owned 集合、无法自证 checkpoint 闭环，且 UI 与 API 契约需同片交付以保证一致性，任何垂直切法过不了删后续证伪门，故显式单片。（覆盖 UT-S01-01..08、ST-S01-01..05）

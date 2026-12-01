@@ -31,11 +31,9 @@ class AuthContext:
 
 
 SESSION_PREFIX = "rs:active-login:"
-TAKEN_OVER = "该账号已在其他地方登录，请重新登录"
 TOKEN_FORMAT = re.compile(r"([1-9][0-9]{0,18})\.[A-Za-z0-9_-]{43}")
 
-# Only the active account record is written. The confirmation binds to the exact
-# session the user was warned about, so it cannot invalidate a later login silently.
+# Replace only the session identified by the server challenge.
 INSTALL_SESSION = """
 local previous = redis.call('GET', KEYS[1])
 local new_session = cjson.decode(ARGV[2])
@@ -48,9 +46,6 @@ if previous then
     end
     if previous_version == current_version and active.login_id ~= ARGV[1] then
         return {'conflict', active.login_id}
-    end
-    if previous_version == current_version then
-        new_session.previous_digest = active.token_digest
     end
 end
 redis.call('SET', KEYS[1], cjson.encode(new_session), 'EX', ARGV[3])
@@ -74,7 +69,7 @@ def _digest(token: str) -> str:
 
 
 def create_session(user: dict, replace_login: str | None = None) -> tuple[str | None, dict | None, str | None]:
-    """Returns a token and payload, or an opaque identifier for takeover confirmation."""
+    """Return a token and payload, or the challenge for replacing the current session."""
     token = f"{user['id']}.{new_session_token()}"
     payload = {
         "user_id": user["id"], "email": user["email"], "display_name": user["display_name"],
@@ -101,8 +96,6 @@ def get_session(token: str) -> dict | None:
     payload = json.loads(raw)
     digest = _digest(token)
     if not hmac.compare_digest(payload["token_digest"], digest):
-        if hmac.compare_digest(payload.get("previous_digest",""), digest):
-            raise HTTPException(401,TAKEN_OVER)
         return None
     return payload
 

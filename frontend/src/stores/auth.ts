@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { api, ApiError } from '@/api/client'
-import { clearSessionToken, getSessionToken, setSessionToken, takeoverNotice } from '@/api/session'
+import { clearSessionToken, getSessionToken, setSessionToken } from '@/api/session'
 
 export interface Session {
   userId: number
@@ -26,7 +26,7 @@ export function sessionFromIdentity(identity:SessionIdentity):Session {
 export const useAuthStore = defineStore('auth', {
   state: () => ({
     session: null as Session | null,
-    resumeIssue: '' as ''|'taken-over'|'verify-failed',
+    resumeIssue: '' as ''|'verify-failed',
   }),
   getters: {
     isAuthed: (s) => !!s.session && !!getSessionToken(),
@@ -48,7 +48,6 @@ export const useAuthStore = defineStore('auth', {
         if(token!==getSessionToken()) return
         if(error instanceof ApiError && error.status===401) {
           clearSessionToken()
-          this.resumeIssue=error.detail===takeoverNotice?'taken-over':''
         } else this.resumeIssue='verify-failed'
       }
     },

@@ -1,14 +1,13 @@
 <script setup lang="ts">
 import { ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { NButton, NInput, NIcon, NModal, useMessage } from "naive-ui";
+import { NButton, NInput, NIcon, useMessage } from "naive-ui";
 import {
   MailOutline,
   LockClosedOutline,
 } from "@vicons/ionicons5";
 import sorterConcept from "@/assets/resume-sorter-concept.webp";
 import { api, ApiError } from "@/api/client";
-import { takeoverNotice } from "@/api/session";
 import { sessionFromIdentity, useAuthStore, type SessionIdentity } from "@/stores/auth";
 
 const router = useRouter();
@@ -18,11 +17,29 @@ const auth = useAuthStore();
 
 const loading = ref(false);
 const form = ref<HTMLFormElement>();
-const showConflict = ref(false);
-const replacement = ref<string>();
 const retryRestore = () => location.reload();
 
-async function handleLogin(replace?:string) {
+interface LoginResult {
+  token: string;
+  session: SessionIdentity;
+}
+
+async function requestLogin(email: string, password: string) {
+  const credentials = { email, password };
+  try {
+    return await api.post<LoginResult>("/auth/login", credentials);
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 409 && error.detail && typeof error.detail === "object") {
+      const detail = error.detail as { code?: string; replace_login?: string };
+      if (detail.code === "login_conflict" && typeof detail.replace_login === "string") {
+        return api.post<LoginResult>("/auth/login", { ...credentials, replace_login: detail.replace_login });
+      }
+    }
+    throw error;
+  }
+}
+
+async function handleLogin() {
   if (loading.value || !form.value) return;
   const fields = new FormData(form.value);
   const email = String(fields.get("username") || "").trim();
@@ -33,16 +50,7 @@ async function handleLogin(replace?:string) {
   }
   loading.value = true;
   try {
-    const resp = await api.post<{
-      token: string;
-      session: SessionIdentity;
-    }>("/auth/login", {
-      email,
-      password,
-      replace_login: replace,
-    });
-    showConflict.value=false;
-    replacement.value=undefined;
+    const resp = await requestLogin(email, password);
     auth.setSession(resp.token, sessionFromIdentity(resp.session));
     message.success("登录成功");
     const next = route.query.next;
@@ -51,16 +59,6 @@ async function handleLogin(replace?:string) {
       ? next : "/jobs";
     await router.replace(target);
   } catch (error) {
-    if (error instanceof ApiError && error.status === 409 && error.detail && typeof error.detail === "object") {
-      const detail = error.detail as {code?:string; replace_login?:string};
-      if (detail.code === "login_conflict" && detail.replace_login) {
-        replacement.value=detail.replace_login;
-        showConflict.value=true;
-        return;
-      }
-    }
-    showConflict.value=false;
-    replacement.value=undefined;
     message.error(error instanceof Error ? error.message : "登录失败，请检查企业邮箱与密码");
   } finally {
     loading.value = false;
@@ -92,8 +90,7 @@ async function handleLogin(replace?:string) {
         <h1 id="login-title">智能简历筛选系统</h1>
         <p class="login-subtitle">请使用企业账号登录</p>
 
-        <p v-if="route.query.reason==='taken-over' || auth.resumeIssue==='taken-over'" class="login-notice" role="alert">{{ takeoverNotice }}</p>
-        <p v-else-if="auth.resumeIssue==='verify-failed'" class="login-notice" role="alert">暂时无法验证会话。
+        <p v-if="auth.resumeIssue==='verify-failed'" class="login-notice" role="alert">暂时无法验证会话。
           <button type="button" class="hire-inline-button" @click="retryRestore">重试</button>
         </p>
         <form ref="form" class="login-form" method="post" autocomplete="on" @submit.prevent="handleLogin()">
@@ -115,14 +112,6 @@ async function handleLogin(replace?:string) {
         </form>
 
         <p class="login-help">账号由管理员开通。忘记密码请联系管理员。</p>
-        <NModal v-model:show="showConflict" preset="dialog" type="warning" title="账号已在其他地方登录"
-          :mask-closable="false" :close-on-esc="!loading" :closable="!loading" style="width:min(410px, 92vw)">
-          <p>继续登录会退出原来的会话。取消则保留原会话。</p>
-          <template #action>
-            <NButton :disabled="loading" @click="showConflict=false;replacement=undefined">取消</NButton>
-            <NButton type="primary" :loading="loading" @click="handleLogin(replacement)">确认登录</NButton>
-          </template>
-        </NModal>
       </div>
     </section>
   </main>

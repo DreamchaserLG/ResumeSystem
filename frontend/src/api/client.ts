@@ -24,7 +24,7 @@ async function request<T>(path: string, init?: RequestInit, redirectOnUnauthoriz
   if (resp.ok && (contentType.startsWith('image/') || contentType.startsWith('application/pdf'))) return await resp.blob() as T
   const body = await resp.json().catch(() => ({}))
   const detail = body.detail
-  if (resp.status === 401 && redirectOnUnauthorized) expireSession(token,detail)
+  if (resp.status === 401 && redirectOnUnauthorized) expireSession(token)
   if (!resp.ok) {
     const message=typeof detail==='string'?detail:typeof detail?.message==='string'?detail.message:`请求失败 (${resp.status})`
     throw new ApiError(resp.status,message,detail)
@@ -39,7 +39,7 @@ export const api = {
     const resp = await fetch(BASE + path, { cache:'no-store', headers: token ? { 'X-Session-Token': token } : {} })
     if (!resp.ok) {
       const detail=(await resp.json().catch(()=>({}))).detail
-      if(resp.status===401) expireSession(token,detail)
+      if(resp.status===401) expireSession(token)
       throw new ApiError(resp.status, typeof detail==='string'?detail:'文件不可用', detail)
     }
     const url = URL.createObjectURL(await resp.blob())

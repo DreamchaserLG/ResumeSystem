@@ -126,7 +126,7 @@ def test_takeover_conflict_preserves_original_until_confirmed(client):
     assert new.status_code == 200
     newest_headers = {"X-Session-Token":new.json()["token"]}
     old = client.get(me,headers=headers)
-    assert old.status_code == 401 and "其他地方" in old.json()["detail"]
+    assert old.status_code == 401 and old.json()["detail"] == "会话已过期，请重新登录"
     assert client.post("/api/v1/auth/logout",headers=headers).status_code == 401
     stale_confirmation = client.post(login,json={**HR,"replace_login":challenge["replace_login"]})
     assert stale_confirmation.status_code == 409

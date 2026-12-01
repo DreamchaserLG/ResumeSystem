@@ -66,8 +66,7 @@ export async function uploadAttachment(file:File):Promise<AnalysisAttachment> {
   body.append('file',file)
   const response=await fetch('/api/v1/workspace/analysis/attachments',{method:'POST',cache:'no-store',headers:{'X-Session-Token':token},body})
   if (response.status===401) {
-    const detail=(await response.json().catch(()=>({}))).detail
-    expireSession(token,detail)
+    expireSession(token)
     throw new Error('会话已过期，请重新登录。')
   }
   if (!response.ok) {
@@ -81,8 +80,7 @@ export async function pollAttachment(id:string):Promise<AnalysisAttachment> {
   const token=getSessionToken()
   const response=await fetch('/api/v1/workspace/analysis/attachments/'+id,{cache:'no-store',headers:{'X-Session-Token':token}})
   if (response.status===401) {
-    const detail=(await response.json().catch(()=>({}))).detail
-    expireSession(token,detail)
+    expireSession(token)
     throw new Error('会话已过期，请重新登录。')
   }
   if (!response.ok) {
@@ -99,8 +97,7 @@ export async function runAnalysis(body:AnalysisRequest, onEvent:(event:AnalysisE
     body:JSON.stringify(body),
   })
   if (response.status===401) {
-    const detail=(await response.json().catch(()=>({}))).detail
-    expireSession(token,detail)
+    expireSession(token)
     throw new Error('会话已过期，请重新登录。')
   }
   if (!response.ok || !response.body) {

@@ -2,7 +2,7 @@
 import { nextTick, onMounted, onUnmounted, ref, computed } from 'vue'
 import {
   ChevronDownOutline, CloseOutline, PencilOutline, CameraOutline, LogOutOutline,
-  MailOutline, CallOutline, LocationOutline, CalendarOutline, BusinessOutline, OpenOutline,
+  MailOutline, CallOutline, LocationOutline, CalendarOutline, BusinessOutline,
 } from '@vicons/ionicons5'
 import { useMessage } from 'naive-ui'
 import { api } from '@/api/client'
@@ -167,7 +167,11 @@ function logout() {
       <section class="profile-panel">
         <header class="profile-heading">
           <h2 id="profile-title">{{ editing ? '编辑个人资料' : '个人资料' }}</h2>
-          <button ref="closeButton" type="button" class="profile-icon" aria-label="关闭个人资料" :disabled="saving" @click="dismiss"><CloseOutline aria-hidden="true"/></button>
+          <div class="profile-heading-actions">
+            <button v-if="!editing" ref="editButton" type="button" class="rs-button profile-edit-button"
+              :disabled="!profile" @click="edit"><PencilOutline aria-hidden="true"/>编辑资料</button>
+            <button ref="closeButton" type="button" class="profile-icon" aria-label="关闭个人资料" :disabled="saving" @click="dismiss"><CloseOutline aria-hidden="true"/></button>
+          </div>
         </header>
         <div class="profile-body">
           <div class="profile-identity">
@@ -210,13 +214,7 @@ function logout() {
             <button type="button" class="rs-button" :disabled="saving" @click="cancel">取消</button>
             <button type="submit" form="profile-edit" class="rs-button primary" :disabled="saving">{{ saving ? '正在保存…' : '保存资料' }}</button>
           </template>
-          <template v-else>
-            <button type="button" class="profile-text-button logout" @click="logout"><LogOutOutline aria-hidden="true"/>退出登录</button>
-            <a href="/login" target="_blank" rel="noopener noreferrer" class="profile-text-button new-account">
-              <OpenOutline aria-hidden="true"/>在新标签页登录其他账号
-            </a>
-            <button ref="editButton" type="button" class="rs-button primary" :disabled="!profile" @click="edit"><PencilOutline aria-hidden="true"/>编辑资料</button>
-          </template>
+          <button v-else type="button" class="rs-button logout" @click="logout"><LogOutOutline aria-hidden="true"/>退出登录</button>
         </footer>
       </section>
     </dialog>
@@ -242,6 +240,9 @@ function logout() {
 .profile-heading,.profile-actions { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:10px 16px; }
 .profile-heading { border-bottom:1px solid var(--rs-border); background:linear-gradient(180deg,#fff,#fbfdfd); }
 .profile-heading h2 { font-size:16px; }
+.profile-heading-actions { display:flex; align-items:center; gap:4px; flex:none; }
+.profile-edit-button { min-height:40px; white-space:nowrap; }
+.profile-edit-button svg { width:15px; height:15px; }
 .profile-icon { display:grid; place-items:center; width:44px; height:44px; border:0; border-radius:8px; color:var(--rs-text-secondary); background:transparent; cursor:pointer; }
 .profile-icon:hover { color:var(--rs-primary-hover); background:var(--rs-primary-soft); }
 .profile-icon svg { width:21px; height:21px; }
@@ -266,12 +267,12 @@ function logout() {
 .profile-form input:focus,.profile-form textarea:focus { outline:0;border-color:var(--rs-primary);box-shadow:0 0 0 3px rgba(13,137,126,.1); }
 .profile-form textarea { resize:vertical; }
 .span-two { grid-column:1 / -1; }
-.profile-actions { border-top:1px solid var(--rs-border); background:#fbfdfd; flex-wrap:wrap; }
+.profile-actions { border-top:1px solid var(--rs-border); background:#fbfdfd; justify-content:flex-end; flex-wrap:wrap; }
 .profile-actions .rs-button,.avatar-controls .rs-button { min-height:44px; gap:6px; }
 .profile-text-button { display:inline-flex; align-items:center; gap:7px; min-height:44px; border:0; padding:0 7px; border-radius:7px; background:transparent; color:#315b5c; cursor:pointer; font:inherit; font-size:13px; }
 .profile-text-button:hover { background:var(--rs-primary-soft); }
-.profile-text-button.logout { color:#596881; }
-.profile-text-button.new-account { margin-inline-end:auto; text-decoration:none; }
+.profile-actions .logout { color:#922d40; border-color:#edc7ce; background:#fff0f2; }
+.profile-actions .logout:not(:disabled):hover { color:#7f2134; border-color:#e5acb7; background:#ffe3e8; }
 .profile-hint,.profile-loading,.profile-error { color:var(--rs-text-secondary); margin:8px 0 0; font-size:12px; }
 .profile-error,.avatar-controls .profile-error { color:#9c252b; }
 @media(max-width:600px) { .profile-panel { inset-inline-end:12px; width:calc(100% - 24px); } .account-meta { display:none; } }

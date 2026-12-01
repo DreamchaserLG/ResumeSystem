@@ -72,7 +72,7 @@ export async function watchRecruitmentBoard(onRevision:(revision:bigint)=>void,s
     signal,cache:'no-store',headers:{'X-Session-Token':token,'Accept':'text/event-stream'},
   })
   if (response.status===401) {
-    expireSession(token,(await response.json().catch(()=>({}))).detail)
+    expireSession(token)
     return
   }
   if (response.status===403) return

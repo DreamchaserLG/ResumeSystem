@@ -40,7 +40,7 @@ const router = createRouter({
 router.beforeEach(async to => {
   const auth = useAuthStore()
   if (!auth.isAuthed && !auth.resumeIssue) await auth.restoreSession()
-  if (!to.meta.public && !auth.isAuthed) return { name:'login', query:{next:to.fullPath,reason:auth.resumeIssue || undefined} }
+  if (!to.meta.public && !auth.isAuthed) return { name:'login', query:{next:to.fullPath} }
   if (to.name==='login' && auth.isAuthed) return { name:'jobs' }
   if (to.meta.role && auth.session?.role!==to.meta.role) return { name:'jobs' }
 })

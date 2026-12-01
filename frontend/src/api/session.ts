@@ -30,15 +30,11 @@ export function discardLegacySession() {
   } catch { /* Ignore unavailable legacy browser storage. */ }
 }
 
-export const takeoverNotice='该账号已在其他地方登录，请重新登录'
-
-export function expireSession(requestToken:string, message?:unknown) {
+export function expireSession(requestToken:string) {
   if (!requestToken || requestToken!==token) return
   clearSessionToken()
   if (location.pathname!=='/login') {
     const next=location.pathname+location.search+location.hash
-    const search=new URLSearchParams({next})
-    if(message===takeoverNotice) search.set('reason','taken-over')
-    location.replace('/login?'+search)
+    location.replace('/login?'+new URLSearchParams({next}))
   }
 }

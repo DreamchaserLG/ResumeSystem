@@ -78,7 +78,7 @@ def login(body: LoginIn):
     }
     token, payload, conflict = create_session(user, body.replace_login)
     if conflict:
-        raise HTTPException(409, detail={"code":"login_conflict","message":"该账号已在其他地方登录，是否退出原会话并继续？",
+        raise HTTPException(409, detail={"code":"login_conflict","message":"登录未完成，请重试。",
                                          "replace_login":conflict})
     write_audit(row.id, "login", "user", row.email, detail={"role":role,"takeover":bool(body.replace_login)})
 

@@ -35,4 +35,3 @@ def join_resume_text(parts):
 
 def source_paragraph_text(value, paragraph_start):
     return "\n" + value if paragraph_start else value
-

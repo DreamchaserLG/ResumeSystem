@@ -26,21 +26,22 @@ from app.core.workflow import (application_lock, audit, cleanup_files, corrected
 
 router = APIRouter(prefix="/hr", tags=["HR"])
 SAFE_HEADERS = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
-BASE = f"""
-    SELECT a.id,a.candidate_id,a.job_id,coalesce(j.title,'简历库') AS job_title,a.status,a.handling_department_id,
-           a.submitted_job_id,a.recruitment_stage,a.interview_round_id,a.workflow_version,ir.name AS interview_round_name,
-           a.active_version_id,a.pending_version_id,a.submitted_at,
-           v.status AS parse_status,v.extractor_version,v.fail_reason,
-           a.submitted_version_id,a.original_url,
-           (SELECT p.name FROM resume_profile p JOIN field_usage_policy f ON f.field_key='profile.name'
-              AND f.policy_version=st.policy_version AND f.purpose='preview' AND f.allowed
-              WHERE p.version_id=a.active_version_id LIMIT 1) AS name
-    FROM application a LEFT JOIN job j ON j.id=a.job_id CROSS JOIN search_state st
+APPLICATION_FIELDS = """
+    a.id,a.candidate_id,a.job_id,coalesce(j.title,'简历库') AS job_title,a.status,a.handling_department_id,
+    a.submitted_job_id,a.recruitment_stage,a.interview_round_id,a.workflow_version,ir.name AS interview_round_name,
+    a.active_version_id,a.pending_version_id,a.submitted_at,a.submitted_version_id,a.original_url,
+    (SELECT p.name FROM resume_profile p JOIN field_usage_policy f ON f.field_key='profile.name'
+       AND f.policy_version=st.policy_version AND f.purpose='preview' AND f.allowed
+       WHERE p.version_id=a.active_version_id LIMIT 1) AS name
+"""
+APPLICATION_SOURCE = """
+    application a LEFT JOIN job j ON j.id=a.job_id CROSS JOIN search_state st
     LEFT JOIN job_interview_round ir ON ir.id=a.interview_round_id
-    LEFT JOIN LATERAL (
-        SELECT status,extractor_version,fail_reason FROM resume_version
-        WHERE id=coalesce(a.pending_version_id,a.active_version_id,a.submitted_version_id) LIMIT 1
-    ) v ON true
+"""
+VERSION_FIELDS = "v.status AS parse_status,v.extractor_version,v.fail_reason"
+BASE = f"""
+    SELECT {APPLICATION_FIELDS},{VERSION_FIELDS} FROM {APPLICATION_SOURCE}
+    LEFT JOIN resume_version v ON v.id=coalesce(a.pending_version_id,a.active_version_id,a.submitted_version_id)
     WHERE {VISIBLE} AND st.singleton
 """
 
@@ -100,10 +101,19 @@ def _scope(auth):
 
 
 def _get(session, auth, application_id):
-    row = session.execute(text(BASE + " AND a.id=:id"), {"id": application_id, "deps": auth.departments}).mappings().one_or_none()
+    row = session.execute(text(f"""
+        SELECT {APPLICATION_FIELDS} FROM {APPLICATION_SOURCE}
+        WHERE {VISIBLE} AND st.singleton AND a.id=:id
+    """), {"id": application_id, "deps": auth.departments}).mappings().one_or_none()
     if row is None:
         raise HTTPException(404, "申请不存在")
-    return dict(row)
+    # 已知版本主键后再读取，避免关联查询在版本表上逐行执行权限判断。
+    version_id = row["pending_version_id"] or row["active_version_id"] or row["submitted_version_id"]
+    version = session.execute(text(f"""
+        SELECT {VERSION_FIELDS} FROM resume_version v WHERE v.id=:version
+    """), {"version": version_id}).mappings().one_or_none()
+    return {**row, **(version if version is not None else
+                     {"parse_status":None, "extractor_version":None, "fail_reason":None})}
 
 
 @router.get("/options")

@@ -1,0 +1,40 @@
+{
+  "schema": "openlogos/verification-run@1",
+  "run_id": "20261201T103839981Z-verify-f6c1e5",
+  "kind": "verify",
+  "started_at": "2026-12-01T10:38:39.981Z",
+  "finished_at": "2026-12-01T10:39:57.303Z",
+  "outcome": "completed",
+  "gate": {
+    "result": "PASS",
+    "reason": null
+  },
+  "error_code": null,
+  "proposal": {
+    "slug": "user-folder-permissions",
+    "run_dir": "verify-runs/20261201T103839981Z-verify-f6c1e5"
+  },
+  "module_scope": null,
+  "verify_mode": null,
+  "attempted_slice_id": null,
+  "environment": null,
+  "deploy_id": null,
+  "counts": {
+    "defined": 13,
+    "executed": 13,
+    "passed": 13,
+    "failed": 0,
+    "skipped": 0,
+    "uncovered": 0
+  },
+  "failed_ids": [],
+  "skipped_ids": [],
+  "uncovered_ids": [],
+  "result_source": "executed",
+  "commit": {
+    "head": "808fa30beff880441e49395bb268e98bcfbcb973",
+    "dirty": true
+  },
+  "cli_version": "0.16.22",
+  "raw_location": "proposal"
+}

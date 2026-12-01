@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>用户管理 · 文件夹权限改版原型 — core-01</title>
+<style>
+:root{
+  --line:#dce7e7;--ink:#1e4750;--muted:#647588;--accent:#087c70;--accent-dark:#116858;
+  --accent-soft:#e8f5f1;--danger:#b54650;--warn-bg:#fbf5e6;--warn-ink:#795516;
+  --font:"Times New Roman","Noto Serif SC","Source Han Serif SC","STSong",serif;
+}
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:var(--font);background:#f4f8f8;color:var(--ink);font-size:14px;line-height:1.55;padding:22px}
+.page{max-width:1060px;margin:0 auto;display:grid;gap:14px}
+h1{font-size:21px}.sub{color:var(--muted);font-size:12.5px}
+.icon{width:15px;height:15px;vertical-align:-2.5px;fill:currentColor}
+/* 概览 */
+.overview{display:grid;grid-template-columns:minmax(220px,1fr) repeat(3,minmax(110px,150px));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:15px;overflow:hidden;box-shadow:0 2px 8px rgba(17,48,55,.06)}
+.overview>*{background:#fff;padding:14px 19px;min-width:0}
+.mark{display:flex;gap:13px;align-items:center}.mark .badge{width:37px;height:37px;display:grid;place-items:center;border-radius:11px;background:var(--accent-soft);color:var(--accent-dark)}
+.mark strong{font-size:15px;display:block}.mark span{font-size:11.5px;color:var(--muted)}
+.stat strong{font-size:23px;display:block;font-variant-numeric:tabular-nums}.stat span{font-size:11px;color:var(--muted)}
+/* 列表卡 */
+.card{background:#fff;border:1px solid var(--line);border-radius:15px;overflow:hidden;box-shadow:0 2px 8px rgba(17,48,55,.06)}
+.card-head{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:20px 23px 14px;border-bottom:1px solid var(--line)}
+.card-head h2{font-size:18px;display:flex;gap:8px;align-items:center}.card-head h2 small{font-size:12px;background:var(--accent-soft);color:var(--accent-dark);border-radius:20px;padding:2px 8px}
+.card-head p{font-size:12px;color:var(--muted)}
+.btn{display:inline-flex;align-items:center;gap:6px;border:none;border-radius:9px;padding:9px 15px;font:inherit;font-size:13px;cursor:pointer}
+.btn.primary{background:var(--accent);color:#fff}.btn.primary:hover{background:var(--accent-dark)}
+.btn.ghost{background:#fff;border:1px solid #d5e6e3;color:var(--accent-dark)}.btn.ghost:hover{background:#eaf7f3}
+.filters{display:flex;gap:9px;padding:13px 23px;background:#fbfdfd;border-bottom:1px solid var(--line);flex-wrap:wrap;align-items:center}
+.filters .note{font-size:11.5px;color:#9aa9b0;border:1px dashed var(--line);border-radius:8px;padding:6px 11px}
+.input,.select{border:1px solid var(--line);border-radius:9px;background:#fff;padding:9px 12px;font:inherit;font-size:13px;color:var(--ink)}
+.input{width:min(275px,100%)}.select{width:150px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{background:#f8fafb;color:#657b83;font-size:11.5px;text-align:left;padding:10px 14px;font-weight:650}
+td{padding:11px 14px;border-top:1px solid var(--line);vertical-align:middle}
+tr:hover td{background:#f0f8f6}
+.identity{display:flex;gap:11px;align-items:center}.identity .ava{width:38px;height:38px;border-radius:50%;background:#edf4f5;color:#5a8184;display:grid;place-items:center;overflow:hidden;flex:none}
+.identity .ava.admin{background:#e6f5ef;color:#116858}.identity strong{display:block;font-size:13px}.identity small{color:var(--muted);font-size:11.5px}
+.tag{display:inline-block;padding:3px 9px;border:1px solid #dce7e7;border-radius:6px;background:#f5f9f9;color:#48636b;font-size:11.5px;margin:2px 3px 2px 0;white-space:nowrap}
+.tag.all{border-color:#eadfbe;background:var(--warn-bg);color:var(--warn-ink)}
+.tag.none{background:#f6f7f8;color:#8a9b9f;border-style:dashed}
+.status{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:20px;background:#f0f3f5;color:#657580;font-size:11.5px;white-space:nowrap}
+.status::before{content:'';width:7px;height:7px;border-radius:50%;background:#9aa9b0}
+.status.on{background:#eaf6ed;color:#17624b}.status.on::before{background:#3a9671}
+.perm-cell{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.icon-btn{display:inline-grid;place-items:center;width:28px;height:28px;border-radius:8px;border:1px solid #d5e6e3;background:#fff;color:var(--accent-dark);cursor:pointer;flex:none}
+.icon-btn:hover{background:#eaf7f3}
+.ghost-link{font-size:12px;color:var(--accent-dark);background:none;border:none;font:inherit;cursor:pointer}
+/* 权限编辑弹层 */
+.perm-pop{position:relative;display:inline-block}
+.pop-panel{position:absolute;z-index:5;top:calc(100% + 6px);right:0;width:300px;background:#fff;border:1px solid var(--line);border-radius:13px;box-shadow:0 14px 38px rgba(17,48,55,.2);padding:14px;text-align:left}
+.pop-panel h3{font-size:13.5px;margin-bottom:2px}.pop-panel .who{font-size:11.5px;color:var(--muted);margin-bottom:10px;display:block}
+.opt{display:flex;gap:9px;align-items:center;padding:8px 9px;border-radius:9px;cursor:pointer;font-size:13px}
+.opt:hover{background:#f2f8f7}
+.opt input{width:15px;height:15px;accent-color:var(--accent)}
+.opt .ico{color:var(--accent-dark);flex:none}
+.opt.all-opt{border-bottom:1px dashed var(--line);padding-bottom:11px;margin-bottom:5px;font-weight:600}
+.pop-foot{display:flex;justify-content:flex-end;gap:8px;margin-top:11px;padding-top:11px;border-top:1px solid #e6eeee}
+.hint{font-size:11px;color:#8a9b9f;margin-top:9px;line-height:1.5}
+/* 创建对话框 */
+.modal-mask{position:fixed;inset:0;background:rgba(15,42,49,.42);display:none;place-items:center;z-index:20}
+.modal-mask.open{display:grid}
+.modal{width:min(660px,96vw);background:#fff;border-radius:18px;box-shadow:0 26px 70px rgba(17,48,55,.19);overflow:hidden}
+.modal-head{display:flex;gap:13px;align-items:flex-start;padding:22px 26px 12px}
+.modal-head .mi{width:38px;height:38px;border-radius:11px;background:#e4f5f0;color:#087c70;display:grid;place-items:center;flex:none}
+.modal-head h2{font-size:19px}.modal-head p{font-size:12px;color:#71878b;margin-top:4px}
+.form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:13px 16px;padding:10px 26px 6px}
+.form label{display:grid;gap:6px;color:#405961;font-size:12px;font-weight:600}
+.form label em{color:#cf5a62;font-style:normal}
+.form .full{grid-column:1/-1}
+.folder-pick{display:flex;flex-wrap:wrap;gap:7px;padding:9px;border:1px solid var(--line);border-radius:10px;min-height:64px}
+.chip{display:inline-flex;gap:6px;align-items:center;padding:5px 10px;border-radius:8px;background:var(--accent-soft);color:var(--accent-dark);font-size:12px}
+.chip.all{background:var(--warn-bg);color:var(--warn-ink)}
+.chip button{border:none;background:none;color:inherit;cursor:pointer;font-size:13px;line-height:1}
+.add-folders{grid-column:1/-1}
+.modal-foot{display:flex;justify-content:flex-end;gap:8px;padding:14px 26px 22px;border-top:1px solid #e6eeee;margin-top:12px}
+/* 状态条 */
+.state-strip{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.state{background:#fff;border:1px dashed var(--line);border-radius:11px;padding:12px 14px;font-size:12px;color:var(--muted)}
+.state b{color:var(--ink);display:block;margin-bottom:3px;font-size:12.5px}
+</style>
+</head>
+<body>
+<div class="page">
+  <div style="display:flex;justify-content:space-between;align-items:flex-end">
+    <div><h1>用户管理</h1><div class="sub">新百公司 / 账号与文件夹权限</div></div>
+    <span class="tag all" style="font-size:11px">原型 core-01 · 正常态</span>
+  </div>
+
+  <!-- 概览：部门计数 → 顶层文件夹计数 -->
+  <section class="overview">
+    <div class="mark"><div class="badge"><svg class="icon" style="width:21px;height:21px" viewBox="0 0 512 512"><path d="M48 48l0 112c0 26.5 21.5 48 48 48l112 0c26.5 0 48-21.5 48-48l0-112c0-26.5-21.5-48-48-48L96 0C69.5 0 48 21.5 48 48zM64 304l0 112c0 44.2 35.8 80 80 80l0-128 64 0 0 128c44.2 0 80-35.8 80-80l0-112c0-26.5-21.5-48-48-48l-128 0c-26.5 0-48 21.5-48 48z"/></svg></div>
+      <div><strong>新百公司</strong><span>统一管理 HR 账号与文件夹权限</span></div></div>
+    <div class="stat"><strong>7</strong><span>全部账号</span></div>
+    <div class="stat"><strong>6</strong><span>启用中</span></div>
+    <div class="stat"><strong>5</strong><span>顶层文件夹</span></div>
+  </section>
+
+  <!-- 账号列表：无部门筛选 -->
+  <section class="card">
+    <div class="card-head">
+      <div><span class="tag" style="border-style:dashed;font-size:10px;letter-spacing:.1em">ACCOUNT DIRECTORY</span>
+        <h2>账号列表 <small>7</small></h2>
+        <p>按岗位文件夹授权，权限修改即时生效。</p></div>
+      <button class="btn primary" onclick="document.getElementById('create').classList.add('open')"><svg class="icon" viewBox="0 0 512 512"><path d="M256 80c0-17.7-14.3-32-32-32s-32 14.3-32 32l0 144L48 224c-17.7 0-32 14.3-32 32s14.3 32 32 32l144 0 0 144c0 17.7 14.3 32 32 32s32-14.3 32-32l0-144 144 0c17.7 0 32-14.3 32-32s-14.3-32-32-32l-144 0 0-144z"/></svg>新增账号</button>
+    </div>
+    <div class="filters">
+      <input class="input" placeholder="搜索姓名或邮箱">
+      <select class="select"><option>全部状态</option><option>已启用</option><option>已停用</option></select>
+      <span class="note">原「部门筛选」已移除 — 授权单位见「文件夹权限」列</span>
+    </div>
+    <table>
+      <thead><tr><th>账号</th><th>角色</th><th style="width:300px">文件夹权限</th><th>状态</th><th style="text-align:right">操作</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><div class="identity"><span class="ava admin"><svg class="icon" style="width:19px" viewBox="0 0 512 512"><path d="M323.4 85.2l-96.8 78.4c-16.1 13-19.2 36.4-7 53.1c12.9 17.8 38 21.5 55.3 8.1l112.1-90.8c1.7-1.4 3.5-2.6 5.4-3.7C403 71.3 437.4 48 480 48c17.7 0 32-14.3 32-32s-14.3-32-32-32c-64 0-118.4 42.5-136.9 100.8c-6.9-.4-13.7.8-19.8 3.4zM0 176c0 53 25.3 100.2 64.5 130L32 480l96 0 27.2-89.5c9.9 2 20.1 3 30.5 3l90.6 0L243.6 480l96 0 45.8-149.1c17.3-11.9 31.2-28.3 40.2-47.4l79.9-64.7c9.9-8 13.9-21.2 9.7-33.1c-5.3-15-21.6-22.8-36.6-17.6l-128 51.2c-34.2 13.7-71.9 6.4-96.3-15.1c-1.9-1.7-3.7-3.4-5.5-5.1c-19.3-19.3-19.3-50.6 0-69.9l83.5-83.5C306.6 48.5 272.9 32 235.6 32L176 32C78.8 32 0 94.4 0 176z"/></svg></span>
+            <div><strong>陈超</strong><small>chao@company.com</small></div></div></td>
+          <td><span class="tag all">超级管理员</span></td>
+          <td><span class="tag all">全公司</span></td>
+          <td><span class="status on">已启用</span></td>
+          <td style="text-align:right"><span style="font-size:11.5px;color:#849398">当前账号</span></td>
+        </tr>
+        <tr>
+          <td><div class="identity"><span class="ava"><svg class="icon" style="width:19px" viewBox="0 0 512 512"><path d="M399 384.2C376.9 345.8 335.4 320 288 320l-64 0c-47.4 0-88.9 25.8-111 64.2c35.2 39.2 86.2 63.8 143 63.8s107.7-24.7 143-63.8zM0 256a256 256 0 1 1 512 0A256 256 0 1 1 0 256zM256 128c-53 0-96 43-96 96l0 32c0 53 43 96 96 96s96-43 96-96l0-32c0-53-43-96-96-96z"/></svg></span>
+            <div><strong>林晓岚</strong><small>xiaolan@company.com</small></div></div></td>
+          <td><span class="tag">HR 账号</span></td>
+          <td class="perm-cell">
+            <span class="tag"><svg class="icon" style="width:11px;height:11px" viewBox="0 0 512 512"><path d="M64 480L64 96c0-35.3 28.7-64 64-64l96 0c35.3 0 64 28.7 64 64l0 384-64 0 0-96-96 0 0 96-64 0zm64-288l64 0 0-64-64 0 0 64z"/></svg>销售部招聘</span><span class="tag"><svg class="icon" style="width:11px;height:11px" viewBox="0 0 512 512"><path d="M64 480L64 96c0-35.3 28.7-64 64-64l96 0c35.3 0 64 28.7 64 64l0 384-64 0 0-96-96 0 0 96-64 0zm64-288l64 0 0-64-64 0 0 64z"/></svg>技术部招聘</span>
+            <span class="perm-pop"><button class="icon-btn" title="修改文件夹权限" onclick="togglePop(event)"><svg class="icon" style="width:13px" viewBox="0 0 512 512"><path d="M362.7 19.3L314.3 67.7 444.3 197.7l48.4-48.4c25-25 25-65.5 0-90.5l-39.4-39.4c-25-25-65.5-25-90.5 0zm-70 70L67.7 314.3c-6.2 6.2-10.9 13.8-13.7 22.2L20.2 438.2c-2.7 8.1-2.1 16.9 1.8 24.6s10.7 13.3 18.7 16l24 8 8 24c2.7 8 8.3 14.7 16 18.7s16.5 4.5 24.6 1.8l101.7-33.9c8.4-2.8 16-7.4 22.2-13.7L462.7 219.3 292.7 49.3z"/></svg></button>
+              <div class="pop-panel" hidden>
+                <h3>修改文件夹权限</h3><span class="who">林晓岚 · xiaolan@company.com</span>
+                <label class="opt all-opt"><input type="checkbox"><svg class="ico icon" viewBox="0 0 512 512"><path d="M256 0c17.7 0 32 14.3 32 32l0 35.7c63.9 12.6 115.6 60.4 133.4 122.1c5.9 20.6-11.1 40.2-32.6 40.2L123.2 230c-21.5 0-38.5-19.6-32.6-40.2C108.4 128.1 160.1 80.3 224 67.7L224 32c0-17.7 14.3-32 32-32zM40 368c-13.3 0-24-10.7-24-24s10.7-24 24-24l432 0c13.3 0 24 10.7 24 24s-10.7 24-24 24l-8 0 0 64c0 44.2-35.8 80-80 80L128 512c-44.2 0-80-35.8-80-80l0-64-8 0z"/></svg>全公司（全部文件夹）</label>
+                <label class="opt"><input type="checkbox" checked><svg class="ico icon" viewBox="0 0 512 512"><path d="M64 480L64 96c0-35.3 28.7-64 64-64l96 0c35.3 0 64 28.7 64 64l0 384-64 0 0-96-96 0 0 96-64 0zm64-288l64 0 0-64-64 0 0 64z"/></svg>销售部招聘</label>
+                <label class="opt"><input type="checkbox" checked><svg class="ico icon" viewBox="0 0 512 512"><path d="M64 480L64 96c0-35.3 28.7-64 64-64l96 0c35.3 0 64 28.7 64 64l0 384-64 0 0-96-96 0 0 96-64 0zm64-288l64 0 0-64-64 0 0 64z"/></svg>技术部招聘</label>
+                <label class="opt"><input type="checkbox"><svg class="ico icon" viewBox="0 0 512 512"><path d="M64 480L64 96c0-35.3 28.7-64 64-64l96 0c35.3 0 64 28.7 64 64l0 384-64 0 0-96-96 0 0 96-64 0zm64-288l64 0 0-64-64 0 0 64z"/></svg>市场部招聘</label>
+                <label class="opt"><input type="checkbox"><svg class="ico icon" viewBox="0 0 512 512"><path d="M64 480L64 96c0-35.3 28.7-64 64-64l96 0c35.3 0 64 28.7 64 64l0 384-64 0 0-96-96 0 0 96-64 0zm64-288l64 0 0-64-64 0 0 64z"/></svg>财务部招聘</label>
+                <label class="opt"><input type="checkbox"><svg class="ico icon" viewBox="0 0 512 512"><path d="M64 480L64 96c0-35.3 28.7-64 64-64l96 0c35.3 0 64 28.7 64 64l0 384-64 0 0-96-96 0 0 96-64 0zm64-288l64 0 0-64-64 0 0 64z"/></svg>管培生专项</label>
+                <p class="hint">勾选「全公司」将授予全部顶层文件夹；保存后该账号当前会话立即失效，需重新登录。</p>
+                <div class="pop-foot"><button class="btn ghost" onclick="togglePop(event)">取消</button><button class="btn primary" onclick="togglePop(event)">保存</button></div>
+              </div></span>
+          </td>
+          <td><span class="status on">已启用</span></td>
+          <td style="text-align:right"><button class="btn ghost" style="padding:6px 10px;font-size:12px">管理 ▾</button></td>
+        </tr>
+        <tr>
+          <td><div class="identity"><span class="ava"><svg class="icon" style="width:19px" viewBox="0 0 512 512"><path d="M399 384.2C376.9 345.8 335.4 320 288 320l-64 0c-47.4 0-88.9 25.8-111 64.2c35.2 39.2 86.2 63.8 143 63.8s107.7-24.7 143-63.8zM0 256a256 256 0 1 1 512 0A256 256 0 1 1 0 256zM256 128c-53 0-96 43-96 96l0 32c0 53 43 96 96 96s96-43 96-96l0-32c0-53-43-96-96-96z"/></svg></span>
+            <div><strong>王梓豪</strong><small>zihao@company.com</small></div></div></td>
+          <td><span class="tag">HR 账号</span></td>
+          <td><span class="tag all">全公司</span></td>
+          <td><span class="status on">已启用</span></td>
+          <td style="text-align:right"><button class="btn ghost" style="padding:6px 10px;font-size:12px">管理 ▾</button></td>
+        </tr>
+        <tr>
+          <td><div class="identity"><span class="ava"><svg class="icon" style="width:19px" viewBox="0 0 512 512"><path d="M399 384.2C376.9 345.8 335.4 320 288 320l-64 0c-47.4 0-88.9 25.8-111 64.2c35.2 39.2 86.2 63.8 143 63.8s107.7-24.7 143-63.8zM0 256a256 256 0 1 1 512 0A256 256 0 1 1 0 256zM256 128c-53 0-96 43-96 96l0 32c0 53 43 96 96 96s96-43 96-96l0-32c0-53-43-96-96-96z"/></svg></span>
+            <div><strong>赵一诺</strong><small>yinuo@company.com</small></div></div></td>
+          <td><span class="tag">HR 账号</span></td>
+          <td><span class="tag none">未分配</span> <button class="ghost-link">去授权</button></td>
+          <td><span class="status">已停用</span></td>
+          <td style="text-align:right"><button class="btn ghost" style="padding:6px 10px;font-size:12px">管理 ▾</button></td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <!-- 交互/边界状态 -->
+  <section class="state-strip">
+    <div class="state"><b>空态</b>无符合条件的账号 → 表格区居中显示「没有符合条件的账号」，新建按钮保持可用。</div>
+    <div class="state"><b>加载态</b>拉取 /admin/organization 时表格骨架屏 + 「正在加载账号…」；顶层文件夹下拉随数据返回填充。</div>
+    <div class="state"><b>错误/边界态</b>授权保存失败显示接口错误原话；FTP 未接入时选择器仅剩「全公司」；全选与「全公司」互斥联动。</div>
+  </section>
+</div>
+
+<!-- 创建对话框：所属部门 → 文件夹权限多选 -->
+<div class="modal-mask" id="create" onclick="if(event.target===this)this.classList.remove('open')">
+  <div class="modal">
+    <div class="modal-head"><span class="mi"><svg class="icon" style="width:21px" viewBox="0 0 512 512"><path d="M256 80c0-17.7-14.3-32-32-32s-32 14.3-32 32l0 144L48 224c-17.7 0-32 14.3-32 32s14.3 32 32 32l144 0 0 144c0 17.7 14.3 32 32 32s32-14.3 32-32l0-144 144 0c17.7 0 32-14.3 32-32s-14.3-32-32-32l-144 0 0-144z"/></svg></span>
+      <div><h2>新增 HR 账号</h2><p>填写登录与办公资料，并选择可访问的岗位文件夹。</p></div></div>
+    <div class="form">
+      <label>姓名 <em>*</em><input class="input" style="width:100%" placeholder="填写姓名"></label>
+      <label>登录邮箱 <em>*</em><input class="input" style="width:100%" type="email" placeholder="name@company.com"></label>
+      <label class="full">文件夹权限 <em>*</em>
+        <div class="folder-pick">
+          <span class="chip all"><svg class="icon" style="width:12px" viewBox="0 0 512 512"><path d="M256 0c17.7 0 32 14.3 32 32l0 35.7c63.9 12.6 115.6 60.4 133.4 122.1c5.9 20.6-11.1 40.2-32.6 40.2L123.2 230c-21.5 0-38.5-19.6-32.6-40.2C108.4 128.1 160.1 80.3 224 67.7L224 32c0-17.7 14.3-32 32-32zM40 368c-13.3 0-24-10.7-24-24s10.7-24 24-24l432 0c13.3 0 24 10.7 24 24s-10.7 24-24 24l-8 0 0 64c0 44.2-35.8 80-80 80L128 512c-44.2 0-80-35.8-80-80l0-64-8 0z"/></svg>全公司<button type="button" onclick="this.parentElement.remove()">×</button></span>
+          <span class="chip"><svg class="icon" style="width:12px" viewBox="0 0 512 512"><path d="M64 480L64 96c0-35.3 28.7-64 64-64l96 0c35.3 0 64 28.7 64 64l0 384-64 0 0-96-96 0 0 96-64 0zm64-288l64 0 0-64-64 0 0 64z"/></svg>销售部招聘<button type="button" onclick="this.parentElement.remove()">×</button></span>
+        </div>
+      </label>
+      <label class="add-folders">添加文件夹
+        <select class="select" style="width:100%"><option>选择要授予的顶层文件夹…</option><option>技术部招聘</option><option>市场部招聘</option><option>财务部招聘</option><option>管培生专项</option></select>
+      </label>
+      <label>工作电话 <em>*</em><input class="input" style="width:100%" placeholder="填写联系电话"></label>
+      <label>办公地点 <em>*</em><input class="input" style="width:100%" placeholder="例如：南京总部 8 楼"></label>
+      <label>初始密码 <em>*</em><input class="input" style="width:100%" type="password" placeholder="至少 8 位"></label>
+    </div>
+    <div class="modal-foot"><button class="btn ghost" onclick="document.getElementById('create').classList.remove('open')">取消</button><button class="btn primary">创建账号</button></div>
+  </div>
+</div>
+
+<script>
+function togglePop(e){e.stopPropagation();const pop=e.target.closest('.perm-pop').querySelector('.pop-panel');pop.hidden=!pop.hidden}
+document.addEventListener('click',e=>{if(!e.target.closest('.perm-pop'))document.querySelectorAll('.pop-panel').forEach(p=>p.hidden=true)})
+</script>
+</body>
+</html>

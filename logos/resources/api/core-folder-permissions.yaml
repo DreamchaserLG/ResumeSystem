@@ -1,0 +1,226 @@
+openapi: 3.1.0
+info:
+  title: 用户文件夹权限 API（user-folder-permissions）
+  version: "1.0.0"
+  description: |
+    用户管理页文件夹权限改造。授权单位为岗位管理页顶层文件夹（ftp_catalog_folder 中不含 "/" 且 department_id 非空的 path）。
+    服务端将文件夹翻译为对应 department 写入 department_admin；"*" 表示全公司（全部 active 部门）。
+    授权变更后递增 app_user.perm_version 使旧会话失效。底层 RLS 与既有 31 处 department_admin 引用零改动。
+paths:
+  /api/v1/admin/users/{user_id}/folders:
+    put:
+      tags: [admin]
+      summary: 修改账号的文件夹权限（全量替换语义）
+      description: |
+        仅超级管理员可调用。folders 为顶层文件夹 path 数组；元素 "*" 表示全公司。
+        服务端校验：目标账号存在且非超管、非本人；每个 path 必须存在于 ftp_catalog_folder（present，顶层）且 department_id 非空。
+        与当前 department_admin 授权做差量写入（新增/移除），随后递增目标账号 perm_version 并写审计（permission_grant / permission_revoke，detail 记录文件夹 path 与翻译后的 department_id）。
+      operationId: setUserFolderPermissions
+      parameters:
+        - name: user_id
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [folders]
+              properties:
+                folders:
+                  type: array
+                  items:
+                    type: string
+                    description: 顶层文件夹 path；字符串 "*" 为全公司
+                  maxItems: 200
+                  example: ["销售部招聘", "技术部招聘"]
+      responses:
+        "200":
+          description: 修改成功；返回该账号生效的文件夹授权视图
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, const: true }
+                  folders:
+                    type: array
+                    items: { type: string }
+                    description: 生效的顶层文件夹 path；覆盖全部 active 部门时为 ["*"]
+        "401": { description: 操作者权限已变更，请重新登录 }
+        "403": { description: 目标为超级管理员或本人，不可修改 }
+        "404": { description: 账号不存在，或 folders 中包含不存在的顶层文件夹 }
+        "422":
+          {
+            description: folders 为空数组以外的非法输入，或含未绑定部门的顶层文件夹,
+          }
+  /api/v1/admin/users:
+    post:
+      tags: [admin]
+      summary: 创建 HR 账号（payload 变更：department_id → folder_paths）
+      description: |
+        仅超级管理员。原 department_id 单选字段移除，改为 folder_paths 多选（可为空 = 未分配）。
+        folder_paths 解析规则与 PUT folders 相同；"*" 表示全公司。落库仍写入 department_admin（翻译层）。
+      operationId: createUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                [display_name, email, password, phone, office, avatar_base64]
+              properties:
+                display_name: { type: string, minLength: 1, maxLength: 80 }
+                email: { type: string, format: email, maxLength: 160 }
+                password: { type: string, minLength: 8, maxLength: 128 }
+                phone: { type: string, maxLength: 32 }
+                office: { type: string, maxLength: 80 }
+                avatar_base64:
+                  type: [string, "null"]
+                  description: ≤2MB 的 base64 图片（JPG/PNG/WebP）
+                folder_paths:
+                  type: array
+                  items: { type: string }
+                  maxItems: 200
+                  description: 顶层文件夹 path 数组；"*" 为全公司；缺省 = 未分配
+                  example: ["销售部招聘"]
+      responses:
+        "200":
+          description: 创建成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user_id: { type: integer }
+                  folders:
+                    type: array
+                    items: { type: string }
+        "409": { description: 邮箱已存在 }
+        "413": { description: 头像超过 2MB }
+        "422":
+          { description: 字段校验失败或 folder_paths 含非法/未绑定部门的文件夹 }
+  /api/v1/admin/organization:
+    get:
+      tags: [admin]
+      summary: 组织与账号目录（响应扩展）
+      description: 仅超级管理员。companies/departments 键保持不变（组织架构页兼容）；users 每行新增 folders 字段。
+      operationId: getOrganization
+      responses:
+        "200":
+          description: 目录数据
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  companies:
+                    type: array
+                    items: { type: object }
+                  departments:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: integer }
+                        name: { type: string }
+                        status: { type: string, enum: [active, disabled] }
+                        company_id: { type: integer }
+                        company_name: { type: string }
+                  users:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: integer }
+                        display_name: { type: string }
+                        email: { type: string }
+                        status: { type: string, enum: [active, disabled] }
+                        super_admin: { type: boolean }
+                        has_avatar: { type: boolean }
+                        departments:
+                          type: array
+                          items: { type: integer }
+                          description: 保留字段（AdminView 兼容）
+                        folders:
+                          type: array
+                          items: { type: string }
+                          description: |
+                            文件夹授权视图：由 department_admin 反解为顶层文件夹 path（取每个已授权部门下 department_id 匹配且 present 的顶层文件夹）；
+                            覆盖全部 active 部门或超管时为 ["*"]（前端显示「全公司」）；未分配为空数组
+  /api/v1/admin/settings:
+    get:
+      tags: [admin]
+      summary: 系统设置数据（响应扩展）
+      description: 仅超级管理员。users 每行新增 folders 字段，语义同 organization；departments 键保持不变。
+      operationId: getSettings
+      responses:
+        "200":
+          description: 设置数据
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  users:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: integer }
+                        display_name: { type: string }
+                        email: { type: string }
+                        status: { type: string }
+                        super_admin: { type: boolean }
+                        departments:
+                          type: array
+                          items: { type: integer }
+                        folders:
+                          type: array
+                          items: { type: string }
+                  departments:
+                    type: array
+                    items: { type: object }
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: session
+  schemas:
+    FolderGrant:
+      type: string
+      description: 顶层文件夹 path（不含 "/"）；字符串 "*" 为全公司
+      example: 销售部招聘
+    FolderGrantUpdate:
+      type: object
+      required: [folders]
+      properties:
+        folders:
+          type: array
+          items:
+            $ref: "#/components/schemas/FolderGrant"
+          maxItems: 200
+    FolderGrantResult:
+      type: object
+      properties:
+        ok:
+          type: boolean
+          const: true
+        folders:
+          type: array
+          items:
+            $ref: "#/components/schemas/FolderGrant"
+          description: 生效的顶层文件夹授权视图；覆盖全部 active 部门时为 ["*"]
+    ErrorMessage:
+      type: object
+      properties:
+        detail:
+          oneOf:
+            - type: string
+            - type: object
+security:
+  - sessionCookie: []

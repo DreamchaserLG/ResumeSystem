@@ -2,15 +2,18 @@
 
 内嵌图片由 pipeline 提取后交给照片检测；旧版 DOC 由 LibreOffice 转换后进入同一流程。
 """
+import re
+
 import docx
 from docx.document import Document as DocxDocument
+from docx.oxml.ns import qn
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 
 from app.core.extraction import LABELS, norm
 from app.parsing.ir import Page, ParsedDocument, Span
 
-PARSER_VERSION = "docx-v2"
+PARSER_VERSION = "docx-v3"
 
 
 def _xml_text(element) -> str:
@@ -21,17 +24,26 @@ def _xml_text(element) -> str:
     section labels in those shapes, so relying on it alone silently drops a
     sizeable part of the document.
     """
-    return "".join(
-        node.text or ""
-        for node in element.iter()
-        if node.tag.rsplit("}", 1)[-1] == "t"
-    ).strip()
+    def visible(node):
+        if node.tag in {qn("w:t"), qn("a:t")}:
+            return node.text or ""
+        if node.tag in {qn("w:br"), qn("w:cr"), qn("a:br")}:
+            return "\n"
+        if node.tag == qn("w:tab"):
+            return "\t"
+        if node.tag.rsplit("}", 1)[-1] == "AlternateContent":
+            # Word commonly includes the same shape as DrawingML and VML.
+            node = next(iter(node), node)
+        content = "".join(visible(child) for child in node)
+        if node.tag in {qn("w:p"), qn("a:p")} and content.strip():
+            return "\n" + content + "\n"
+        return content
+
+    return visible(element).strip()
 
 
 def _paragraph_text(paragraph: Paragraph) -> str:
-    plain = paragraph.text.strip()
-    expanded = _xml_text(paragraph._element)
-    return expanded if len(expanded) > len(plain) else plain
+    return _xml_text(paragraph._element)
 
 
 def parse_docx(path: str) -> ParsedDocument:
@@ -78,11 +90,15 @@ def parse_docx(path: str) -> ParsedDocument:
             order += 1
             style = (para.style.name or "").lower() if para.style is not None else ""
             kind = "heading" if ("heading" in style or "title" in style) else "text"
+            locator = {"docx_para": para_idx}
+            starts = [match.end() for match in re.finditer(r"\n{2,}[^\S\n]*", text)]
+            if starts:
+                locator["paragraph_starts"] = starts
             pd.add_span(
                 Span(
                     span_kind=kind,
                     raw_text=text,
-                    locator={"docx_para": para_idx},
+                    locator=locator,
                     extraction_method="docx_paragraph",
                     reading_order=order,
                 )
@@ -93,11 +109,7 @@ def parse_docx(path: str) -> ParsedDocument:
             table_idx += 1
             headers = []
             for r, row in enumerate(table.rows):
-                cells = []
-                for cell in row.cells:
-                    plain = cell.text.strip()
-                    expanded = _xml_text(cell._tc)
-                    cells.append(expanded if len(expanded) > len(plain) else plain)
+                cells = [_xml_text(cell._tc) for cell in row.cells]
                 if not any(cells):
                     continue
                 order += 1

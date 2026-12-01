@@ -52,3 +52,25 @@ def test_profile_fields_and_avatar_are_private_and_persistent():
             })
             assert restored.status_code == 200, restored.text
             assert client.get(path+"/avatar",headers=hr).status_code == 404
+
+
+def test_change_password_requires_current_password_and_expires_session():
+    from uuid import uuid4
+
+    with TestClient(app) as client:
+        headers = sign_in(client,"admin@company.internal","admin123")
+        email = f"password-{uuid4().hex}@company.internal"
+        before, after = "Example-Password-1", "Example-Password-2"
+        user = client.post("/api/v1/admin/users", headers=headers, json={
+            "display_name":"改密验证","email":email,"password":before,"department_id":1,
+        }).json()
+        try:
+            current = sign_in(client,email,before)
+            path = "/api/v1/auth/profile/password"
+            assert client.put(path,headers=current,json={"current_password":"bad","new_password":after}).status_code==400
+            assert client.put(path,headers=current,json={"current_password":before,"new_password":after}).json()=={"ok":True}
+            assert client.get("/api/v1/auth/me",headers=current).status_code==401
+            assert client.post("/api/v1/auth/login",json={"email":email,"password":before}).status_code==401
+            assert sign_in(client,email,after)["X-Session-Token"]
+        finally:
+            client.delete(f"/api/v1/admin/users/{user['user_id']}",headers=headers).raise_for_status()

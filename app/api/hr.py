@@ -256,7 +256,7 @@ def detail(application_id: int, include_evidence: bool = True, include_card: boo
         app = _get(s, auth, application_id)
         version = app["active_version_id"]
         policy = s.execute(text("SELECT policy_version FROM search_state")).scalar_one()
-        fields = read_evidence(s, version, policy) if version and include_evidence else []
+        fields = read_evidence(s, version, policy, display=True) if version and include_evidence else []
         issues = _issues(s, version, policy) if include_evidence else []
         reviewed_extensions = [dict(row) for row in s.execute(text("""
             SELECT x.record_no,x.raw_label,coalesce(x.payload->>'corrected',x.payload->>'raw') AS value
@@ -625,7 +625,7 @@ def write_job(body: JobInput, job_id: int | None = None, auth: AuthContext = Dep
         )
         if changed_recruiter and not cn.execute(text("""
             SELECT 1 FROM department_admin da JOIN app_user u ON u.id=da.user_id
-            WHERE u.id=:recruiter_user_id AND u.status='active'
+            WHERE u.id=:recruiter_user_id AND u.status='active' AND NOT u.directory_hidden
               AND (:admin OR da.department_id=:department_id)
             FOR SHARE OF da,u
         """), {**params, "admin": auth.role == "super_admin"}).first():

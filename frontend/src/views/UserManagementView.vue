@@ -117,7 +117,7 @@ async function saveAccount() {
 }
 function openAction(id:number,action:AccountAction) {
   const user=directory.value.users.find(item=>item.id===id)
-  if(!user || user.id===auth.session?.userId) return
+  if(!user || user.super_admin || user.id===auth.session?.userId) return
   actionTarget.value={user,action}
   actionError.value=''
   actionDialog.value=true
@@ -199,7 +199,7 @@ onBeforeUnmount(()=>{
         </template></ElTableColumn>
         <ElTableColumn label="" width="118" align="right"><template #default="{row}">
           <span v-if="row.id===auth.session?.userId" class="current-account">当前账号</span>
-          <ElDropdown v-else trigger="click" @command="action=>openAction(row.id,action)">
+          <ElDropdown v-else-if="!row.super_admin" trigger="click" @command="action=>openAction(row.id,action)">
             <button type="button" class="manage-account" :aria-label="'管理账号 '+row.display_name">管理<ChevronDownOutline aria-hidden="true"/></button>
             <template #dropdown><ElDropdownMenu>
               <ElDropdownItem v-if="row.status==='active'" command="disabled" class="account-menu-pause"><PauseCircleOutline aria-hidden="true"/>停用账号</ElDropdownItem>

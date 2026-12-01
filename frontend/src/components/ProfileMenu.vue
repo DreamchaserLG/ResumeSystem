@@ -21,6 +21,8 @@ const closeButton = ref<HTMLButtonElement>()
 const nameInput = ref<HTMLInputElement>()
 const editButton = ref<HTMLButtonElement>()
 const fileInput = ref<HTMLInputElement>()
+const passwordButton = ref<HTMLButtonElement>()
+const currentPasswordInput = ref<HTMLInputElement>()
 const profile = ref<Profile>()
 const draft = ref<Pick<Profile, 'display_name' | 'job_title' | 'phone' | 'office' | 'bio'>>()
 const avatar = ref('')
@@ -29,6 +31,8 @@ const file = ref<File>()
 const removeAvatar = ref(false)
 const open = ref(false)
 const editing = ref(false)
+const changingPassword = ref(false)
+const passwords = ref({current:'', next:'', confirm:''})
 const loading = ref(false)
 const saving = ref(false)
 const error = ref('')
@@ -94,6 +98,7 @@ function clearDraft() {
 }
 function closed() {
   open.value = false; editing.value = false; clearDraft()
+  resetPasswords()
   trigger.value?.focus()
 }
 async function edit() {
@@ -148,6 +153,40 @@ async function save() {
   } catch (e) { error.value = (e as Error).message }
   finally { saving.value = false }
 }
+function resetPasswords() {
+  changingPassword.value = false
+  passwords.value = {current:'', next:'', confirm:''}
+  error.value = ''
+}
+async function openPassword() {
+  resetPasswords()
+  changingPassword.value = true
+  await nextTick()
+  currentPasswordInput.value?.focus()
+}
+async function cancelPassword() {
+  resetPasswords()
+  await nextTick()
+  passwordButton.value?.focus()
+}
+async function savePassword() {
+  if (saving.value) return
+  const {current,next,confirm} = passwords.value
+  if (next !== confirm) {
+    error.value = '两次输入的新密码不一致。'
+    return
+  }
+  error.value = ''
+  saving.value = true
+  try {
+    await api.put('/auth/profile/password',{current_password:current,new_password:next})
+    resetPasswords()
+    dialog.value?.close()
+    messages.success('密码已修改，请使用新密码登录')
+    logout()
+  } catch (cause) { error.value = (cause as Error).message }
+  finally { saving.value = false }
+}
 function logout() {
   dismiss()
   emit('logout')
@@ -166,15 +205,15 @@ function logout() {
     <dialog ref="dialog" class="profile-dialog" aria-labelledby="profile-title" @close="closed" @cancel.prevent="dismiss" @click.self="dismiss">
       <section class="profile-panel">
         <header class="profile-heading">
-          <h2 id="profile-title">{{ editing ? '编辑个人资料' : '个人资料' }}</h2>
+          <h2 id="profile-title">{{ changingPassword ? '修改密码' : editing ? '编辑个人资料' : '个人资料' }}</h2>
           <div class="profile-heading-actions">
-            <button v-if="!editing" ref="editButton" type="button" class="rs-button profile-edit-button"
+            <button v-if="!editing && !changingPassword" ref="editButton" type="button" class="rs-button profile-edit-button"
               :disabled="!profile" @click="edit"><PencilOutline aria-hidden="true"/>编辑资料</button>
             <button ref="closeButton" type="button" class="profile-icon" aria-label="关闭个人资料" :disabled="saving" @click="dismiss"><CloseOutline aria-hidden="true"/></button>
           </div>
         </header>
         <div class="profile-body">
-          <div class="profile-identity">
+          <div v-if="!changingPassword" class="profile-identity">
             <span class="account-avatar large" aria-hidden="true"><img v-if="shownAvatar" :src="shownAvatar" alt=""><span v-else>{{ initials }}</span></span>
             <div v-if="!editing" class="identity-copy">
               <h3>{{ name }}</h3><p v-if="profile?.job_title">{{ profile.job_title }}</p><span class="account-role">{{ role }}</span>
@@ -187,9 +226,9 @@ function logout() {
               <p v-if="avatarError" class="profile-error" role="alert">{{ avatarError }}</p>
             </div>
           </div>
-          <p v-if="error && !editing" class="profile-error" role="alert">{{ error }} <button type="button" class="profile-text-button" @click="load">重试</button></p>
-          <p v-if="loading && !profile" class="profile-loading" role="status">正在加载个人资料…</p>
-          <template v-if="profile && !editing">
+          <p v-if="error && !editing && !changingPassword" class="profile-error" role="alert">{{ error }} <button type="button" class="profile-text-button" @click="load">重试</button></p>
+          <p v-if="loading && !profile && !changingPassword" class="profile-loading" role="status">正在加载个人资料…</p>
+          <template v-if="profile && !editing && !changingPassword">
             <dl class="profile-facts">
               <div v-for="item in details" :key="item.label">
                 <dt><component :is="item.icon" aria-hidden="true"/>{{ item.label }}</dt><dd>{{ item.value }}</dd>
@@ -208,13 +247,29 @@ function logout() {
             <p class="profile-hint">企业邮箱、角色和部门由管理员维护。</p>
             <p v-if="error" id="profile-save-error" class="profile-error" role="alert">{{ error }}</p>
           </form>
+          <form v-if="changingPassword" id="profile-password" class="profile-form" @submit.prevent="savePassword">
+            <fieldset class="password-fields" :disabled="saving">
+              <label>当前密码<input ref="currentPasswordInput" v-model="passwords.current" name="current-password" type="password" autocomplete="current-password" maxlength="128" required></label>
+              <label>新密码<input v-model="passwords.next" name="new-password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label>
+              <label>确认新密码<input v-model="passwords.confirm" name="confirm-password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label>
+            </fieldset>
+            <p class="profile-hint">新密码至少 8 位，保存后需要重新登录。</p>
+            <p v-if="error" class="profile-error" role="alert">{{ error }}</p>
+          </form>
         </div>
         <footer class="profile-actions">
           <template v-if="editing">
             <button type="button" class="rs-button" :disabled="saving" @click="cancel">取消</button>
             <button type="submit" form="profile-edit" class="rs-button primary" :disabled="saving">{{ saving ? '正在保存…' : '保存资料' }}</button>
           </template>
-          <button v-else type="button" class="rs-button logout" @click="logout"><LogOutOutline aria-hidden="true"/>退出登录</button>
+          <template v-else-if="changingPassword">
+            <button type="button" class="rs-button" :disabled="saving" @click="cancelPassword">取消</button>
+            <button type="submit" form="profile-password" class="rs-button primary" :disabled="saving">{{ saving ? '正在保存…' : '保存密码' }}</button>
+          </template>
+          <template v-else>
+            <button ref="passwordButton" type="button" class="rs-button" @click="openPassword">修改密码</button>
+            <button type="button" class="rs-button logout" @click="logout"><LogOutOutline aria-hidden="true"/>退出登录</button>
+          </template>
         </footer>
       </section>
     </dialog>
@@ -278,4 +333,5 @@ function logout() {
 @media(max-width:600px) { .profile-panel { inset-inline-end:12px; width:calc(100% - 24px); } .account-meta { display:none; } }
 @media(max-width:355px) { .profile-form fieldset { grid-template-columns:minmax(0,1fr); } }
 @media(prefers-reduced-motion:reduce) { .profile-panel { animation:none; } }
+.profile-form fieldset.password-fields {grid-template-columns:minmax(0,1fr)}
 </style>

@@ -33,3 +33,29 @@ def test_explicit_name_after_document_title_and_unlabeled_heading():
     assert profile.fields["profile.name"] == "沈嘉禾"
     assert "profile.name" not in profile.issues
     assert [source.value for source in profile.sources["profile.name"]] == ["沈嘉禾"]
+
+
+def test_resume_narrative_keeps_bullets_dates_unknown_labels_and_skill_text():
+    lines = [
+        "工作经历", "2020.01–2024.12 示例科技有限公司",
+        "工作内容：负责 2022.01–2023.12 的系统升级；",
+        "• 带领团队支持示例集团", "交付完整流程。",
+        "响应预案：完成首段和末段。", "项目经历", "项目名称：示例平台",
+        "项目职责：完成接口设计；负责投产交接。",
+        "专业技能", "掌握未收录的专有工具与端到端操作。",
+        "自我评价：前半句", "接到最后一行。",
+    ]
+    doc = ParsedDocument(spans=[
+        Span("text", line, {"page":1}, "pdf_text", reading_order=i)
+        for i,line in enumerate(lines,1)
+    ]).finalize()
+    records = extract_document(doc, {}, {}, {})
+    work, = [record for record in records if record.kind=="work"]
+    assert work.fields["work.company"]=="示例科技有限公司"
+    assert [src.value for src in work.sources["work.description"]]==lines[2:6]
+    project, = [record for record in records if record.kind=="project"]
+    assert [src.value for src in project.sources["project.description"]]==[lines[8]]
+    skills, = [record for record in records if record.kind=="skill"]
+    assert skills.sources["skill.description"][0].value==lines[10]
+    summary, = [record for record in records if record.kind=="summary"]
+    assert [src.value for src in summary.sources["profile.summary"]]==lines[11:]

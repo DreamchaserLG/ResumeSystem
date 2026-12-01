@@ -5,9 +5,10 @@
 import pymupdf
 
 from app.parsing.ir import Page, ParsedDocument, Span
+from app.parsing.paragraphs import layout_break
 from app.parsing.reading_order import by_columns
 
-PARSER_VERSION = "pdf-text-v1"
+PARSER_VERSION = "pdf-text-v2"
 MIN_CHARS_PER_PAGE = 40  # 低于此值且含图 → 疑似扫描页
 
 
@@ -32,23 +33,33 @@ def parse_pdf(path: str) -> ParsedDocument:
             pd.meta["ocr_pages"].append(pno)
             continue
 
-        for block in by_columns(text_dict.get("blocks", []), page.rect.width):
-            if block.get("type") != 0:  # 0=text；图片块交给照片检测
-                continue
+        text_blocks = [block for block in text_dict.get("blocks", []) if block.get("type") == 0]
+        for block in by_columns(text_blocks, page.rect.width):
             x0, y0, x1, y1 = block["bbox"]
-            lines = []
-            for line in block.get("lines", []):
-                lines.append("".join(sp["text"] for sp in line["spans"]))
-            text = "\n".join(lines).strip()
+            lines = [("".join(sp["text"] for sp in line["spans"]).strip(), line["bbox"])
+                     for line in block.get("lines", [])]
+            lines = [(value, box) for value, box in lines if value]
+            text = "\n".join(value for value, _ in lines)
             if not text:
                 continue
+            starts = []
+            offset = 0
+            previous = None
+            for value, box in lines:
+                if previous is not None and layout_break(previous, box, x1):
+                    starts.append(offset)
+                previous = box
+                offset += len(value) + 1
+            locator = {"page": pno, "bbox": [round(v, 1) for v in (x0, y0, x1, y1)]}
+            if starts:
+                locator["paragraph_starts"] = starts
             kind = "heading" if _looks_heading(block, text) else "text"
             order += 1
             pd.add_span(
                 Span(
                     span_kind=kind,
                     raw_text=text,
-                    locator={"page": pno, "bbox": [round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1)]},
+                    locator=locator,
                     extraction_method="pdf_text",
                     reading_order=order,
                 )

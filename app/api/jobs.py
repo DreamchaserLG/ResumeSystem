@@ -52,11 +52,11 @@ def list_jobs(auth: AuthContext = Depends(require_auth)):
             JOIN recruiting_company company ON company.id=d.company_id
             LEFT JOIN counts c ON c.job_id=j.id
             LEFT JOIN job_posting_reference ref ON ref.job_id=j.id
-            LEFT JOIN app_user recruiter ON recruiter.id=j.recruiter_user_id AND recruiter.status='active'
+            LEFT JOIN app_user recruiter ON recruiter.id=j.recruiter_user_id AND recruiter.status='active' AND NOT recruiter.directory_hidden
               AND EXISTS (SELECT 1 FROM department_admin da WHERE da.user_id=recruiter.id)
             LEFT JOIN LATERAL (
                 SELECT count(*) AS total,min(u.id) AS only_id,min(u.display_name) AS only_name
-                FROM department_admin da JOIN app_user u ON u.id=da.user_id AND u.status='active'
+                FROM department_admin da JOIN app_user u ON u.id=da.user_id AND u.status='active' AND NOT u.directory_hidden
                 WHERE da.department_id=j.department_id
             ) manager ON true
             WHERE NOT j.hidden {scope} ORDER BY d.name,j.id
@@ -65,7 +65,7 @@ def list_jobs(auth: AuthContext = Depends(require_auth)):
             SELECT d.id,d.name,d.company_id,c.name AS company_name,
                    coalesce((SELECT jsonb_agg(jsonb_build_object('id',u.id,'display_name',u.display_name)
                                     ORDER BY u.display_name,u.id)
-                             FROM department_admin da JOIN app_user u ON u.id=da.user_id AND u.status='active'
+                             FROM department_admin da JOIN app_user u ON u.id=da.user_id AND u.status='active' AND NOT u.directory_hidden
                              WHERE da.department_id=d.id),'[]'::jsonb) AS managers
             FROM department d JOIN recruiting_company c ON c.id=d.company_id
             WHERE d.status='active' AND (:admin OR d.id=ANY(CAST(:deps AS bigint[])))
@@ -76,7 +76,7 @@ def list_jobs(auth: AuthContext = Depends(require_auth)):
             SELECT u.id,u.display_name,array_agg(d.name ORDER BY d.name) AS department_names
             FROM app_user u JOIN department_admin da ON da.user_id=u.id
             JOIN department d ON d.id=da.department_id
-            WHERE u.status='active' GROUP BY u.id ORDER BY u.display_name,u.id
+            WHERE u.status='active' AND NOT u.directory_hidden GROUP BY u.id ORDER BY u.display_name,u.id
         """)).mappings()] if admin else []
     return {"items": [dict(row) for row in rows], "scope": auth.role,
             "departments":[dict(row) for row in departments], "companies":companies,

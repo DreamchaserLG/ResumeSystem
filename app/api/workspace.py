@@ -49,7 +49,7 @@ def collaborators(application_id: int, auth: AuthContext = Depends(require_recru
         rows = session.execute(text("""
             SELECT u.id,u.display_name FROM application a
             JOIN department_admin d ON d.department_id=a.handling_department_id
-            JOIN app_user u ON u.id=d.user_id AND u.status='active'
+            JOIN app_user u ON u.id=d.user_id AND u.status='active' AND NOT u.directory_hidden
             WHERE a.id=:id AND a.deleted_at IS NULL AND a.handling_department_id=ANY(CAST(:deps AS bigint[]))
             ORDER BY u.display_name,u.id LIMIT 100
         """), {"id":application_id,"deps":auth.departments}).mappings().all()

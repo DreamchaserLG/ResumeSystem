@@ -1,14 +1,25 @@
 import type { Evidence } from './api/hr'
 
 const sourceNote = /^(?:源库提取正文|源库记录\s+[A-Z]?\d+\s*·\s*.*内容重建)$/u
-const sectionStart = /^(?:[•●▪·]|[（(][一二三四五六七八九十\d]+[）)]|[一二三四五六七八九十\d]+[.、．)）]\s*|(?:工作内容|主要工作|主要职责|工作职责|工作业绩|项目职责|项目成果|个人总结|自我评价)(?:[:：]|$))/u
+const sectionStart = /^(?:[•●▪◦■◆·]|[-–—*]\s+|[（(][一二三四五六七八九十\d]+[）)]|[一二三四五六七八九十]+[、)）]|\d+[.．](?!\d)|\d+[、)），,]|(?:工作内容|主要工作|主要职责|工作职责|工作业绩|项目职责|项目成果|项目描述|个人总结|自我评价)(?:[:：]|$))/iu
+const subheading = /^(?:工作内容|主要职责|工作职责|岗位职责|工作业绩|项目简介|项目描述|项目职责|项目成果|技术栈)[:：]?$/u
 const sentenceEnd = /[。！？!?；;.]$/u
+const proseFields = new Set(['profile.summary','work.description','project.description','skill.description','source.unassigned'])
 const unspaced = /[\p{Script=Han}，。！？、；：）】》]$/u
 const nextUnspaced = /^[\p{Script=Han}，。！？、；：）】》]/u
 
 function bySource(left: Evidence, right: Evidence) {
   return (left.reading_order ?? left.span_no) - (right.reading_order ?? right.span_no)
-    || (left.start_offset ?? 0) - (right.start_offset ?? 0)
+    || left.span_no - right.span_no || (left.start_offset ?? 0) - (right.start_offset ?? 0)
+}
+
+function withParagraphs(entry:Evidence) {
+  const locator=entry.locator
+  const start=entry.start_offset ?? 0
+  const chars=[...entry.text]
+  const offsets=new Set((locator?.paragraph_starts ?? []).map(offset=>offset-start))
+  if(start===0 && (locator?.docx_para!=null || entry.extraction_method==='manual')) offsets.add(0)
+  return chars.map((char,index)=>(offsets.has(index) ? '\n' : '')+char).join('')
 }
 
 export function formatResumeText(entries: readonly Evidence[]) {
@@ -19,17 +30,20 @@ export function formatResumeText(entries: readonly Evidence[]) {
     const key = `${entry.span_no}:${entry.start_offset ?? 0}:${entry.text}`
     if (used.has(key)) continue
     used.add(key)
-    for (const line of entry.text.split(/\r?\n/u)) {
-      const value = line.trim().replace(/[\t\u00a0]+/gu, ' ')
+    for (const line of withParagraphs(entry).split(/\r?\n/u)) {
+      const value = line.trim().replace(/█+/gu, '…').replace(/[\t\u00a0]+/gu, ' ')
         .replace(/(?<=[\p{Script=Han}，。！？、；：]) +(?=[\p{Script=Han}，。！？、；：])/gu, '')
       if (sourceNote.test(value)) continue
-      if (paragraph && (!value || sectionStart.test(value) || sentenceEnd.test(paragraph))) {
+      if (paragraph && (!value || sectionStart.test(value) || subheading.test(paragraph) || sentenceEnd.test(paragraph))) {
         paragraphs.push(paragraph)
         paragraph = ''
       }
       if (!value) continue
-      const space = paragraph && !(unspaced.test(paragraph) && nextUnspaced.test(value)) ? ' ' : ''
-      paragraph += space + value
+      if (paragraph.endsWith('\u00ad')) paragraph = paragraph.slice(0,-1) + value
+      else {
+        const space = paragraph && !(unspaced.test(paragraph) && nextUnspaced.test(value)) ? ' ' : ''
+        paragraph += space + value
+      }
     }
   }
   if (paragraph) paragraphs.push(paragraph)
@@ -62,4 +76,29 @@ export function resumeExperiences(entries: readonly Evidence[], kind: keyof type
     else if (name || details.length || description.length) records.push({id,name,details,description})
   }
   return records.map(record => ({...record, description:formatResumeText(record.description)}))
+}
+
+export function resumeFieldGroups(evidence:readonly Evidence[]) {
+  const groups=new Map<string,Evidence[]>()
+  const fields=new Map<string,Evidence[]>()
+  for(const entry of evidence) {
+    const category=entry.field_key.split('.')[0]
+    if(category==='work' || category==='project' || entry.field_key==='profile.summary') continue
+    const key=entry.record_no+':'+entry.field_key
+    const parts=fields.get(key) ?? []
+    parts.push(entry)
+    fields.set(key,parts)
+  }
+  for(const parts of fields.values()) {
+    parts.sort(bySource)
+    const first=parts[0]
+    const category=first.field_key.split('.')[0]
+    const text=proseFields.has(first.field_key) ? formatResumeText(parts)
+      : [...new Set(parts.map(part=>part.text.trim()).filter(Boolean))].join(' / ')
+    if(!text) continue
+    const group=groups.get(category) ?? []
+    group.push({...first,text})
+    groups.set(category,group)
+  }
+  return [...groups.entries()]
 }

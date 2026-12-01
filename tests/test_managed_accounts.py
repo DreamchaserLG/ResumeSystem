@@ -94,3 +94,25 @@ def test_admin_creates_account_with_contact_and_avatar():
             assert profile.json()["office"]==body["office"]
         finally:
             client.delete(f"/api/v1/admin/users/{user_id}",headers=headers).raise_for_status()
+
+
+def test_super_administrator_cannot_manage_another_super_administrator():
+    with TestClient(app) as client:
+        admin = sign_in(client,{"email":"admin@company.internal","password":"admin123"}).json()
+        headers = {"X-Session-Token":admin["token"]}
+        email = f"super-{uuid4().hex}@company.internal"
+        with owner_engine.begin() as db:
+            other = db.execute(text("""
+                INSERT INTO app_user(email,display_name) VALUES(:email,'超级管理员验证') RETURNING id
+            """), {"email":email}).scalar_one()
+            db.execute(text("INSERT INTO system_admin(user_id) VALUES(:id)"), {"id":other})
+        try:
+            path = f"/api/v1/admin/users/{other}"
+            assert client.put(path+"/status",headers=headers,json={"status":"disabled"}).status_code == 403
+            assert client.delete(path,headers=headers).status_code == 403
+            for action in ("grant","revoke"):
+                assert client.post(f"/api/v1/admin/{action}-dept-hr",headers=headers,
+                                   json={"user_id":other,"department_id":1}).status_code == 403
+        finally:
+            with owner_engine.begin() as db:
+                db.execute(text("DELETE FROM app_user WHERE id=:id"), {"id":other})

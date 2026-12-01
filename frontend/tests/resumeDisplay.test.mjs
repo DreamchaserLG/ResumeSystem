@@ -30,3 +30,12 @@ test('完整经历保留日期之间的记录边界和最后一个续段', () =>
   assert.deepEqual(records[1].details, ['2023 至今'])
   assert.equal(records[1].description, '第二段独立经历。')
 })
+
+test('保持项目中的真正分段，跨页续句仍连贯', () => {
+  const rows=[
+    {...part(1,'进行了核心平',1,'project.description'),locator:{page:1}},
+    {...part(2,'台交付；并支持全量迁移。',1,'project.description'),locator:{page:2}},
+    {...part(3,'保留了另一个段落。',1,'project.description'),locator:{page:2,paragraph_starts:[0]}},
+  ]
+  assert.equal(resumeExperiences(rows,'project')[0].description,'进行了核心平台交付；并支持全量迁移。\n保留了另一个段落。')
+})

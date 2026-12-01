@@ -45,7 +45,7 @@ async function handleLogin() {
   const email = String(fields.get("username") || "").trim();
   const password = String(fields.get("password") || "");
   if (!email || !password) {
-    message.warning("请输入企业邮箱与密码");
+    message.warning("请输入账号与密码");
     return;
   }
   loading.value = true;
@@ -95,8 +95,8 @@ async function handleLogin() {
         </p>
         <form ref="form" class="login-form" method="post" autocomplete="on" @submit.prevent="handleLogin()">
           <NInput
-            size="large" placeholder="企业邮箱"
-            :input-props="{ name:'username', 'aria-label':'企业邮箱', autocomplete:'username', inputmode:'email', spellcheck:false }"
+            size="large" placeholder="企业邮箱或账号"
+            :input-props="{ name:'username', 'aria-label':'企业邮箱或账号', autocomplete:'username', inputmode:'text', spellcheck:false }"
           >
             <template #prefix><NIcon :component="MailOutline" class="input-icon" aria-hidden="true" /></template>
           </NInput>

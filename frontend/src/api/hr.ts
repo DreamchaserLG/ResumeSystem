@@ -48,7 +48,7 @@ export interface Application {
 export interface Evidence {
   record_no: number; field_key: string; span_no: number; text: string
   reading_order?: number; start_offset?: number
-  locator: { page?: number; bbox?: number[]; docx_para?: number; docx_table?: number[] }
+  locator: { page?: number; bbox?: number[]; docx_para?: number; docx_table?: number[]; paragraph_starts?: number[] }
   extraction_method: string; ocr_confidence: number | null
 }
 export interface Issue {
@@ -81,7 +81,7 @@ export const labels: Record<string, string> = {
   'profile.name': '姓名', 'profile.city': '城市', 'profile.summary': '个人简介', 'profile.target_role': '求职意向',
   'work.company': '公司', 'work.title': '岗位', 'work.period': '工作时间', 'work.description': '工作描述',
   'education.school_raw': '学校', 'education.degree_level': '学历', 'education.major': '专业', 'education.period': '教育时间',
-  'project.project_name': '项目', 'project.description': '项目描述', 'project.role': '项目角色', 'skill.name': '技能',
+  'project.project_name': '项目', 'project.description': '项目描述', 'project.role': '项目角色', 'skill.name': '技能', 'skill.description': '专业技能原文', 'source.unassigned': '补充原文',
   bachelor: '本科', master: '硕士', phd: '博士', associate: '大专', high_school: '高中',
 }
 export const label = (key: string) => labels[key] || key

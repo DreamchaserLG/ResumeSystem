@@ -53,7 +53,7 @@ def test_workflow_with_real_docx(monkeypatch):
         assert initial.status_code == 200, initial.text
         info = initial.json()
         version_id = info["active_version_id"]
-        assert info["extractor_version"] == "rules-v3"
+        assert info["extractor_version"] == "rules-v5"
         assert "受限内容" not in initial.text
         assert client.get(base, headers=other).status_code == 404
         assert client.get(base, headers=admin).status_code == 200

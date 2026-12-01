@@ -16,7 +16,7 @@ import CandidateListCard from '@/components/CandidateListCard.vue'
 import JobMatchDetails from '@/components/JobMatchDetails.vue'
 import ResumeHistory from '@/components/ResumeHistory.vue'
 import { filterSearchBody, type FilterSelection } from '@/components/ResumeFilters.vue'
-import { formatResumeText, resumeExperiences } from '@/resumeDisplay'
+import { formatResumeText, resumeExperiences, resumeFieldGroups } from '@/resumeDisplay'
 
 const route=useRoute(), router=useRouter()
 const auth=useAuthStore()
@@ -29,12 +29,10 @@ const incomingJob=computed(()=>positive(route.query.job))
 const incomingCandidate=computed(()=>positive(route.query.candidate))
 const incomingDepartment=computed(()=>auth.isSuperAdmin ? positive(route.query.department) : undefined)
 type ResumeTab='overview'|'resume'|'fields'
-type SavedView={path:string; page:number; filters:FilterSelection;
-  tab:ResumeTab; candidate?:number; mobileDetails?:boolean; listWidth?:number; detailWidth?:number; widthTuned?:boolean; viewportWidth?:number}
+type SavedView={listWidth?:number; detailWidth?:number; widthTuned?:boolean; viewportWidth?:number}
 let restored:SavedView|undefined
 try {
-  const saved=JSON.parse(readResumeView() || 'null') as SavedView|null
-  if(saved?.path===route.fullPath) restored=saved
+  restored=JSON.parse(readResumeView() || 'null') ?? undefined
 } catch { /* Invalid browser state falls back to the route defaults. */ }
 const directoryDepartments=ref<{id:number;name:string}[]>([])
 const jobs=ref<Job[]>([])
@@ -45,42 +43,25 @@ const searchQuery=ref('')
 const list=ref<ResumeCard[]>([])
 const current=ref<ResumeCard>()
 const details=ref<Detail>()
-const page=ref(restored?.page || 1)
+const page=ref(1)
 const size=ref(15)
 const total=ref(0)
 const available=ref<string[]>([])
-const filters=ref<FilterSelection>({
-  degree:restored?.filters.degree, school:restored?.filters.school, domain:restored?.filters.domain,
-  gender:restored?.filters.gender, abilityQuery:restored?.filters.abilityQuery,
-  salaryRange:restored?.filters.salaryRange,
-  jobs:restored?.filters.jobs,
-  experienceRange:restored?.filters.experienceRange,
-  department:auth.isSuperAdmin ? incomingDepartment.value ?? restored?.filters.department : undefined,
-})
+const filters=ref<FilterSelection>({department:incomingDepartment.value})
 const statuses=ref<TalentStatusOption[]>([])
 const listLoading=ref(false), detailLoading=ref(false)
 const error=ref(''), detailError=ref('')
 const semanticDegraded=ref(false)
 const abilityDegraded=ref(false)
 const matchesPending=ref(false)
-const tab=ref<ResumeTab>(restored?.tab || 'overview')
+const tab=ref<ResumeTab>('overview')
 const talentAdding=ref(false)
-const evidenceGroups=computed(()=>{
-  const result = new Map<string,Detail['evidence']>()
-  for(const entry of details.value?.evidence || []) {
-    const key=entry.field_key.split('.')[0]
-    if(key==='project' || key==='work' || entry.field_key==='profile.summary') continue
-    const group=result.get(key) || []
-    group.push(entry)
-    result.set(key,group)
-  }
-  return [...result.entries()]
-})
+const evidenceGroups=computed(()=>resumeFieldGroups(details.value?.evidence ?? []))
 const experienceSections=computed(()=>[
   {title:'工作经历', records:resumeExperiences(details.value?.evidence ?? [],'work')},
   {title:'项目经历', records:resumeExperiences(details.value?.evidence ?? [],'project')},
 ].filter(section=>section.records.length))
-const groupNames:Record<string,string>={profile:'基本信息',work:'工作经历',education:'教育背景',project:'项目经历',skill:'技能',contact:'联系方式'}
+const groupNames:Record<string,string>={profile:'基本信息',work:'工作经历',education:'教育背景',project:'项目经历',skill:'技能',contact:'联系方式',source:'补充原文'}
 const candidateOverview=computed(()=>{
   const row=current.value
   if(!row) return
@@ -96,6 +77,8 @@ const candidateOverview=computed(()=>{
     education,degree:highest?label(highest):'',major:education&&valueFor('education.major',education.record_no),
     role:targetRoleLabel(row.target_role), summary:formatResumeText(evidence.filter(item=>item.field_key==='profile.summary')),
     tags:profile.tags.filter(item=>['language','capability','domain'].includes(item.type)),skills,profile,
+    skillText:formatResumeText(evidence.filter(item=>item.field_key==='skill.description')),
+    extraText:formatResumeText(evidence.filter(item=>item.field_key==='source.unassigned')),
   }
 })
 const bounded=(value:number|undefined,min:number,max:number,fallback:number)=>Math.min(max,Math.max(min,value ?? fallback))
@@ -110,7 +93,7 @@ const fitListWidth=()=>fitWidth(workspaceWidth.value,.30,listMin.value,listMax.v
 const fitDetailWidth=()=>fitWidth(viewportWidth(),.36,340,780)
 const listWidth=ref(widthTuned.value?bounded(restored?.listWidth,listMin.value,listMax.value,fitListWidth()):fitListWidth())
 const detailWidth=ref(widthTuned.value?bounded(restored?.detailWidth,340,780,fitDetailWidth()):fitDetailWidth())
-const mobileDetails=ref(Boolean(restored?.mobileDetails))
+const mobileDetails=ref(false)
 const candidateWorkspace=ref<HTMLElement>()
 let workspaceObserver: ResizeObserver | undefined
 const candidateDocument=ref<HTMLElement>()
@@ -273,16 +256,13 @@ watch([incomingJob,incomingCandidate,incomingDepartment],([,candidate,department
   else void load(candidate)
 })
 watch([page,size],()=>void load())
-watch([page,filters,tab,()=>current.value?.id,mobileDetails,listWidth,detailWidth],()=>{
+watch([listWidth,detailWidth,widthTuned],()=>{
   if(route.name!=='applications') return
-  saveResumeView(JSON.stringify({path:route.fullPath,page:page.value,
-    filters:filters.value,
-    tab:tab.value,candidate:current.value?.id,mobileDetails:mobileDetails.value,
-    listWidth:listWidth.value,detailWidth:detailWidth.value,widthTuned:widthTuned.value,
-    viewportWidth:window.innerWidth} satisfies SavedView))
-},{deep:true,flush:'post'})
+  saveResumeView(JSON.stringify({listWidth:listWidth.value,detailWidth:detailWidth.value,
+    widthTuned:widthTuned.value,viewportWidth:window.innerWidth} satisfies SavedView))
+},{flush:'post'})
 onMounted(()=>{
-  void load(incomingCandidate.value ?? restored?.candidate,restored?.mobileDetails)
+  void load(incomingCandidate.value)
   jobDirectory().then(result=>{
     jobs.value=result.items
     directoryDepartments.value=[...result.departments].sort((a,b)=>a.id-b.id)
@@ -474,15 +454,20 @@ function tagValue(tag:ResumeCard['tags'][number]) {
                   <div v-if="candidateOverview.summary" class="candidate-extra">
                     <h4>个人简介</h4><p class="profile-summary-text">{{ candidateOverview.summary }}</p>
                   </div>
-                  <div v-if="experienceSections.length || candidateOverview.tags.length || candidateOverview.skills.length" class="candidate-extra">
+                  <div v-if="experienceSections.length || candidateOverview.tags.length || candidateOverview.skills.length || candidateOverview.skillText" class="candidate-extra">
                     <h4>经历与技能</h4>
                     <ResumeHistory :sections="experienceSections"/>
+                    <h5 v-if="candidateOverview.skillText">专业技能</h5>
+                    <p v-if="candidateOverview.skillText" class="profile-summary-text">{{ candidateOverview.skillText }}</p>
                     <div v-if="candidateOverview.tags.length" class="profile-evidence-tags">
                       <ElTag v-for="item in candidateOverview.tags" :key="item.id" size="small" effect="light">{{ tagValue(item) }}</ElTag>
                     </div>
                     <div v-if="candidateOverview.skills.length" class="profile-evidence-tags">
                       <span v-for="skill in candidateOverview.skills" :key="skill" class="profile-skill-chip">{{ skill }}</span>
                     </div>
+                  </div>
+                  <div v-if="candidateOverview.extraText" class="candidate-extra">
+                    <h4>补充原文</h4><p class="profile-summary-text">{{ candidateOverview.extraText }}</p>
                   </div>
                 </section>
               </template>

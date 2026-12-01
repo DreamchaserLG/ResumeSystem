@@ -13,7 +13,7 @@ from redis.exceptions import RedisError
 from sqlalchemy import text
 
 from app.core.cache import get_redis
-from app.core.extraction import norm
+from app.core.extraction import NARRATIVE_FIELDS, norm
 
 Status = Literal["match", "review", "reject", "no_text"]
 LEVELS = ("high_school", "associate", "bachelor", "master", "phd")
@@ -238,19 +238,38 @@ def _rank(session, auth, inputs, policy, groups):
     return [list(row[:3]) for row in rows], rows[0][3] if rows else 0
 
 
-def read_evidence(session, version, policy, record=None):
-    return [dict(row) for row in session.execute(text("""
-        SELECT DISTINCT e.record_no,e.field_key,e.span_no,s.reading_order,e.start_offset,s.locator,s.extraction_method,s.ocr_confidence,
-            CASE WHEN e.start_offset IS NOT NULL AND e.end_offset <= char_length(s.raw_text)
-                 THEN substr(s.raw_text,e.start_offset+1,e.end_offset-e.start_offset) END AS text
+def read_evidence(session, version, policy, record=None, *, display=False):
+    prose = "ARRAY['profile.summary','work.description','project.description','skill.description','source.unassigned']"
+    ranges = ""
+    start = "coalesce(source.start_offset,e.start_offset)" if display else "e.start_offset"
+    end = "coalesce(source.end_offset,e.end_offset)" if display else "e.end_offset"
+    if display:
+        ranges = f"""
+        LEFT JOIN resume_record_source source
+          ON e.field_key=ANY({prose}) AND source.version_id=e.version_id
+          AND source.record_no=e.record_no AND source.field_key=e.field_key AND source.span_no=e.span_no
+        """
+    rows = session.execute(text(f"""
+        SELECT DISTINCT e.record_no,e.field_key,e.span_no,s.reading_order,{start} AS start_offset,
+            s.locator,s.extraction_method,s.ocr_confidence,
+            substr(s.raw_text,{start}+1,{end}-{start}) AS text
         FROM resume_evidence_link e JOIN resume_source_span s USING(version_id,span_no)
+        {ranges}
         JOIN field_usage_policy p ON p.field_key=e.field_key AND p.purpose='preview' AND p.policy_version=:p AND p.allowed
         JOIN field_definition f ON f.field_key=e.field_key AND f.status='active'
         WHERE e.version_id=:v AND NOT s.is_sensitive AND s.span_kind<>'photo'
           AND (CAST(:r AS integer) IS NULL OR e.record_no=:r)
-          AND e.start_offset >= 0 AND e.end_offset > e.start_offset
-        ORDER BY e.record_no,s.reading_order,e.span_no,e.start_offset,e.field_key
-    """), {"p": policy, "v": version, "r": record}).mappings() if row["text"] and "█" not in row["text"]]
+          AND {start} >= 0 AND {end} > {start} AND {end} <= char_length(s.raw_text)
+          AND (e.field_key<>'skill.description' OR EXISTS (
+            SELECT 1 FROM field_usage_policy skill JOIN field_definition d USING(field_key)
+            WHERE skill.field_key='skill.name' AND skill.purpose='preview' AND skill.policy_version=:p
+              AND skill.allowed AND d.status='active'
+          ))
+        ORDER BY e.record_no,s.reading_order,e.span_no,start_offset,e.field_key
+    """), {"p": policy, "v": version, "r": record}).mappings()
+    return [dict(row) for row in rows if row["text"] and (
+        "█" not in row["text"] or display and row["field_key"] in NARRATIVE_FIELDS.values()
+    )]
 
 
 def _cached_rank(key, compute):

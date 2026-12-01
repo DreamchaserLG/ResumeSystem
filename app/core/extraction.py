@@ -5,7 +5,9 @@ from datetime import date
 import re
 import unicodedata
 
-RULE_VERSION = "rules-v3"
+from app.parsing.paragraphs import LIST_ITEM, SUBHEADING
+
+RULE_VERSION = "rules-v5"
 PRIVATE_LABEL = (
     r"身份证(?:号|号码)?|证件号码|婚姻状况|婚育(?:情况|状况)?|生育情况|性别|民族|户籍|出生日期|"
     r"联系电话|联系地址|详细地址|家庭住址|通讯地址|住址|地址|电话|手机|邮箱|"
@@ -41,8 +43,8 @@ SECTION = {
     **dict.fromkeys(("实习经历", "实习经验", "internships", "internship"), "internship"),
     **dict.fromkeys(("项目经历", "项目经验", "项目实践", "项目", "projects", "project experience"), "project"),
     **dict.fromkeys(("技能", "专业技能", "技术栈", "skills", "technical skills"), "skill"),
-    **dict.fromkeys(("求职意向", "个人总结", "自我评价", "summary", "objective"), "summary"),
-    **dict.fromkeys(("补充信息", "其他", "证书", "additional information", "certifications"), "other"),
+    **dict.fromkeys(("求职意向", "个人总结", "个人简介", "个人优势", "自我评价", "summary", "objective"), "summary"),
+    **dict.fromkeys(("补充信息", "其他", "证书", "证书与资质", "语言能力", "获奖经历", "论文与出版物", "专利", "志愿服务", "additional information", "certifications"), "other"),
 }
 LABELS = {
     "求职岗位": "profile.target_role", "应聘岗位": "profile.target_role", "期望职位": "profile.target_role", "应聘职位": "profile.target_role",
@@ -81,8 +83,20 @@ PERIOD = re.compile(rf"({DATE})\s*(?:[-–—~～]|\bto\b|至|到)\s*({DATE}|至
 PAIR = re.compile(r"^\s*([^:：|]{1,25})[:：]\s*(.+?)\s*$")
 PART = re.compile(r"[^|；;\n]+")
 PROJECT_LINE = re.compile(r"[^\n]+")
+NARRATIVE_FIELDS = {
+    "work": "work.description", "project": "project.description", "summary": "profile.summary",
+    "skill": "skill.description", "other": "source.unassigned",
+}
 ALLOWED_LABEL = re.compile(r"^[\w\u3400-\u9fff ._-]{1,25}$")
 ORG = re.compile(r"有限公司|集团|研究院|\b(?:inc\.?|corp\.?|ltd\.?)\b", re.I)
+ORG_END = re.compile(r"(?:公司|集团(?:总部)?|研究院|研究所|事务所|银行|医院|中心|"
+                     r"\b(?:inc\.?|corp\.?|ltd\.?|llc|limited|group|gmbh|plc))$", re.I)
+ROLE_SPLIT = re.compile(r"\s+[·•|–—]\s+|\s{2,}|\t+")
+PROSE_START = re.compile(
+    r"^(?:全面|主要|独立|长期|先后|曾在|参与|负责|协助|主导|带领|担任|对接|推动|"
+    r"规划|通过|根据|作为|管理|推进|组织|执行|跟进|以及|及其|并|与)"
+    r"|\b(?:responsible|led|managed|developed|worked|supported|partnered)\b", re.I
+)
 SCHOOL = re.compile(r"大学|学院|\b(?:university|college|institute)\b", re.I)
 HAN_NAME = re.compile(r"[\u3400-\u9fff](?:[^\S\n]*[\u3400-\u9fff]){1,3}")
 STACKED_NAME = re.compile(r"[\u3400-\u9fff](?:[^\S\n]*\n[^\S\n]*[\u3400-\u9fff]){1,3}")
@@ -205,6 +219,7 @@ class Source:
     end: int
     value: str
     confidence: float | None
+    paragraph_start: bool = False
 
 
 @dataclass
@@ -219,9 +234,9 @@ class Record:
     def add(self, key, value, source):
         if source.confidence is not None and source.confidence < .90:
             self.issues[key] = ("low_confidence", source.span)
-            if source.confidence < .75:
+            if source.confidence < .75 and key not in NARRATIVE_FIELDS.values():
                 return
-        if key in self.fields and self.fields[key] != value and key not in {"work.description", "project.description", "profile.summary"}:
+        if key in self.fields and self.fields[key] != value and key not in NARRATIVE_FIELDS.values():
             self.issues[key] = ("conflict", source.span)
             self.sources[key].append(source)
             return
@@ -230,15 +245,51 @@ class Record:
 
 
 def _source(span, start, end):
-    return Source(span.span_no, start, end, span.raw_text[start:end], span.ocr_confidence)
+    return Source(span.span_no, start, end, span.raw_text[start:end], span.ocr_confidence,
+                  start in span.locator.get("paragraph_starts", ())
+                  or start == 0 and "docx_para" in span.locator)
 
 
-def _line_parts(span, pattern=PART):
-    for line in pattern.finditer(span.raw_text or ""):
-        raw = line[0].strip()
-        if raw and raw.strip("█ "):
-            start = line.start() + len(line[0]) - len(line[0].lstrip())
-            yield _source(span, start, start + len(raw))
+def _line_parts(span, aliases):
+    for line in PROJECT_LINE.finditer(span.raw_text or ""):
+        value = line[0]
+        pair = PAIR.fullmatch(value)
+        head = norm(pair[1]) if pair else ""
+        packed = re.search(r"[|；;]\s*([^:：|；;\n]{1,25})[:：]", value)
+        labelled = (head in LABELS or head in aliases) and packed and (
+            norm(packed[1]) in LABELS or norm(packed[1]) in aliases
+        )
+        split = span.span_kind == "table" or labelled
+        parts = PART.finditer(value) if split else (line,)
+        base = line.start() if split else 0
+        for part in parts:
+            raw = part[0].strip()
+            if raw and raw.strip("█ "):
+                start = base + part.start() + len(part[0]) - len(part[0].lstrip())
+                yield _source(span, start, start + len(raw))
+
+
+def _work_header(value, *, dated=False):
+    """Return the company and optional role ranges of a header-shaped line."""
+    if not value or len(value) > 100 or LIST_ITEM.match(value) or PROSE_START.search(value):
+        return None
+    separator = ROLE_SPLIT.search(value)
+    company = value[:separator.start()].strip() if separator else value
+    if (len(company) > 55 or re.search(r"[:：。；;!?！？]", company)
+            or re.search(r"[,，、]", re.sub(r", (?=(?:inc|corp|ltd|llc)\b)", " ", company, flags=re.I))
+            or not (ORG_END.search(company) or dated and ORG.search(company))):
+        return None
+    role = value[separator.end():].strip() if separator else ""
+    if role and (len(role) > 45 or re.search(r"[:：。；;!?！？]", role) or PROSE_START.search(role)):
+        return None
+    return (0, len(company)), (value.rfind(role), len(value)) if role else None
+
+
+def _add_work_header(record, span, start, header):
+    for key, part in zip(("work.company", "work.title"), header):
+        if part is not None:
+            source = _source(span, start + part[0], start + part[1])
+            record.add(key, source.value, source)
 
 
 def _segment_line(span, line, match, group):
@@ -301,8 +352,7 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
             profile.add("profile.name", "".join(heading_text.split()), _source(span, start, start + len(heading_text)))
             profile.heuristic.add("profile.name")
             continue
-        # Preserve the project's bullets, headings and punctuation in the source.
-        block_lines = list(_line_parts(span, PROJECT_LINE if section == "project" else PART))
+        block_lines = list(_line_parts(span, aliases))
         # PDF text blocks can group columns of one row as separate short lines:
         # date range, project name and role. Recognize that shape before free text.
         if section == "project" and 2 <= len(block_lines) <= 3:
@@ -325,7 +375,7 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
             if normalized_heading in {"简历", "个人简历", "求职简历", "演示简历", "resume", "curriculum vitae", "cv"}:
                 continue
             heading = SECTION.get(normalized_heading)
-            if section == "project" and normalized_heading in {"技术栈", "项目简介", "项目成果", "项目职责"}:
+            if section == "project" and normalized_heading == "技术栈":
                 current.add("project.description", text, line)
                 continue
             if heading:
@@ -334,13 +384,24 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
                 if current is not profile:
                     records.append(current)
                 continue
-            if "█" in text:
-                continue
             pair = PAIR.fullmatch(text)
-            key = (aliases.get(norm(pair[1])) or LABELS.get(norm(pair[1]))) if pair else None
+            heading_key = norm(pair[1]) if pair else ""
+            key = aliases.get(heading_key) or LABELS.get(heading_key)
+            if heading_key != "求职意向" and SECTION.get(heading_key) == "summary":
+                key = "profile.summary"
+                if current.kind != "summary":
+                    current = Record("summary")
+                    records.append(current)
+                section = "summary"
+            narrative = NARRATIVE_FIELDS.get(current.kind)
+            if "█" in text:
+                if narrative and key in (None, "work.description", "project.description", "profile.summary", "skill.name"):
+                    current.add(narrative, text, line)
+                continue
+            if current.kind in {"work", "project"} and SUBHEADING.match(text):
+                key = narrative
             if section == "project" and key == "work.description":
                 key = "project.description"
-            heading_key = norm(pair[1]) if pair else ""
             language_line = heading_key in LANGUAGE_HEADERS
             if language_line or heading_key in SKILL_HEADERS or section == "skill" and key is None and pair:
                 key = "skill.name"
@@ -348,10 +409,23 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
             value = source.value
             if pair and norm(pair[1]) in {"求职意向", "期望职业", "期望岗位"} and len(value) <= 50 and not re.search(r"[。!?！？]", value):
                 key = "profile.target_role"
-            period = parse_period(value) if (
-                section in {"education", "work", "internship"} or key == "period"
-                or section == "project" and PERIOD.match(norm(value))
-            ) else None
+            work_header = None
+            work_hit = PERIOD.search(value) if current.kind == "work" and not pair else None
+            if work_hit:
+                before = value[:work_hit.start()].strip(" –—-|·")
+                after = value[work_hit.end():].strip(" –—-|·")
+                header_text = before or after
+                work_header = _work_header(header_text, dated=True) if not (before and after) else None
+                if not header_text or work_header:
+                    period = parse_period(value)
+                else:
+                    period = None
+                    work_hit = None
+            else:
+                period = parse_period(value) if (
+                    section == "education" or key == "period"
+                    or section == "project" and not pair and PERIOD.fullmatch(norm(value))
+                ) else None
             if section == "education" and not period and (key == "education.school_raw" or not pair):
                 header = _education_header(value, schools)
                 if header:
@@ -370,8 +444,14 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
                     key = "education.school_raw"
                 elif degree_value(value):
                     key = "education.degree_level"
-            if key is None and not pair and section in {"work", "internship"} and not period and ORG.search(value):
-                key = "work.company"
+            if key is None and not pair and current.kind == "work" and not period:
+                header = _work_header(value)
+                if header:
+                    if "work.company" in current.fields and current.fields["work.company"] != value[:header[0][1]]:
+                        current = Record("work")
+                        records.append(current)
+                    _add_work_header(current, span, line.start, header)
+                    continue
             if key is None and not pair and section == "project" and not current.fields and not period:
                 key = "project.project_name"
             if key and key.startswith(("work.", "education.", "project.")):
@@ -388,15 +468,17 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
                 if period_key in current.fields and current.fields[period_key] != period:
                     current = Record(current.kind)
                     records.append(current)
-                hit = PERIOD.search(text)
+                hit = work_hit or PERIOD.search(text)
                 evidence = _segment_line(span, line, hit, 0) if hit else source
                 current.add(period_key, period, evidence)
                 if section == "internship":
                     current.add("work.employment_type", "internship", evidence)
+                if work_header:
+                    _add_work_header(current, span, line.start + text.find(header_text), work_header)
                 if key in (None, "period"):
                     tail = text[hit.end():].strip(" –—-|") if hit else ""
-                    if tail and current.kind in {"work", "education"}:
-                        header = _education_header(tail, schools) if current.kind == "education" else None
+                    if tail and current.kind == "education":
+                        header = _education_header(tail, schools)
                         if header:
                             at = text.rfind(tail)
                             school_range, degree_range = header
@@ -408,9 +490,7 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
                         else:
                             head = re.split(r"\s{2,}|\s+[·|]\s+", tail, maxsplit=1)[0]
                             at = text.rfind(head)
-                            if current.kind == "work" and ORG.search(head):
-                                current.add("work.company", head, _source(span, line.start + at, line.start + at + len(head)))
-                            if current.kind == "education" and SCHOOL.search(head):
+                            if SCHOOL.search(head):
                                 current.add("education.school_raw", head, _source(span, line.start + at, line.start + at + len(head)))
                     continue
             if key == "period":
@@ -429,35 +509,39 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
                 if value is None:
                     current.issues[key] = ("pending_review", source.span)
                     continue
-            if key and key.startswith("profile."):
-                if key == "profile.name" and profile.fields.get(key) and key in profile.heuristic:
-                    profile.fields.pop(key)
-                    profile.sources.pop(key, None)
-                    profile.issues.pop(key, None)
-                    profile.heuristic.discard(key)
-                profile.add(key, "".join(value.split()) if key == "profile.name" and HAN_NAME.fullmatch(value) else value, source)
-            elif current.kind == "project" and key in {None, "project.description", "skill.name"}:
-                # Preserve the label while skill matching uses the value's exact range.
-                current.add("project.description", text, line)
-            elif key and key in LABELS.values() and key not in {"skill.name", "period"}:
-                current.add(key, value, source)
-            elif pair and key not in LABELS.values() and ALLOWED_LABEL.fullmatch(pair[1].strip()):
+            if (pair and key not in LABELS.values() and ALLOWED_LABEL.fullmatch(pair[1].strip())
+                    and current.kind not in {"project", "skill", "other"}
+                    and not (PROSE_START.search(text) or LIST_ITEM.match(text))):
                 extra = Record("extension")
                 label = pair[1].strip()
                 inferred = "quantity" if re.fullmatch(r"\d+(?:\.\d+)?\s*[\w¥￥]+", value) else "unknown"
                 extra.fields["extension"] = (key, label, {"raw": value, "type": inferred, "confidence": source.confidence, "extractor": RULE_VERSION})
                 extra.sources["extension"].append(source)
                 records.append(extra)
-                continue
-            elif not pair and current.kind in {"work", "project", "summary"}:
-                key = "profile.summary" if current.kind == "summary" else f"{current.kind}.description"
+                if not narrative:
+                    continue
+            if current.kind in {"skill", "other"} and key in {None, "skill.name"}:
+                current.add(narrative, text, line)
+            elif key == "profile.summary":
+                current.add(key, text if current.kind == "summary" else value, line if current.kind == "summary" else source)
+            elif key and key.startswith("profile."):
+                if key == "profile.name" and profile.fields.get(key) and key in profile.heuristic:
+                    profile.fields.pop(key)
+                    profile.sources.pop(key, None)
+                    profile.issues.pop(key, None)
+                    profile.heuristic.discard(key)
+                profile.add(key, "".join(value.split()) if key == "profile.name" and HAN_NAME.fullmatch(value) else value, source)
+            elif current.kind in {"work", "project", "summary"} and (
+                key in {None, "profile.summary", "work.description", "project.description", "skill.name"}
+                or SUBHEADING.match(text)
+            ):
+                # 保留叙述标签和整行正文，技能证据仍使用精确词语范围。
+                current.add(NARRATIVE_FIELDS[current.kind], text, line)
+            elif key and key in LABELS.values() and key not in {"skill.name", "period"}:
                 current.add(key, value, source)
             elif not pair and span.span_kind == "heading" and current is profile and not profile.fields.get("profile.name") and (HAN_NAME.fullmatch(value) or LATIN_NAME.fullmatch(value)):
                 profile.add("profile.name", "".join(value.split()) if HAN_NAME.fullmatch(value) else value, source)
                 profile.heuristic.add("profile.name")
-            elif not pair and current.kind == "other":
-                current.issues["source.unassigned"] = ("pending_review", source.span)
-                current.sources["source.unassigned"].append(source)
             if current.kind in {"work", "project", "skill"} or key == "skill.name":
                 parent = current if current.kind in {"work", "project"} else None
                 claimed = []

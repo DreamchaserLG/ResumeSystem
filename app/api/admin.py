@@ -92,7 +92,7 @@ def managed_user_avatar(user_id: int, auth: AuthContext = Depends(require_super_
     with owner_engine.connect() as s:
         data = s.execute(text("""
             SELECT p.avatar_webp FROM user_profile p JOIN app_user u ON u.id=p.user_id
-            WHERE u.id=:id AND u.status<>'deleted'
+            WHERE u.id=:id AND u.status<>'deleted' AND NOT u.directory_hidden
         """), {"id":user_id}).scalar_one_or_none()
     if data is None:
         raise HTTPException(404, "尚未设置头像")
@@ -100,8 +100,7 @@ def managed_user_avatar(user_id: int, auth: AuthContext = Depends(require_super_
 
 
 def _lock_managed_account(connection, auth, user_id):
-    # Serialize demotions/deletions so the last active super administrator cannot be removed
-    # by two concurrent operations. Check the actor again after taking the lock.
+    # 账号状态与部门授权共用事务锁，在写入前重新核验操作者。
     connection.execute(text("SELECT pg_advisory_xact_lock(hashtext('resume:account-lifecycle'))"))
     actor = connection.execute(text("""
         SELECT u.perm_version FROM app_user u JOIN system_admin sa ON sa.user_id=u.id
@@ -113,15 +112,12 @@ def _lock_managed_account(connection, auth, user_id):
         raise HTTPException(409, "不能停用、启用或删除正在使用的账号")
     row = connection.execute(text("""
         SELECT u.status, EXISTS(SELECT 1 FROM system_admin sa WHERE sa.user_id=u.id) AS is_admin
-        FROM app_user u WHERE u.id=:id AND u.status<>'deleted' FOR UPDATE OF u
+        FROM app_user u WHERE u.id=:id AND u.status<>'deleted' AND NOT u.directory_hidden FOR UPDATE OF u
     """), {"id": user_id}).mappings().one_or_none()
     if row is None:
         raise HTTPException(404, "账号不存在或已删除")
-    if row["is_admin"] and row["status"] == "active" and not connection.execute(text("""
-        SELECT 1 FROM system_admin sa JOIN app_user u ON u.id=sa.user_id
-        WHERE sa.user_id<>:id AND u.status='active' LIMIT 1
-    """), {"id": user_id}).first():
-        raise HTTPException(409, "必须保留至少一个启用的超级管理员")
+    if row["is_admin"]:
+        raise HTTPException(403, "超级管理员只能维护自己的个人资料和密码")
     return row
 
 
@@ -142,7 +138,6 @@ def remove_user(user_id: int, auth: AuthContext = Depends(require_super_admin)):
     with owner_engine.begin() as cn:
         _lock_managed_account(cn, auth, user_id)
         cn.execute(text("DELETE FROM department_admin WHERE user_id=:id"), {"id": user_id})
-        cn.execute(text("DELETE FROM system_admin WHERE user_id=:id"), {"id": user_id})
         cn.execute(text("DELETE FROM resume_original_grant WHERE user_id=:id"), {"id": user_id})
         cn.execute(text("DELETE FROM user_profile WHERE user_id=:id"), {"id": user_id})
         cn.execute(text("""
@@ -161,24 +156,17 @@ def department_accounts(department_id: int, auth: AuthContext = Depends(require_
         rows = s.execute(text("""
             SELECT u.id,u.display_name,u.email,u.status
             FROM department_admin da JOIN app_user u ON u.id=da.user_id
-            WHERE da.department_id=:id AND u.status<>'deleted' ORDER BY u.display_name,u.id
+            WHERE da.department_id=:id AND u.status<>'deleted' AND NOT u.directory_hidden ORDER BY u.display_name,u.id
         """), {"id": department_id}).mappings()
         return {"items": [dict(row) for row in rows]}
 
 
 @router.post("/grant-dept-hr")
 def grant_dept_hr(body: GrantIn, auth: AuthContext = Depends(require_super_admin)):
-    with rls_session(user_id=auth.user_id) as s:
-        dept = s.execute(
-            text("SELECT name FROM department WHERE id = :d"), {"d": body.department_id}
-        ).fetchone()
-        if dept is None:
-            raise HTTPException(status_code=404, detail="部门不存在")
-        user = s.execute(
-            text("SELECT email FROM app_user WHERE id = :u AND status<>'deleted' FOR UPDATE"), {"u": body.user_id}
-        ).fetchone()
-        if user is None:
-            raise HTTPException(status_code=404, detail="用户不存在")
+    with owner_engine.begin() as s:
+        _lock_managed_account(s, auth, body.user_id)
+        if not s.execute(text("SELECT 1 FROM department WHERE id=:d"), {"d":body.department_id}).first():
+            raise HTTPException(404, "部门不存在")
         s.execute(
             text(
                 "INSERT INTO department_admin (department_id, user_id, granted_by)"
@@ -193,7 +181,8 @@ def grant_dept_hr(body: GrantIn, auth: AuthContext = Depends(require_super_admin
 
 @router.post("/revoke-dept-hr")
 def revoke_dept_hr(body: GrantIn, auth: AuthContext = Depends(require_super_admin)):
-    with rls_session(user_id=auth.user_id) as s:
+    with owner_engine.begin() as s:
+        _lock_managed_account(s, auth, body.user_id)
         s.execute(
             text("DELETE FROM department_admin WHERE department_id = :d AND user_id = :u"),
             {"d": body.department_id, "u": body.user_id},
@@ -290,7 +279,7 @@ def settings(auth: AuthContext = Depends(require_super_admin)):
             "departments": "SELECT id,name,status FROM department ORDER BY id",
             "users": """SELECT u.id,u.display_name,u.email,u.status,exists(SELECT 1 FROM system_admin x WHERE x.user_id=u.id) AS super_admin,
                          ARRAY(SELECT d.department_id FROM department_admin d WHERE d.user_id=u.id ORDER BY d.department_id) AS departments
-                         FROM app_user u WHERE u.status<>'deleted' ORDER BY u.id""",
+                         FROM app_user u WHERE u.status<>'deleted' AND NOT u.directory_hidden ORDER BY u.id""",
             "fields": """SELECT f.field_key,f.display_name,ARRAY(SELECT p.purpose FROM field_usage_policy p
                          JOIN search_state st USING(policy_version) WHERE p.field_key=f.field_key AND p.allowed ORDER BY p.purpose) AS purposes
                          FROM field_definition f WHERE f.status='active' ORDER BY f.field_key""",
@@ -317,7 +306,7 @@ def organization(auth: AuthContext = Depends(require_super_admin)):
                     EXISTS(SELECT 1 FROM user_profile p WHERE p.user_id=u.id AND p.avatar_webp IS NOT NULL) AS has_avatar,
                     ARRAY(SELECT d.department_id FROM department_admin d WHERE d.user_id=u.id ORDER BY d.department_id) AS departments
                 FROM app_user u LEFT JOIN system_admin sa ON sa.user_id=u.id
-                WHERE u.status<>'deleted'
+                WHERE u.status<>'deleted' AND NOT u.directory_hidden
                 ORDER BY (sa.user_id IS NOT NULL) DESC,u.display_name,u.id
             """,
         }
@@ -344,7 +333,7 @@ def grant_original(body: OriginalGrantIn, auth: AuthContext = Depends(require_su
         raise HTTPException(422, "须由另一名管理员授权并填写理由")
     with owner_engine.begin() as cn:
         if not cn.execute(text("""
-            SELECT 1 FROM application a JOIN app_user u ON u.id=:u AND u.status='active'
+            SELECT 1 FROM application a JOIN app_user u ON u.id=:u AND u.status='active' AND NOT u.directory_hidden
             WHERE a.id=:a AND a.deleted_at IS NULL AND (
                 EXISTS (SELECT 1 FROM department_admin d WHERE d.user_id=u.id AND d.department_id=a.handling_department_id)
                 OR EXISTS (SELECT 1 FROM system_admin s WHERE s.user_id=u.id))

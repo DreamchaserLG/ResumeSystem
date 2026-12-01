@@ -6,6 +6,7 @@ import json
 from sqlalchemy import text
 
 from app.core.extraction import RULE_VERSION, extract_document, norm
+from app.core.resume_text import join_resume_text, source_paragraph_text
 
 DETAILS = {
     "profile": ("resume_profile", (
@@ -71,7 +72,10 @@ def _detail(record, record_numbers):
         if not values.get(required):
             return None
         values.update(values.get("period", {}))
-        values["description"] = "\n".join(src.value for src in record.sources.get(f"{kind}.description", [])) or None
+        values["description"] = join_resume_text(
+            source_paragraph_text(src.value, src.paragraph_start)
+            for src in record.sources.get(f"{kind}.description", ())
+        ) or None
         values.setdefault("is_current", False)
         values["school_id"] = record.fields.get("school_id")
     return values

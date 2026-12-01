@@ -2,7 +2,6 @@
 import logging
 from secrets import token_hex
 
-from celery import shared_task
 from fastapi import HTTPException
 from redis.exceptions import RedisError
 
@@ -12,6 +11,7 @@ from app.core.cards import warm_workspace_matches
 from app.core.db import owner_engine, rls_session
 from app.core.screening import UNLOCK
 from app.core.workflow import fresh_departments
+from worker.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
 REFRESH_WINDOW_SECONDS = 180
@@ -38,13 +38,13 @@ def queue_workspace_matches(auth):
             args=[auth.user_id, auth.role, auth.perm_version, departments, lock, token],
             expires=REFRESH_WINDOW_SECONDS, retry=False,
         )
-    except Exception:
-        logger.warning("简历匹配刷新任务暂时无法加入队列")
+    except Exception as error:
+        logger.warning("简历匹配刷新任务暂时无法加入队列，异常类型：%s", type(error).__name__)
         _release(lock, token)
 
 
-@shared_task(name="worker.refresh_workspace_matches", ignore_result=True,
-             soft_time_limit=90, time_limit=100)
+@celery_app.task(name="worker.refresh_workspace_matches", ignore_result=True,
+                 soft_time_limit=90, time_limit=100)
 def refresh_workspace_matches(user_id, role, perm_version, expected_departments, lock, token):
     try:
         auth = AuthContext(user_id, "", "", role, perm_version, expected_departments)

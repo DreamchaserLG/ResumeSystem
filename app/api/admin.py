@@ -30,6 +30,7 @@ class CreateUserIn(BaseModel):
     email: str = Field(min_length=3,max_length=160)
     password: str = Field(min_length=8,max_length=128)
     folder_paths: list[str] | None = Field(default=None, max_length=200)
+    department_id: int | None = Field(default=None, gt=0)  # 兼容旧客户端：单部门直授
     phone: str = Field(default="", max_length=32)
     office: str = Field(default="", max_length=80)
     avatar_base64: str | None = None
@@ -119,6 +120,13 @@ def create_user(body: CreateUserIn, auth: AuthContext = Depends(require_super_ad
         image = avatar_bytes(raw)
     with owner_engine.begin() as s:
         folder_grants = _resolve_folder_grants(s, body.folder_paths)
+        if not folder_grants and body.department_id is not None:
+            if not s.execute(text(
+                "SELECT 1 FROM department WHERE id=:d AND status='active' FOR SHARE"
+            ), {"d": body.department_id}).first():
+                raise HTTPException(404, "部门不存在或已停用")
+            folder_grants = {body.department_id}
+            body.folder_paths = None
         new_id = s.execute(text("""
             INSERT INTO app_user(display_name,email,password_hash) VALUES(:name,:email,:password)
             ON CONFLICT(email) DO NOTHING RETURNING id
@@ -136,7 +144,7 @@ def create_user(body: CreateUserIn, auth: AuthContext = Depends(require_super_ad
             """), {"d": department_id, "u": new_id, "actor": auth.user_id})
         if folder_grants:
             audit(s, auth.user_id, "permission_grant", new_id,
-                  {"folders": body.folder_paths, "departments": sorted(folder_grants)}, "user")
+                  {"folders": body.folder_paths or [], "departments": sorted(folder_grants)}, "user")
         folders_view = _folders_for_departments(s, folder_grants, False)
     return {"user_id": new_id, "folders": folders_view}
 

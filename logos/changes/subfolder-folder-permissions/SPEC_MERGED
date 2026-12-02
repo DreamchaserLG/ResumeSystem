@@ -1,0 +1,64 @@
+{
+  "type": "merge_complete",
+  "completed_at": "2026-12-02T02:51:27.881Z",
+  "test_change_set": {
+    "schema": "openlogos/test-change-set@1",
+    "change": "subfolder-folder-permissions",
+    "module": "core",
+    "source": "semantic-before-after-diff",
+    "changed_test_ids": [
+      "ST-S03-01",
+      "ST-S03-02",
+      "ST-S03-03",
+      "ST-S03-04",
+      "ST-S03-05",
+      "UT-S03-01",
+      "UT-S03-02",
+      "UT-S03-03",
+      "UT-S03-04",
+      "UT-S03-05",
+      "UT-S03-06",
+      "UT-S03-07"
+    ],
+    "removed_test_ids": [],
+    "targets": [
+      {
+        "target_path": "logos/resources/test/core-S03-test-cases.md",
+        "before_sha256": null,
+        "after_sha256": "85879f8a3bfc0a8cc7e95034eb8361073cf7aeba70c51396bd1ff6f55d075d14"
+      }
+    ],
+    "sha256": "sha256:5e68e4091c0aed0fb98f806a26143de908feef154e1bb0cc0c3aef75e86631d6"
+  },
+  "merge_baseline": {
+    "schema": "openlogos/merge-baseline@1",
+    "delta_digest": "sha256:4417ab6fec65de8c6862a62d26d23c3f91f9c2a14ac3c4e8fd7539c64b1d5837",
+    "targets": [
+      {
+        "path": "logos/resources/api/core-subfolder-permissions.yaml",
+        "mode": "CREATE",
+        "before": null,
+        "after_sha256": "90e079ec83016f607d741731ef59e4702738c6fed7e3074bc621c9c77ca4ac8d"
+      },
+      {
+        "path": "logos/resources/database/core-subfolder-permissions.sql",
+        "mode": "CREATE",
+        "before": null,
+        "after_sha256": "401092e3a577d40d52d44153f360e7303cddd4a4e90b50b3d032d8ea47286d8a"
+      },
+      {
+        "path": "logos/resources/test/core-S03-test-cases.md",
+        "mode": "CREATE",
+        "before": null,
+        "after_sha256": "85879f8a3bfc0a8cc7e95034eb8361073cf7aeba70c51396bd1ff6f55d075d14"
+      }
+    ],
+    "prototypes": [
+      {
+        "path": "deltas/prd/2-product-design/2-page-design/core-02-subfolder-permission-selector.html",
+        "sha256": "db43077f0ffc54ee20bfeaad49f564a2a8513dbaa256f6d40eaf204230e3083d"
+      }
+    ]
+  },
+  "amendments": []
+}

@@ -1,0 +1,175 @@
+openapi: 3.1.0
+info:
+  title: 子文件夹权限 API（subfolder-folder-permissions）
+  version: "1.0.0"
+  description: |
+    在 user-folder-permissions 之上将授权单位扩展为任意层级的岗位文件夹路径。
+    user_folder_perm 表存精确授权路径（'*'=全公司）；effective departments（自身部门为空则继承最近祖先）经应用同步进 department_admin 驱动既有 RLS。
+    岗位列表/详情对带 folder_prefixes 的用户按前缀可见性判定：岗位绑定文件夹路径命中前缀 → 可见；未绑定文件夹的岗位按部门回退；本人申请岗位保持可见。无前缀用户走原部门规则。
+paths:
+  /api/v1/admin/users/{user_id}/folders:
+    put:
+      tags: [admin]
+      summary: 修改账号文件夹权限（路径可含子层级）
+      description: |
+        folders 元素可为任意层级 present 文件夹 path（如 "百货事业部" 或 "百货事业部/电商组"）或 "*"（全公司）。
+        校验：path 必须存在于 ftp_catalog_folder（present）；effective department = 自身 department_id，为空则继承最近祖先的 department_id；完全无部门绑定 → 422。
+        落库：user_folder_perm 全量替换 + effective departments 对 department_admin 差量同步 + perm_version 递增 + 审计（permission_grant/permission_revoke，detail 含完整路径与部门）。
+      operationId: setUserFolderPermissions
+      parameters:
+        - name: user_id
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FolderGrantUpdate'
+      responses:
+        "200":
+          description: 修改成功；folders 为生效授权路径视图（'*' 表示全公司）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FolderGrantResult'
+        "401": { description: 操作者权限已变更，请重新登录 }
+        "403": { description: 目标为超级管理员或本人 }
+        "404": { description: 账号不存在或 folders 含不存在的文件夹路径 }
+        "422": { description: folders 非法（重复项/全公司混选/路径未绑定任何部门） }
+  /api/v1/admin/users:
+    post:
+      tags: [admin]
+      summary: 创建账号（folder_paths 支持子层级）
+      description: folder_paths 元素语义与 PUT folders 相同（任意层级或 '*'）；同时写入 user_folder_perm 与 department_admin（翻译层）。department_id 兼容字段不变（单部门直授，不写 user_folder_perm）。
+      operationId: createUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [display_name, email, password]
+              properties:
+                display_name: { type: string, minLength: 1, maxLength: 80 }
+                email: { type: string, format: email, maxLength: 160 }
+                password: { type: string, minLength: 8, maxLength: 128 }
+                phone: { type: string, maxLength: 32 }
+                office: { type: string, maxLength: 80 }
+                avatar_base64: { type: [string, "null"] }
+                folder_paths:
+                  type: array
+                  items: { type: string }
+                  maxItems: 200
+                  description: 任意层级文件夹路径；'*' 为全公司；缺省未分配
+                department_id:
+                  type: [integer, "null"]
+                  description: 兼容旧客户端的单部门直授（不产生 user_folder_perm 行）
+      responses:
+        "200":
+          description: 创建成功；folders 为授权路径视图
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user_id: { type: integer }
+                  folders:
+                    type: array
+                    items: { type: string }
+  /api/v1/admin/organization:
+    get:
+      tags: [admin]
+      summary: 组织与账号目录（folders 语义更新）
+      description: |
+        users 行 folders 字段直读 user_folder_perm（完整授权路径，'*'=全公司，空数组=未分配）；
+        仅遗留 department_admin 授权（无任何路径行）时回退为部门对应顶层文件夹映射。departments 字段保留。
+      operationId: getOrganization
+      responses:
+        "200":
+          description: 目录数据
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  users:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: integer }
+                        folders:
+                          type: array
+                          items: { type: string }
+                        departments:
+                          type: array
+                          items: { type: integer }
+                  departments:
+                    type: array
+                    items: { type: object }
+                  companies:
+                    type: array
+                    items: { type: object }
+  /api/v1/jobs:
+    get:
+      tags: [jobs]
+      summary: 岗位列表（前缀可见性语义）
+      description: |
+        非超管且会话含 folder_prefixes（非空且不含 '*'）时，岗位可见 = 绑定文件夹路径命中任一前缀（相等或前缀/）；
+        未绑定任何文件夹的岗位按 effective departments 回退；有本人申请的岗位保持可见（scope OR c.application_count>0 不变）。
+        无 folder_prefixes 用户与 '*' 用户行为不变（部门规则 / 全量）。
+      operationId: listJobs
+      responses:
+        "200":
+          description: 岗位列表（items/scope/departments/companies/recruiters 结构不变）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { type: object }
+                  scope: { type: string }
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: session
+  schemas:
+    FolderGrant:
+      type: string
+      description: 任意层级文件夹 path（ftp_catalog_folder present 行）；'*' 为全公司
+      example: 百货事业部/电商组
+    FolderGrantUpdate:
+      type: object
+      required: [folders]
+      properties:
+        folders:
+          type: array
+          items:
+            $ref: '#/components/schemas/FolderGrant'
+          maxItems: 200
+    FolderGrantResult:
+      type: object
+      properties:
+        ok:
+          type: boolean
+          const: true
+        folders:
+          type: array
+          items:
+            $ref: '#/components/schemas/FolderGrant'
+          description: 生效授权路径视图；'*' 表示全公司
+    ErrorMessage:
+      type: object
+      properties:
+        detail:
+          oneOf:
+            - type: string
+            - type: object
+security:
+  - sessionCookie: []

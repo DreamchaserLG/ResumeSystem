@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>用户管理 · 子文件夹权限原型 — core-02</title>
+<style>
+:root{--line:#dce7e7;--ink:#1e4750;--muted:#647588;--accent:#087c70;--accent-dark:#116858;--accent-soft:#e8f5f1;--warn-bg:#fbf5e6;--warn-ink:#795516;--font:"Times New Roman","Noto Serif SC","Source Han Serif SC","STSong",serif}
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:var(--font);background:#f4f8f8;color:var(--ink);font-size:14px;line-height:1.55;padding:22px}
+.page{max-width:1060px;margin:0 auto;display:grid;gap:14px}
+h1{font-size:21px}.sub{color:var(--muted);font-size:12.5px}
+.icon{width:15px;height:15px;vertical-align:-2.5px;fill:currentColor}
+.tag{display:inline-block;padding:3px 9px;border:1px solid #dce7e7;border-radius:6px;background:#f5f9f9;color:#48636b;font-size:11.5px;margin:2px 3px 2px 0;white-space:nowrap}
+.tag.all{border-color:#c9e3dc;background:var(--accent-soft);color:var(--accent-dark);font-weight:600}
+.tag.sub{background:#f0f7fb;border-color:#cfe3ee;color:#2b5f7e}
+.status{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:20px;background:#eaf6ed;color:#17624b;font-size:11.5px}
+.card{background:#fff;border:1px solid var(--line);border-radius:15px;overflow:hidden;box-shadow:0 2px 8px rgba(17,48,55,.06)}
+.card-head{display:flex;justify-content:space-between;align-items:center;padding:20px 23px 14px;border-bottom:1px solid var(--line)}
+.card-head h2{font-size:18px}.card-head p{font-size:12px;color:var(--muted)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{background:#f8fafb;color:#657b83;font-size:11.5px;text-align:left;padding:10px 14px}
+td{padding:11px 14px;border-top:1px solid var(--line)}
+tr:hover td{background:#f0f8f6}
+.perm-cell{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.icon-btn{display:inline-grid;place-items:center;width:28px;height:28px;border-radius:8px;border:1px solid #d5e6e3;background:#fff;color:var(--accent-dark);cursor:pointer}
+.icon-btn:hover{background:#eaf7f3}
+/* 编辑弹层 */
+.pop{max-width:340px;margin:14px auto;display:none;border:1px solid var(--line);border-radius:13px;box-shadow:0 14px 38px rgba(17,48,55,.2);padding:14px;background:#fff}
+.pop.open{display:block}
+.pop h3{font-size:13.5px}.pop .who{font-size:11.5px;color:var(--muted);margin-bottom:10px;display:block}
+.group{border:1px solid var(--line);border-radius:10px;margin-bottom:8px;overflow:hidden}
+.group-label{display:flex;gap:8px;align-items:center;padding:8px 10px;background:#f5f9f9;font-weight:650;font-size:12.5px;cursor:pointer}
+.group-label input{width:14px;height:14px;accent-color:var(--accent)}
+.group-label .folder-ico{color:var(--accent-dark)}
+.child{display:flex;gap:8px;align-items:center;padding:6px 10px 6px 30px;font-size:12.5px;cursor:pointer;border-top:1px dashed var(--line)}
+.child:hover{background:#f2f8f7}
+.child input{width:14px;height:14px;accent-color:var(--accent)}
+.child .elbow{color:#9cb5b3;font-family:monospace}
+.all-opt{display:flex;gap:8px;align-items:center;padding:9px 11px;border:1px solid #eadfbe;background:var(--warn-bg);border-radius:10px;margin-bottom:9px;font-weight:600;font-size:12.5px;cursor:pointer}
+.all-opt input{width:14px;height:14px;accent-color:var(--accent)}
+.hint{font-size:11px;color:#8a9b9f;margin-top:9px;line-height:1.5}
+.foot{display:flex;justify-content:flex-end;gap:8px;margin-top:11px;padding-top:11px;border-top:1px solid #e6eeee}
+.btn{display:inline-flex;align-items:center;gap:6px;border:none;border-radius:9px;padding:8px 14px;font:inherit;font-size:13px;cursor:pointer}
+.btn.primary{background:var(--accent);color:#fff}.btn.ghost{background:#fff;border:1px solid #d5e6e3;color:var(--accent-dark)}
+.note{font-size:12px;color:var(--muted);display:grid;gap:4px;background:#fff;border:1px dashed var(--line);border-radius:11px;padding:12px 14px}
+.note b{color:var(--ink)}
+</style>
+</head>
+<body>
+<div class="page">
+  <div style="display:flex;justify-content:space-between;align-items:flex-end">
+    <div><h1>用户管理</h1><div class="sub">新百公司 / 账号与文件夹权限（子文件夹粒度）</div></div>
+    <span class="tag all" style="font-size:11px">原型 core-02 · 选择器层级化</span>
+  </div>
+
+  <section class="card">
+    <div class="card-head"><div><h2>账号列表</h2><p>授权列显示完整路径标签；铅笔进入层级选择器。</p></div></div>
+    <table>
+      <thead><tr><th>账号</th><th style="width:340px">文件夹权限</th><th>状态</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><strong>陈超</strong><small style="display:block;color:var(--muted);font-size:11.5px">chao@company.com</small></td>
+          <td><span class="tag all">全公司</span></td>
+          <td><span class="status">已启用</span></td>
+        </tr>
+        <tr>
+          <td><strong>林晓岚</strong><small style="display:block;color:var(--muted);font-size:11.5px">xiaolan@company.com</small></td>
+          <td class="perm-cell">
+            <span class="tag">百货事业部</span>
+            <span class="tag sub">百货事业部 / 电商组</span>
+            <button class="icon-btn" onclick="document.getElementById('pop').classList.toggle('open')" title="修改文件夹权限"><svg class="icon" viewBox="0 0 512 512"><path d="M362.7 19.3L314.3 67.7 444.3 197.7l48.4-48.4c25-25 25-65.5 0-90.5l-39.4-39.4c-25-25-65.5-25-90.5 0zm-70 70L67.7 314.3c-6.2 6.2-10.9 13.8-13.7 22.2L20.2 438.2c-2.7 8.1-2.1 16.9 1.8 24.6s10.7 13.3 18.7 16l24 8 8 24c2.7 8 8.3 14.7 16 18.7s16.5 4.5 24.6 1.8l101.7-33.9c8.4-2.8 16-7.4 22.2-13.7L462.7 219.3 292.7 49.3z"/></svg></button>
+          </td>
+          <td><span class="status">已启用</span></td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <!-- 层级选择器：全公司 + 顶层分组含子文件夹 -->
+  <div class="pop open" id="pop">
+    <h3>修改文件夹权限</h3><span class="who">林晓岚 · xiaolan@company.com</span>
+    <label class="all-opt"><input type="checkbox">全公司（全部文件夹）</label>
+    <div class="group">
+      <label class="group-label"><input type="checkbox" checked><svg class="icon folder-ico" viewBox="0 0 512 512"><path d="M64 480L64 96c0-35.3 28.7-64 64-64l96 0c35.3 0 64 28.7 64 64l0 384-64 0 0-96-96 0 0 96-64 0zm64-288l64 0 0-64-64 0 0 64z"/></svg>百货事业部（顶层，含全部子文件夹）</label>
+      <label class="child"><span class="elbow">└</span><input type="checkbox" checked>电商组 <small style="color:#9aa9b0">百货事业部/电商组</small></label>
+      <label class="child"><span class="elbow">└</span><input type="checkbox">卖场运营组 <small style="color:#9aa9b0">百货事业部/卖场运营组</small></label>
+    </div>
+    <div class="group">
+      <label class="group-label"><input type="checkbox"><svg class="icon folder-ico" viewBox="0 0 512 512"><path d="M64 480L64 96c0-35.3 28.7-64 64-64l96 0c35.3 0 64 28.7 64 64l0 384-64 0 0-96-96 0 0 96-64 0zm64-288l64 0 0-64-64 0 0 64z"/></svg>技术部招聘（顶层，无子文件夹）</label>
+    </div>
+    <p class="hint">勾选顶层 = 授予其全部子树；仅勾选子文件夹 = 只授该子树（同部门兄弟子文件夹在岗位页不可见）。保存后该账号当前会话立即失效。</p>
+    <div class="foot"><button class="btn ghost">取消</button><button class="btn primary">保存</button></div>
+  </div>
+
+  <section class="note">
+    <b>交互与边界</b>
+    <span>· 勾选「全公司」清空其他选择；勾选任意具体文件夹自动取消「全公司」。</span>
+    <span>· 顶层与子文件夹可同时勾选（并集语义，子项冗余时保存端去重）。</span>
+    <span>· 无子文件夹的顶层只显示组头；FTP 未接入时选择器仅剩「全公司」。</span>
+    <span>· 保存失败显示接口原话（如 404 文件夹不存在 / 422 未绑定部门）。</span>
+  </section>
+</div>
+</body>
+</html>

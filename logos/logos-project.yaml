@@ -6,7 +6,7 @@ tech_stack:
   language: Python 3 / TypeScript
   backend: FastAPI 0.121 + SQLAlchemy 2.0 + Celery 5.6
   frontend: Vue 3 + Vite + Naive UI / Element Plus
-  database: PostgreSQL (psycopg 3)
+  database: PostgreSQL
   cache: Redis 6.4
   hosting: Docker Compose
   tests: pytest 8.4
@@ -34,6 +34,12 @@ resource_index:
     desc: user-folder-permissions 创建的 test 基线
   - path: logos/resources/test/core-S02-test-cases.md
     desc: fix-legacy-test-contracts 创建的 test 基线
+  - path: logos/resources/api/core-subfolder-permissions.yaml
+    desc: subfolder-folder-permissions 创建的 api 基线
+  - path: logos/resources/database/core-subfolder-permissions.sql
+    desc: subfolder-folder-permissions 创建的 database 基线
+  - path: logos/resources/test/core-S03-test-cases.md
+    desc: subfolder-folder-permissions 创建的 test 基线
 conventions:
   - 遵循 OpenLogos 三层推进模型（Why → What → How）
   - 每次变更必须先创建 logos/changes/ 变更提案

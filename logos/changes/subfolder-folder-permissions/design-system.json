@@ -1,0 +1,162 @@
+{
+  "project": "resume-system",
+  "source": "ui-ux-pro-max",
+  "query": "admin dashboard SaaS HR enterprise clean minimal teal",
+  "tokens": {
+    "product": {
+      "domain": "product",
+      "query": "admin dashboard SaaS HR enterprise clean minimal teal",
+      "file": "products.csv",
+      "count": 1,
+      "results": [
+        {
+          "Product Type": "Analytics Dashboard",
+          "Keywords": "admin, analytics, dashboard, data, panel",
+          "Primary Style Recommendation": "Data-Dense + Heat Map & Heatmap",
+          "Secondary Styles": "Minimalism, Dark Mode (OLED)",
+          "Landing Page Pattern": "N/A - Analytics focused",
+          "Dashboard Style (if applicable)": "Drill-Down Analytics + Comparative",
+          "Color Palette Focus": "Cool→Hot gradients + neutral grey"
+        }
+      ]
+    },
+    "style": {
+      "domain": "style",
+      "query": "admin dashboard SaaS HR enterprise clean minimal teal",
+      "file": "styles.csv",
+      "count": 3,
+      "results": [
+        {
+          "Style Category": "Data-Dense Dashboard",
+          "Type": "BI/Analytics",
+          "Keywords": "Multiple charts/widgets, data tables, KPI cards, minimal padding, grid layout, space-efficient, maximum data visibility",
+          "Primary Colors": "Neutral primary (light grey/white #F5F5F5), data colors (blue/green/red), dark text #333333",
+          "Effects & Animation": "Hover tooltips, chart zoom on click, row highlighting on hover, smooth filter animations, data loading spinners",
+          "Best For": "Business intelligence dashboards, financial analytics, enterprise reporting, operational dashboards, data warehousing",
+          "Performance": "⚡ Excellent",
+          "Accessibility": "✓ WCAG AA",
+          "Framework Compatibility": "Recharts 9/10, Chart.js 9/10, D3.js 10/10",
+          "Complexity": "Medium",
+          "AI Prompt Keywords": "Design a data-dense dashboard. Use: multiple chart widgets, KPI cards row, data tables with sorting, minimal padding (8-12px), efficient grid layout, filter sidebar, dense but readable typography, maximum information density.",
+          "CSS/Technical Keywords": "display: grid, grid-template-columns: repeat(12, 1fr), gap: 8px, padding: 12px, font-size: 12-14px, overflow: auto for tables, compact card design, sticky headers",
+          "Implementation Checklist": "☐ Grid layout 12 columns, ☐ KPI cards responsive, ☐ Tables sortable, ☐ Filters functional, ☐ Loading states for data, ☐ Export functionality",
+          "Design System Variables": "--grid-gap: 8px, --card-padding: 12px, --font-size-small: 12px, --table-row-height: 36px, --sidebar-width: 240px, --header-height: 56px"
+        },
+        {
+          "Style Category": "Minimal & Direct",
+          "Type": "Landing Page",
+          "Keywords": "Minimal text, white space heavy, single column layout, direct messaging, clean typography, visual-centric, fast-loading",
+          "Primary Colors": "Monochromatic primary, white background, single accent color for CTA, black/dark grey text",
+          "Effects & Animation": "Very subtle hover effects, minimal animations, fast page load (no heavy animations), smooth scroll",
+          "Best For": "Simple service landing pages, indie products, consulting services, micro SaaS, freelancer portfolios",
+          "Performance": "⚡ Excellent",
+          "Accessibility": "✓ WCAG AAA",
+          "Framework Compatibility": "Tailwind 10/10, Bootstrap 9/10",
+          "Complexity": "Medium",
+          "AI Prompt Keywords": "Design a minimal direct landing page. Use: single column layout, maximum white space, essential content only, one CTA, clean typography, no decorative elements, fast loading, direct messaging.",
+          "CSS/Technical Keywords": "max-width: 680px, margin: 0 auto, padding: 4rem 2rem, font-size: 18-20px, line-height: 1.6, minimal animations, no box-shadow, clean borders only",
+          "Implementation Checklist": "☐ Single column centered, ☐ White space generous, ☐ One primary CTA only, ☐ No decorative images, ☐ Page weight < 500KB, ☐ Load time < 2s",
+          "Design System Variables": "--content-max-width: 680px, --spacing-large: 4rem, --font-size-body: 18px, --line-height: 1.6, --color-text: #1a1a1a, --color-bg: #ffffff"
+        },
+        {
+          "Style Category": "Executive Dashboard",
+          "Type": "BI/Analytics",
+          "Keywords": "High-level KPIs, large key metrics, minimal detail, summary view, trend indicators, at-a-glance insights, executive summary",
+          "Primary Colors": "Brand colors, professional palette (blue/grey/white), accent for KPIs, red for alerts/concerns",
+          "Effects & Animation": "KPI value animations (count-up), trend arrow direction animations, metric card hover lift, alert pulse effect",
+          "Best For": "C-suite dashboards, business summary reports, decision-maker dashboards, strategic planning views",
+          "Performance": "⚡ Excellent",
+          "Accessibility": "✓ WCAG AA",
+          "Framework Compatibility": "Recharts 9/10, Chart.js 9/10, D3.js 10/10",
+          "Complexity": "Medium",
+          "AI Prompt Keywords": "Design an executive dashboard. Use: large KPI cards (4-6 max), trend sparklines, high-level summary only, clean layout with white space, traffic light indicators (red/yellow/green), at-a-glance insights, minimal detail.",
+          "CSS/Technical Keywords": "display: flex for KPI row, large font-size (24-48px) for metrics, sparkline SVG inline, status indicators (border-left color), card shadows for hierarchy, responsive breakpoints",
+          "Implementation Checklist": "☐ KPIs 4-6 maximum, ☐ Trends visible, ☐ Status colors clear, ☐ One-page view, ☐ Mobile simplified, ☐ Print-friendly layout",
+          "Design System Variables": "--kpi-font-size: 48px, --sparkline-height: 32px, --status-green: #22C55E, --status-yellow: #F59E0B, --status-red: #EF4444, --card-min-width: 280px"
+        }
+      ]
+    },
+    "color": {
+      "domain": "color",
+      "query": "admin dashboard SaaS HR enterprise clean minimal teal",
+      "file": "colors.csv",
+      "count": 2,
+      "results": [
+        {
+          "Product Type": "Cleaning Service",
+          "Primary (Hex)": "#0891B2",
+          "Secondary (Hex)": "#22D3EE",
+          "CTA (Hex)": "#22C55E",
+          "Background (Hex)": "#ECFEFF",
+          "Text (Hex)": "#164E63",
+          "Notes": "Fresh cyan + clean green"
+        },
+        {
+          "Product Type": "Architecture / Interior",
+          "Primary (Hex)": "#171717",
+          "Secondary (Hex)": "#404040",
+          "CTA (Hex)": "#D4AF37",
+          "Background (Hex)": "#FFFFFF",
+          "Text (Hex)": "#171717",
+          "Notes": "Minimal black + accent gold"
+        }
+      ]
+    },
+    "landing": {
+      "domain": "landing",
+      "query": "admin dashboard SaaS HR enterprise clean minimal teal",
+      "file": "landing.csv",
+      "count": 2,
+      "results": [
+        {
+          "Pattern Name": "Minimal Single Column",
+          "Keywords": "minimal, simple, direct, single-column, clean",
+          "Section Order": "1. Hero headline, 2. Short description, 3. Benefit bullets (3 max), 4. CTA, 5. Footer",
+          "Primary CTA Placement": "Center, large CTA button",
+          "Color Strategy": "Minimalist: Brand + white #FFFFFF + accent. Buttons: High contrast 7:1+. Text: Black/Dark grey",
+          "Conversion Optimization": "Single CTA focus. Large typography. Lots of whitespace. No nav clutter. Mobile-first."
+        },
+        {
+          "Pattern Name": "Enterprise Gateway",
+          "Keywords": "enterprise, corporate, gateway, solutions, portal",
+          "Section Order": "1. Hero (Video/Mission), 2. Solutions by Industry, 3. Solutions by Role, 4. Client Logos, 5. Contact Sales",
+          "Primary CTA Placement": "Contact Sales (Primary) + Login (Secondary)",
+          "Color Strategy": "Corporate: Navy/Grey. High integrity. Conservative accents.",
+          "Conversion Optimization": " logo carousel,  tab switching for industries, Path selection (I am a...). Mega menu navigation. Trust signals prominent."
+        }
+      ]
+    },
+    "typography": {
+      "domain": "typography",
+      "query": "admin dashboard SaaS HR enterprise clean minimal teal",
+      "file": "typography.csv",
+      "count": 2,
+      "results": [
+        {
+          "Font Pairing Name": "Minimal Swiss",
+          "Category": "Sans + Sans",
+          "Heading Font": "Inter",
+          "Body Font": "Inter",
+          "Mood/Style Keywords": "minimal, clean, swiss, functional, neutral, professional",
+          "Best For": "Dashboards, admin panels, documentation, enterprise apps, design systems",
+          "Google Fonts URL": "https://fonts.google.com/share?selection.family=Inter:wght@300;400;500;600;700",
+          "CSS Import": "@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');",
+          "Tailwind Config": "fontFamily: { sans: ['Inter', 'sans-serif'] }",
+          "Notes": "Single font family with weight variations. Ultimate simplicity."
+        },
+        {
+          "Font Pairing Name": "Dashboard Data",
+          "Category": "Mono + Sans",
+          "Heading Font": "Fira Code",
+          "Body Font": "Fira Sans",
+          "Mood/Style Keywords": "dashboard, data, analytics, code, technical, precise",
+          "Best For": "Dashboards, analytics, data visualization, admin panels",
+          "Google Fonts URL": "https://fonts.google.com/share?selection.family=Fira+Code:wght@400;500;600;700|Fira+Sans:wght@300;400;500;600;700",
+          "CSS Import": "@import url('https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600;700&family=Fira+Sans:wght@300;400;500;600;700&display=swap');",
+          "Tailwind Config": "fontFamily: { mono: ['Fira Code', 'monospace'], sans: ['Fira Sans', 'sans-serif'] }",
+          "Notes": "Fira family cohesion. Code for data, Sans for labels."
+        }
+      ]
+    }
+  }
+}

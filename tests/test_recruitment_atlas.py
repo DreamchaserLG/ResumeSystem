@@ -1,3 +1,5 @@
+from uuid import uuid4
+
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
@@ -8,7 +10,7 @@ from test_v1_workflow import docx_bytes, login
 from worker.tasks.parse import process_resume
 
 
-def test_atlas_scoped_filters_and_gender(monkeypatch):
+def test_ST_S02_04_atlas_scoped_filters_and_gender(monkeypatch):
     monkeypatch.setattr(uploads, "schedule_parse", lambda version: process_resume.run(version))
     atlas = "/api/v1/statistics/atlas"
     with TestClient(app) as client:
@@ -22,7 +24,12 @@ def test_atlas_scoped_filters_and_gender(monkeypatch):
                 WHERE p.field_key='profile.gender' AND p.purpose='preview'
             """)).scalar_one_or_none()
         assert client.post("/api/v1/admin/field-policies",headers=admin,json={**field,"allowed":True}).status_code == 200
-        job = client.post("/api/v1/hr/jobs",headers=hr,json={"title":"地图测试","department_id":1}).json()["id"]
+        # FTP 启用期间岗位经 SQL 直插创建（建岗门见 hr.py write_job）
+        tag = uuid4().hex[:8]
+        with owner_engine.begin() as db:
+            job = db.execute(text(
+                "INSERT INTO job(title,department_id,status) VALUES(:t,1,'open') RETURNING id"),
+                {"t": f"地图测试-{tag}"}).scalar_one()
         apps = []
         try:
             for name,gender,school,degree,major in (

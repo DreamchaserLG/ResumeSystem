@@ -12,7 +12,7 @@ from test_v1_workflow import docx_bytes, login
 from worker.tasks.parse import process_resume
 
 
-def test_statistics_plans_events_and_scope(monkeypatch):
+def test_ST_S02_05_statistics_plans_events_and_scope(monkeypatch):
     monkeypatch.setattr(uploads, "schedule_parse", lambda version: process_resume.run(version))
     with TestClient(app) as client:
         hr = login(client, "hr.tech@company.internal", "hr123456")
@@ -23,12 +23,17 @@ def test_statistics_plans_events_and_scope(monkeypatch):
         apps = []
         try:
             for label,plan in (("满额",1),("缺口",4),("未配置",None)):
-                resp = client.post("/api/v1/hr/jobs", headers=hr, json={
+                # FTP 启用期间岗位经 SQL 直插创建，计划字段直插、轮次经 PUT 更新通道配置
+                with owner_engine.begin() as connection:
+                    job_id = connection.execute(text("""
+                        INSERT INTO job(title,department_id,status,planned_headcount,target_date)
+                        VALUES(:title,1,'open',:plan,DATE '2020-01-01') RETURNING id
+                    """), {"title":"统计测试"+label, "plan":plan}).scalar_one()
+                assert client.put(f"/api/v1/hr/jobs/{job_id}", headers=hr, json={
                     **template,"title":"统计测试"+label,"planned_headcount":plan,
                     "target_date":"2020-01-01",
-                })
-                assert resp.status_code == 201, resp.text
-                jobs.append(resp.json()["id"])
+                }).status_code == 200, label
+                jobs.append(job_id)
             full, gap, unset = jobs
             data = docx_bytes(["基本信息","姓名：统计测试","教育经历","学校：清华大学","学历：硕士"])
             for job in (full,full,gap):

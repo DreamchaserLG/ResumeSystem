@@ -9,22 +9,28 @@ from test_v1_workflow import docx_bytes, login
 from worker.tasks.parse import process_resume
 
 
-def test_job_rounds_and_same_department_transfer(monkeypatch):
+def test_ST_S02_01_job_rounds_and_same_department_transfer(monkeypatch):
     monkeypatch.setattr(uploads, "schedule_parse", lambda version: process_resume.run(version))
     with TestClient(app) as client:
         hr = login(client, "hr.tech@company.internal", "hr123456")
         outside = login(client, "hr.market@company.internal", "dev123456")
         admin = login(client, "admin@company.internal", "admin123")
         settings = {"title":"招聘流程测试岗位","department_id":1,"rounds":[{"name":"技术面"},{"name":"终面"}]}
-        result = client.post("/api/v1/hr/jobs", headers=hr, json=settings)
-        assert result.status_code == 201, result.text
-        source = result.json()["id"]
-        target = client.post("/api/v1/hr/jobs", headers=hr, json={
-            **settings,"title":"调剂测试岗位","rounds":[{"name":"业务面"}],
-        }).json()["id"]
-        assert client.post("/api/v1/hr/jobs", headers=hr, json={
-            **settings,"rounds":[{"name":"待审核"}],
+        # FTP 启用期间岗位经 SQL 直插创建（与 test_rls 相同模式），轮次经 PUT 更新通道配置
+        with owner_engine.begin() as cn:
+            source = cn.execute(text(
+                "INSERT INTO job(title,department_id,status) VALUES('招聘流程测试岗位',1,'open') RETURNING id")).scalar_one()
+            target = cn.execute(text(
+                "INSERT INTO job(title,department_id,status) VALUES('调剂测试岗位',1,'open') RETURNING id")).scalar_one()
+            scratch = cn.execute(text(
+                "INSERT INTO job(title,department_id,status) VALUES('轮次校验岗位',1,'open') RETURNING id")).scalar_one()
+        assert client.put(f"/api/v1/hr/jobs/{scratch}",headers=hr,json={
+            **settings,"title":"轮次校验岗位","rounds":[{"name":"待审核"}],
         }).status_code == 422
+        assert client.put(f"/api/v1/hr/jobs/{source}",headers=hr,json=settings).status_code == 200
+        assert client.put(f"/api/v1/hr/jobs/{target}",headers=hr,json={
+            **settings,"title":"调剂测试岗位","rounds":[{"name":"业务面"}],
+        }).status_code == 200
 
         def jobs(headers):
             return {job["id"]:job for job in client.get("/api/v1/jobs", headers=headers).json()["items"]}

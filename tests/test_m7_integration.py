@@ -48,6 +48,7 @@ def seed(dsn):
         cn.execute("""INSERT INTO field_usage_policy(field_key, purpose, allowed, policy_version)
                       VALUES ('x_.test_community','export',true,1),('contact.email','export',true,1),
                              ('work.description','export',true,1) ON CONFLICT DO NOTHING""")
+        created["policy_version"] = cn.execute("SELECT policy_version FROM search_state").fetchone()[0]
         cn.execute("""INSERT INTO resume_record(version_id,record_no,kind)
                       VALUES (%s,1,'work'),(%s,2,'profile'),(%s,3,'education'),(%s,4,'extension'),(%s,5,'contact')""",
                    (current,) * 5)
@@ -90,13 +91,13 @@ def api():
     return TestClient(app)
 
 
-def test_auth_pagination_and_approved_filters(api, seed):
+def test_ST_S02_07_auth_pagination_and_approved_filters(api, seed):
     assert api.get("/api/v1/applications").status_code == 401
     assert api.get("/api/v1/applications", headers={"Authorization": "Bearer wrong"}).status_code == 401
     headers = seed["headers"]
     response = api.get("/api/v1/applications", headers=headers, params={"limit": 1})
     assert response.status_code == 200, response.text
-    assert response.headers["X-Policy-Version"] == "1"
+    assert response.headers["X-Policy-Version"] == str(seed["policy_version"])
     page = response.json()
     assert [row["application_id"] for row in page["items"]] == [seed["a"]]
     following = api.get("/api/v1/applications", headers=headers, params={"limit": 1, "cursor": page["next_cursor"]})
@@ -200,15 +201,23 @@ def test_redis_quota_uses_both_windows_and_reports_rate_limit(api, seed, dsn, mo
                           (str(seed["client"]),)).fetchone()
 
 
-def test_field_policy_tightening_after_assembly(api, seed, dsn, monkeypatch):
+def test_ST_S02_08_field_policy_tightening_after_assembly(api, seed, dsn, monkeypatch):
     base = f"/api/v1/applications/{seed['a']}"
     original = integrations.export_detail
+    with psycopg.connect(dsn) as cn:
+        version = seed["policy_version"]
+        prior = cn.execute("""SELECT allowed FROM field_usage_policy WHERE field_key='work.company'
+                              AND purpose='export' AND policy_version=%s""", (version,)).fetchone()
+        cn.execute("""INSERT INTO field_usage_policy(field_key,purpose,allowed,policy_version)
+                      VALUES ('work.company','export',true,%s) ON CONFLICT DO NOTHING""", (version,))
+        cn.execute("""UPDATE field_usage_policy SET allowed=true WHERE field_key='work.company'
+                      AND purpose='export' AND policy_version=%s""", (version,))
 
     def read_then_tighten(*args):
         result = original(*args)
         with psycopg.connect(dsn) as cn:
             cn.execute("""UPDATE field_usage_policy SET allowed=false WHERE field_key='work.company'
-                          AND purpose='export' AND policy_version=1""")
+                          AND purpose='export' AND policy_version=%s""", (version,))
         return result
 
     monkeypatch.setattr(integrations, "export_detail", read_then_tighten)
@@ -221,8 +230,12 @@ def test_field_policy_tightening_after_assembly(api, seed, dsn, monkeypatch):
         assert api.get(f"{base}/evidence/1", headers=seed["headers"], params={"version_id": seed["v2"]}).status_code == 404
     finally:
         with psycopg.connect(dsn) as cn:
-            cn.execute("""UPDATE field_usage_policy SET allowed=true WHERE field_key='work.company'
-                          AND purpose='export' AND policy_version=1""")
+            if prior is None:
+                cn.execute("""DELETE FROM field_usage_policy WHERE field_key='work.company'
+                              AND purpose='export' AND policy_version=%s""", (version,))
+            else:
+                cn.execute("""UPDATE field_usage_policy SET allowed=%s WHERE field_key='work.company'
+                              AND purpose='export' AND policy_version=%s""", (prior[0], version))
 
 
 def test_key_rotation_and_revoke(api, seed, dsn):

@@ -2,9 +2,16 @@ project:
   name: resume-system
   description: ""
   methodology: OpenLogos
-tech_stack: {}
+tech_stack:
+  language: Python 3 / TypeScript
+  backend: FastAPI 0.121 + SQLAlchemy 2.0 + Celery 5.6
+  frontend: Vue 3 + Vite + Naive UI / Element Plus
+  database: PostgreSQL (psycopg 3)
+  cache: Redis 6.4
+  hosting: Docker Compose
+  tests: pytest 8.4
 scenario_counter:
-  next_id: 1
+  next_id: 3
 modules:
   - id: core
     name: 核心功能
@@ -25,6 +32,8 @@ resource_index:
     desc: user-folder-permissions 创建的 api 基线
   - path: logos/resources/test/core-S01-test-cases.md
     desc: user-folder-permissions 创建的 test 基线
+  - path: logos/resources/test/core-S02-test-cases.md
+    desc: fix-legacy-test-contracts 创建的 test 基线
 conventions:
   - 遵循 OpenLogos 三层推进模型（Why → What → How）
   - 每次变更必须先创建 logos/changes/ 变更提案

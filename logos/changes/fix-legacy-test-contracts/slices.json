@@ -1,0 +1,11 @@
+{
+  "slices": [
+    {
+      "slice_id": "slice-1-legacy-test-alignment",
+      "task_text": "单切片：修复 9 个既有测试失败的契约漂移——test_recruitment/test_recruiting_workspace×2/test_recruitment_atlas/test_recruitment_statistics/test_workspace_scores 岗位夹具改 SQL 直插（uuid 唯一命名+finally 清理）并更名 test_ST_S02_*；test_job_import 直建断言改 409 FTP 门契约+SQL 直插继续草稿比对并更名 test_UT_S02_*；test_m7_integration 两用例 policy_version 动态化（断言与收紧 UPDATE 均读 search_state 当前版本）并更名 test_ST_S02_*；logos.config.json verify.pre_run_command 升级全量 pytest tests -q；logos-project.yaml scenario_counter.next_id 推进。删后续自检：六维评分 6 分（7 文件相关、单一路径修复、9 用例）<8 非大任务，单切片即自闭环。（覆盖 UT-S02-01、ST-S02-01..08）",
+      "owned_test_ids": ["UT-S02-01", "ST-S02-01", "ST-S02-02", "ST-S02-03", "ST-S02-04", "ST-S02-05", "ST-S02-06", "ST-S02-07", "ST-S02-08"],
+      "runner_selectors": ["UT-S02-01", "ST-S02-01", "ST-S02-02", "ST-S02-03", "ST-S02-04", "ST-S02-05", "ST-S02-06", "ST-S02-07", "ST-S02-08"],
+      "spec_targets": ["logos/resources/test/core-S02-test-cases.md"]
+    }
+  ]
+}

@@ -12,7 +12,7 @@ from app.main import app
 from test_v1_workflow import login
 
 
-def test_departments_and_job_draft(monkeypatch):
+def test_UT_S02_01_departments_and_job_draft(monkeypatch):
     monkeypatch.setattr(job_imports.parse_job_file, "delay", job_imports.parse_job_file.run)
     tag = uuid4().hex[:10]
     email, password = f"jobs-{tag}@company.internal", "integration-1234!"
@@ -66,11 +66,19 @@ def test_departments_and_job_draft(monkeypatch):
             payload = {"title": draft["title"], "jd": draft["jd"], "planned_headcount": draft["planned_headcount"],
                        "department_id": 1, "status": "paused",
                        **{key:draft[key] for key in ("requirements","required_skills","experience_tags","recruitment_start","recruitment_end")}}
-            assert client.post("/api/v1/hr/jobs", headers=hr, json={**payload,"recruitment_end":"2026-10-01"}).status_code==422
-            assert client.post("/api/v1/hr/jobs", headers=hr, json={**payload, "department_id": 2}).status_code == 404
-            saved = client.post("/api/v1/hr/jobs", headers=hr, json=payload)
-            assert saved.status_code == 201, saved.text
-            job_id = saved.json()["id"]
+            # FTP 启用期间禁止直接建岗（hr.py write_job 建岗门），字段校验不可达，一律 409
+            assert client.post("/api/v1/hr/jobs", headers=hr, json={**payload,"recruitment_end":"2026-10-01"}).status_code==409
+            assert client.post("/api/v1/hr/jobs", headers=hr, json={**payload, "department_id": 2}).status_code == 409
+            assert client.post("/api/v1/hr/jobs", headers=hr, json=payload).status_code == 409
+            with owner_engine.begin() as connection:
+                job_id = connection.execute(text("""
+                    INSERT INTO job(title,jd,department_id,status,planned_headcount,requirements,
+                                    required_skills,experience_tags,recruitment_start,recruitment_end)
+                    VALUES(:title,:jd,1,'paused',:head,:req,CAST(:skills AS text[]),CAST(:tags AS text[]),:start,:end)
+                    RETURNING id
+                """), {"title":draft["title"],"jd":draft["jd"],"head":draft["planned_headcount"],
+                       "req":draft["requirements"],"skills":draft["required_skills"],"tags":draft["experience_tags"],
+                       "start":draft["recruitment_start"],"end":draft["recruitment_end"]}).scalar_one()
             summary = client.get(f"/api/v1/jobs/{job_id}/candidates",headers=hr).json()
             assert summary["job"]["required_skills"] == ["Linux","SQL"] and summary["total"] == 0
             assert client.get(f"/api/v1/jobs/{job_id}/candidates",headers=other).status_code==404

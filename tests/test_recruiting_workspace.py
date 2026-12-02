@@ -16,7 +16,7 @@ from test_v1_workflow import docx_bytes, login
 from worker.tasks.parse import process_resume
 
 
-def test_workspace_resume_roundtrip_and_analysis(monkeypatch):
+def test_ST_S02_02_workspace_resume_roundtrip_and_analysis(monkeypatch):
     monkeypatch.setattr(uploads, "schedule_parse", lambda version: process_resume.run(version))
     monkeypatch.setattr(recruiting_analysis, "get_settings", lambda: SimpleNamespace(
         recruiting_llm_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
@@ -71,9 +71,9 @@ def test_workspace_resume_roundtrip_and_analysis(monkeypatch):
         else:
             content = json.dumps({"skills":["Python","unknown"]})
         if native:
-            # 原生协议流式：两帧思考 + 两帧正文，与非流式拼装同一份 content
-            frames = ['data:'+json.dumps({"output":{"choices":[{"message":{"content":"","reasoning_content":"internal","role":"assistant"},"finish_reason":"null"}]}},ensure_ascii=False),
-                      'data:'+json.dumps({"output":{"choices":[{"message":{"content":"","reasoning_content":"check","role":"assistant"},"finish_reason":"null"}]}},ensure_ascii=False)]
+            # 原生协议流式：两帧思考（中文+句末标点，reasoning_zh 按句切分直通，测试环境无本地英译中模型）+ 两帧正文
+            frames = ['data:'+json.dumps({"output":{"choices":[{"message":{"content":"","reasoning_content":"内部核对。","role":"assistant"},"finish_reason":"null"}]}},ensure_ascii=False),
+                      'data:'+json.dumps({"output":{"choices":[{"message":{"content":"","reasoning_content":"检查证据。","role":"assistant"},"finish_reason":"null"}]}},ensure_ascii=False)]
             half = max(len(content)//2,1)
             for part in (content[:half],content[half:]):
                 if part:
@@ -87,12 +87,12 @@ def test_workspace_resume_roundtrip_and_analysis(monkeypatch):
         hr = login(client,"hr.tech@company.internal","hr123456")
         other = login(client,"hr.market@company.internal","dev123456")
         admin = login(client,"admin@company.internal","admin123")
-        job_response = client.post("/api/v1/hr/jobs", headers=hr, json={
-            "title":"招聘工作台测试", "department_id":1,"jd":"需要 Python 和 PostgreSQL",
-            "recruitment_type":"campus","recruiter_name":"招聘同事","rounds":[],
-        })
-        assert job_response.status_code == 201,job_response.text
-        job_id = job_response.json()["id"]
+        # FTP 启用期间岗位经 SQL 直插创建（建岗门见 hr.py write_job）
+        with owner_engine.begin() as connection:
+            job_id = connection.execute(text("""
+                INSERT INTO job(title,department_id,jd,recruitment_type,recruiter_name,status)
+                VALUES('招聘工作台测试',1,'需要 Python 和 PostgreSQL','campus','招聘同事','open') RETURNING id
+            """)).scalar_one()
         app_ids = []
         try:
             for name,degree,salary,end in (("测试甲","本科","15-20K","2023.12"),("测试乙","硕士","30K","2025.12")):
@@ -161,7 +161,7 @@ def test_workspace_resume_roundtrip_and_analysis(monkeypatch):
             assert report.status_code==200,report.text
             frames=[json.loads(line) for line in report.text.splitlines()]
             assert frames[0]["model"] == "glm-5.3"
-            assert [frame["text"] for frame in frames if frame["event"]=="thinking"]==["internal","check"]
+            assert [frame["text"] for frame in frames if frame["event"]=="thinking"]==["内部核对。","检查证据。"]
             assert frames[0]["report"]["metrics"]["applications"]==2
             assert frames[-1]=={"event":"done","source":"llm"}
             matches=client.post("/api/v1/workspace/analysis",headers=hr,json={
@@ -179,17 +179,18 @@ def test_workspace_resume_roundtrip_and_analysis(monkeypatch):
                 connection.execute(text("DELETE FROM job WHERE id=:id"),{"id":job_id})
 
 
-def test_talent_workspace_restores_interview_timeline_and_lookup(monkeypatch):
+def test_ST_S02_03_talent_workspace_restores_interview_timeline_and_lookup(monkeypatch):
     monkeypatch.setattr(uploads, "schedule_parse", lambda version: process_resume.run(version))
     with TestClient(app) as client:
         admin = login(client, "admin@company.internal", "admin123")
         hr = login(client, "hr.tech@company.internal", "hr123456")
         other = login(client, "hr.market@company.internal", "dev123456")
-        created = client.post("/api/v1/hr/jobs", headers=admin, json={
-            "title": f"人才工作台验收-{uuid4().hex[:8]}", "department_id": 1, "jd": "负责技术支持", "rounds": [],
-        })
-        assert created.status_code == 201, created.text
-        job_id = created.json()["id"]
+        # FTP 启用期间岗位经 SQL 直插创建（建岗门见 hr.py write_job）
+        with owner_engine.begin() as connection:
+            job_id = connection.execute(text("""
+                INSERT INTO job(title,department_id,jd,status)
+                VALUES(:title,1,'负责技术支持','open') RETURNING id
+            """), {"title": f"人才工作台验收-{uuid4().hex[:8]}"}).scalar_one()
         application_id = None
         try:
             uploaded = client.post("/api/v1/applications", headers=hr, params={"job_id": job_id}, files={

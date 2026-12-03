@@ -232,6 +232,22 @@ def test_catalog_api_and_incremental_database(monkeypatch, tmp_path):
             source.downloads.clear()
             assert catalog.synchronize()["unchanged"] >= 2
             assert source.downloads == []
+            original = connection.execute(text("""
+                SELECT d.object_key FROM ftp_catalog_file f JOIN resume_version v ON v.id=f.version_id
+                JOIN resume_document d ON d.id=v.document_id WHERE f.path=:path
+            """), {"path": file_path}).scalar_one()
+            (tmp_path / original).write_bytes(b"local corruption")
+            verified = catalog.synchronize(verify_content=True)
+            assert verified["repaired"] == 1 and verified["unchanged"] == 1
+            assert source.downloads.count(file_path) == 2
+            restored = connection.execute(text("""
+                SELECT d.object_key FROM ftp_catalog_file f JOIN resume_version v ON v.id=f.version_id
+                JOIN resume_document d ON d.id=v.document_id WHERE f.path=:path
+            """), {"path": file_path}).scalar_one()
+            assert (tmp_path / restored).read_bytes() == b"%PDF-first"
+            source.folders[position]["合成简历.pdf"] = b"%PDF-other"
+            assert catalog.synchronize()["updated"] == 0
+            assert catalog.synchronize(verify_content=True)["updated"] == 1
             source.folders[position]["合成简历.pdf"] = b"%PDF-second"
             source.versions[file_path] = "20260822140100"
             source.fail_read = True

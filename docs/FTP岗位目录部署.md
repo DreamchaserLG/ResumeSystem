@@ -25,3 +25,20 @@ Windows 文件服务器保管目录和简历。CentOS 定时读取目录和文�
 4. 运行 `docker compose -f docker-compose.yml -f docker-compose.ftp.yml up -d --build` 启动服务。Nginx 对外提供网页并代理 API。最后从另一台局域网设备验证网页与登录。
 
 用户可在简历管理的单份或批量导入中选择关联到 FTP 的招聘中岗位。文件按所选岗位写入 Windows，随后由后台同步和解析。
+
+## 全量原件核对与版本重解析
+
+在 `/opt/resume-lan` 提交一次 FTP 全量核对。任务双读每份受支持的原件并校验 SHA-256。相同内容复用申请和已存原件，发现本地原件丢失或损坏时将正确的原件写到新位置并更新引用。原件在双读间变化时，保留已发布版本，等待下一次完整核对。命令返回后台任务编号。
+
+```bash
+docker exec -i resume_lan-ftp-worker-1 python - --verify-ftp < app/scripts/ftp_parse_batch.py
+```
+
+核对成功后，先用 `--enqueue 35` 做小批量重解析。队列优先处理旧失败件，再按申请顺序选择旧规则版本。通过小批量后用更大的批次提交剩余文件。已启用的规则版本及本轮已尝试的失败版本自动跳过。新解析完成并回放人工复核后才替换发布版本。
+
+```bash
+docker exec -i resume_lan-ftp-worker-1 python - --enqueue 35 < app/scripts/ftp_parse_batch.py
+bash app/deploy/ftp-health-check.sh
+```
+
+服务器可每两小时运行 `bash /opt/resume-lan/app/deploy/ftp-health-check.sh`。巡检日志包含 Git 版本、容器和 API 健康、待消费任务、FTP 文件数、失败类别及磁盘用量。先验证一次健康状态，再配置计划任务定期追加日志。

@@ -195,12 +195,33 @@ def _application(connection, params, previous, data, created_objects):
     return application_id, version, True
 
 
-def _write_file(connection, source, folder, job_id, entry, previous, created_objects):
+def _verify_local_original(connection, version, params, data, created_objects):
+    original = connection.execute(text("""
+        SELECT d.id,d.object_key,d.sha256 FROM resume_document d
+        JOIN resume_version v ON v.document_id=d.id WHERE v.id=:version FOR UPDATE OF d
+    """), {"version": version}).mappings().one()
+    if original["sha256"] != params["sha"]:
+        raise ftp.CatalogError("原件记录与 FTP 指纹不一致")
+    try:
+        with open(open_file(original["object_key"]), "rb") as file:
+            matches = hashlib.file_digest(file, "sha256").hexdigest() == params["sha"]
+    except FileNotFoundError:
+        matches = False
+    if matches:
+        return False
+    key, _ = save_original(uuid4().hex, params["filename"], data)
+    created_objects.append(key)
+    connection.execute(text("UPDATE resume_document SET object_key=:key WHERE id=:id"),
+                       {"key": key, "id": original["id"]})
+    return True
+
+
+def _write_file(connection, source, folder, job_id, entry, previous, created_objects, *, verify_content=False):
     path = ftp.join(folder.path, entry.name)
     if len(path.encode()) > 1200:
         raise ftp.CatalogError("FTP 简历路径超出限制")
     size, modified = source.fingerprint(path, entry)
-    if (previous and previous["present"] and previous["file_size"] == size
+    if (not verify_content and previous and previous["present"] and previous["file_size"] == size
             and ftp.modified_minute(previous["modified"]) == ftp.modified_minute(modified)):
         return "unchanged", None
     params = {"path": path, "folder": folder.path, "job": job_id, "department": folder.department,
@@ -208,6 +229,8 @@ def _write_file(connection, source, folder, job_id, entry, previous, created_obj
     data = None
     if 0 < size <= ftp.MAX_FILE:
         data = source.read(path, size, modified)
+        if verify_content and hashlib.sha256(data).digest() != hashlib.sha256(source.read(path, size, modified)).digest():
+            raise ftp.CatalogError("全量核对期间 FTP 原件变化，本次核对已回滚")
         try:
             validate_upload(params["mime"], data)
         except HTTPException:
@@ -220,7 +243,14 @@ def _write_file(connection, source, folder, job_id, entry, previous, created_obj
         outcome, stale_id = "skipped", None
     else:
         params["sha"] = hashlib.sha256(data).hexdigest()
+        if (verify_content and previous and previous["present"] and previous["version_id"]
+                and previous["sha256"] == params["sha"]):
+            repaired = _verify_local_original(connection, previous["version_id"], params, data, created_objects)
+            connection.execute(text("UPDATE ftp_catalog_file SET file_size=:size,modified=:modified WHERE path=:path"), params)
+            return "repaired" if repaired else "unchanged", None
         application, version, managed = _application(connection, params, previous, data, created_objects)
+        if verify_content:
+            _verify_local_original(connection, version, params, data, created_objects)
         params.update(application=application, version=version, managed=managed)
         outcome = "updated" if previous and previous["present"] else "added"
         stale_id = old_id if old_managed and old_id != application else None
@@ -251,11 +281,13 @@ def finish_removed_file(connection, source, row, entry):
     return status
 
 
-def _apply(connection, source, actor_id, created_objects):
+def _apply(connection, source, actor_id, created_objects, *, verify_content=False):
     old_folders = {row["path"]: row for row in connection.execute(text("SELECT * FROM ftp_catalog_folder")).mappings()}
     old_files = {row["path"]: row for row in connection.execute(text("SELECT * FROM ftp_catalog_file")).mappings()}
     folders = snapshot(source, departments(connection), old_folders)
     result = dict(folders=0, added=0, updated=0, deleted=0, skipped=0, unchanged=0)
+    if verify_content:
+        result.update(repaired=0, pending_removal=0)
     seen_folders, seen_files, stale_ids = set(), set(), set()
     for folder in folders:
         seen_folders.add(folder.path)
@@ -266,6 +298,9 @@ def _apply(connection, source, actor_id, created_objects):
             previous = old_files.get(path)
             seen_files.add(path)
             if previous and previous["removed_at"]:
+                if verify_content:
+                    result["pending_removal"] += 1
+                    continue
                 try:
                     status = finish_removed_file(connection, source, previous, entry)
                 except (ftp.CatalogError, Error, OSError, EOFError):
@@ -274,7 +309,8 @@ def _apply(connection, source, actor_id, created_objects):
                     result["deleted"] += 1
                     continue
                 previous = {**previous, "present": False, "removed_at": None}
-            status, stale = _write_file(connection, source, folder, job_id, entry, previous, created_objects)
+            status, stale = _write_file(connection, source, folder, job_id, entry, previous, created_objects,
+                                        verify_content=verify_content)
             result[status] += 1
             if stale:
                 stale_ids.add(stale)
@@ -303,7 +339,7 @@ def _apply(connection, source, actor_id, created_objects):
             WHERE a.id=ANY(CAST(:ids AS bigint[])) AND a.deleted_at IS NULL
               AND NOT EXISTS (SELECT 1 FROM ftp_catalog_file f WHERE f.application_id=a.id AND f.present)
         """), {"ids": list(stale_ids)})
-    if any(result[key] for key in ("folders", "added", "updated", "deleted")):
+    if verify_content or any(result[key] for key in ("folders", "added", "updated", "deleted")):
         bump_search(connection)
         audit(connection, actor_id, "ftp_catalog_synced", "ftp", result, target_type="ftp_catalog")
     connection.execute(text("""
@@ -313,14 +349,14 @@ def _apply(connection, source, actor_id, created_objects):
     return result
 
 
-def synchronize(actor_id=None):
+def synchronize(actor_id=None, *, verify_content=False):
     created_objects = []
     try:
         with owner_engine.begin() as connection:
             if not lock_catalog(connection):
                 return None
             with ftp.open_source() as source:
-                return _apply(connection, source, actor_id, created_objects)
+                return _apply(connection, source, actor_id, created_objects, verify_content=verify_content)
     except Exception:
         for key in created_objects:
             with suppress(OSError):

@@ -9,7 +9,7 @@ from app.parsing.paragraphs import layout_break
 from app.parsing.reading_order import by_columns
 from app.parsing.watermark import is_platform_noise, is_watermark_text
 
-PARSER_VERSION = "pdf-text-v2"
+PARSER_VERSION = "pdf-text-v3"
 MIN_CHARS_PER_PAGE = 40  # 低于此值且含图 → 疑似扫描页
 
 
@@ -27,7 +27,7 @@ def parse_pdf(path: str) -> ParsedDocument:
         # 注意：必须先剔除水印再算正文长度。扫描版 PDF 的文本层往往只剩水印，
         # 若按原始字符数判断，这些页会被误判为"有文本"，导致永远不走 OCR
         # （真实库实测 2374 / 5040 就是这么漏掉的）。
-        body_chars = 0
+        body_chars = broken_chars = 0
         for block in text_dict.get("blocks", []):
             if block.get("type") != 0:
                 continue
@@ -37,9 +37,11 @@ def parse_pdf(path: str) -> ParsedDocument:
                     sp_text = sp.get("text", "")
                     if not is_watermark_text(sp_text) and not is_platform_noise(sp_text, prev):
                         body_chars += len(sp_text.strip())
+                        broken_chars += sum(ch == "\ufffd" or "\ue000" <= ch <= "\uf8ff" for ch in sp_text)
                     prev = sp_text
 
-        if body_chars < MIN_CHARS_PER_PAGE and page.get_images():
+        unusable_text_layer = broken_chars >= 8 and broken_chars > body_chars * .35
+        if unusable_text_layer or (body_chars < MIN_CHARS_PER_PAGE and page.get_images()):
             # 疑似扫描页：记录坐标框架，正文走 OCR（pipeline 阶段填充）
             pd.meta["ocr_pages"].append(pno)
             continue

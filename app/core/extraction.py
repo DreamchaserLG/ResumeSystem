@@ -1,13 +1,13 @@
 """Deterministic field extraction from M3 spans with version-local evidence."""
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 import re
 import unicodedata
 
 from app.parsing.paragraphs import LIST_ITEM, SUBHEADING
 
-RULE_VERSION = "rules-v5"
+RULE_VERSION = "rules-v6"
 PRIVATE_LABEL = (
     r"身份证(?:号|号码)?|证件号码|婚姻状况|婚育(?:情况|状况)?|生育情况|性别|民族|户籍|出生日期|"
     r"联系电话|联系地址|详细地址|家庭住址|通讯地址|住址|地址|电话|手机|邮箱|"
@@ -85,6 +85,11 @@ DEGREES = {
 DATE = r"(?:19|20)\d{2}(?:(?:[./年-](?:0?[1-9]|1[0-2]))(?:[./月-](?:0?[1-9]|[12]\d|3[01])日?|月)?)?(?!\d)"
 PERIOD = re.compile(rf"({DATE})\s*(?:[-–—~～]|\bto\b|至|到)\s*({DATE}|至今|今|现在|present|current)", re.I)
 PAIR = re.compile(r"^\s*([^:：|]{1,25})[:：]\s*(.+?)\s*$")
+TABLE_PAIR = re.compile(r"^\s*([^:：|\n]{1,25}) \| ([^|\n]+?)\s*$")
+EDUCATION_FORM_LABELS = {"学校", "院校", "学历", "学位", "专业"}
+TENURE = r"\d+\s*(?:年(?:\s*\d+\s*个月)?|个月)"
+TITLE_TENURE = re.compile(rf"\s*[\[（(]\s*{TENURE}\s*[\]）)]$")
+ONLY_TENURE = re.compile(TENURE)
 PART = re.compile(r"[^|；;\n]+")
 PROJECT_LINE = re.compile(r"[^\n]+")
 NARRATIVE_FIELDS = {
@@ -255,6 +260,15 @@ def _source(span, start, end):
                   or start == 0 and "docx_para" in span.locator)
 
 
+def _education_form_pair(span, value):
+    if "docx_table" not in span.locator:
+        return None
+    pair = TABLE_PAIR.fullmatch(value)
+    if pair and norm(pair[1]) in EDUCATION_FORM_LABELS and norm(pair[2]) not in LABELS:
+        return pair
+    return None
+
+
 def _line_parts(span, aliases):
     for line in PROJECT_LINE.finditer(span.raw_text or ""):
         value = line[0]
@@ -265,7 +279,7 @@ def _line_parts(span, aliases):
         labelled = (head in LABELS or head.replace(" ", "") in TIGHT_LABELS or head in aliases) and packed and (
             tail in LABELS or tail.replace(" ", "") in TIGHT_LABELS or tail in aliases
         )
-        split = span.span_kind == "table" or labelled
+        split = (span.span_kind == "table" or labelled) and not _education_form_pair(span, value)
         parts = PART.finditer(value) if split else (line,)
         base = line.start() if split else 0
         for part in parts:
@@ -390,7 +404,7 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
                 if current is not profile:
                     records.append(current)
                 continue
-            pair = PAIR.fullmatch(text)
+            pair = PAIR.fullmatch(text) or _education_form_pair(span, text)
             heading_key = norm(pair[1]) if pair else ""
             tight_key = heading_key.replace(" ", "")
             key = aliases.get(heading_key) or LABELS.get(heading_key) or TIGHT_LABELS.get(tight_key)
@@ -592,6 +606,8 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
                     if "skill.name" in record.fields:
                         seen_skills[identity] = record
     for record in records:
+        if record.kind == "work":
+            _validate_work_title(record)
         if "education.school_raw" in record.fields:
             matches = schools.get(norm(record.fields["education.school_raw"]), ())
             if len(matches) == 1:
@@ -608,3 +624,19 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
     if "profile.name" not in profile.fields:
         profile.issues.setdefault("profile.name", ("not_found", None))
     return [record for record in records if record.fields or record.issues]
+
+
+def _validate_work_title(record):
+    key = "work.title"
+    title = record.fields.get(key)
+    if not title or key in record.issues:
+        return
+    sources = record.sources[key]
+    suffix = TITLE_TENURE.search(title)
+    if ONLY_TENURE.fullmatch(title) or suffix and suffix.start() == 0:
+        record.issues[key] = ("pending_review", sources[0].span)
+        del record.fields[key]
+    elif suffix and all(source.value == title for source in sources):
+        value = title[:suffix.start()]
+        record.fields[key] = value
+        record.sources[key] = [replace(source, value=value, end=source.start + len(value)) for source in sources]

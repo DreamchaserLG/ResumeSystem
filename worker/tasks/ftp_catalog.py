@@ -36,9 +36,9 @@ def _queue_parses():
 
 
 @shared_task(name="worker.sync_ftp_job_catalog", queue=QUEUE, acks_late=True, track_started=True)
-def sync_ftp_catalog(actor_id=None):
+def sync_ftp_catalog(actor_id=None, *, verify_content=False):
     try:
-        result = ftp_catalog.synchronize(actor_id)
+        result = ftp_catalog.synchronize(actor_id, verify_content=True) if verify_content else ftp_catalog.synchronize(actor_id)
         if result is None:
             return {"status": "busy"}
     except ftp_source.CatalogError as error:

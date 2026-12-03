@@ -3,7 +3,6 @@ import type { Evidence } from './api/hr'
 const sourceNote = /^(?:源库提取正文|源库记录\s+[A-Z]?\d+\s*·\s*.*内容重建)$/u
 const sectionStart = /^(?:[•●▪◦■◆·]|[-–—*]\s+|[（(][一二三四五六七八九十\d]+[）)]|[一二三四五六七八九十]+[、)）]|\d+[.．](?!\d)|\d+[、)），,]|(?:工作内容|主要工作|主要职责|工作职责|工作业绩|项目职责|项目成果|项目描述|个人总结|自我评价)(?:[:：]|$))/iu
 const subheading = /^(?:工作内容|主要职责|工作职责|岗位职责|工作业绩|项目简介|项目描述|项目职责|项目成果|技术栈)[:：]?$/u
-const sentenceEnd = /[。！？!?；;.]$/u
 const proseFields = new Set(['profile.summary','work.description','project.description','skill.description','source.unassigned'])
 const unspaced = /[\p{Script=Han}，。！？、；：）】》]$/u
 const nextUnspaced = /^[\p{Script=Han}，。！？、；：）】》]/u
@@ -34,7 +33,7 @@ export function formatResumeText(entries: readonly Evidence[]) {
       const value = line.trim().replace(/█+/gu, '…').replace(/[\t\u00a0]+/gu, ' ')
         .replace(/(?<=[\p{Script=Han}，。！？、；：]) +(?=[\p{Script=Han}，。！？、；：])/gu, '')
       if (sourceNote.test(value)) continue
-      if (paragraph && (!value || sectionStart.test(value) || subheading.test(paragraph) || sentenceEnd.test(paragraph))) {
+      if (paragraph && (!value || sectionStart.test(value) || subheading.test(paragraph))) {
         paragraphs.push(paragraph)
         paragraph = ''
       }
@@ -71,9 +70,7 @@ export function resumeExperiences(entries: readonly Evidence[], kind: keyof type
     const details = [...new Set(group.filter(entry => fields.details.some(key => key === entry.field_key))
       .map(entry => entry.text.trim()).filter(Boolean))]
     const description = group.filter(entry => entry.field_key === descriptionKey)
-    const previous = records.at(-1)
-    if (!name && !details.length && previous) previous.description.push(...description)
-    else if (name || details.length || description.length) records.push({id,name,details,description})
+    if (name || details.length || description.length) records.push({id,name,details,description})
   }
   return records.map(record => ({...record, description:formatResumeText(record.description)}))
 }

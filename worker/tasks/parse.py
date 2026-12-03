@@ -24,6 +24,10 @@ DOCX_OCR_TEXT_THRESHOLD = 120
 REBUILD_NOTE = re.compile(r"^源库记录\s*R\d+\b.*根据源库内容重建\s*$")
 
 
+class NoUsableResumeText(ValueError):
+    pass
+
+
 def scrub_rebuild_notes(pd):
     """剔除重建件正文尾部的重建说明行：保留简历本体入库，只去检索/经历描述里的污染。"""
     for span in pd.spans:
@@ -70,6 +74,9 @@ def process_resume(version_id: int):
                         continue
                     pd.spans.extend(pipeline.detect_photo_on_pdf_page(path, pno))
             pd.finalize()
+            from app.parsing.pdf_regions import enrich_pdf_regions
+
+            pd = enrich_pdf_regions(pd, path)
         # ④ DOCX 内嵌图片照片检测
         avatar_candidates = []
         if mime_type.endswith("wordprocessingml.document"):
@@ -123,6 +130,9 @@ def process_resume(version_id: int):
         # ⑤ 脱敏预览（图片/PDF 保留版式；DOCX 无 Office 时生成安全文本预览）
         scrub_rebuild_notes(pd)
         pd.finalize()
+        from app.parsing.paragraphs import mark_page_paragraphs
+
+        mark_page_paragraphs(pd)
         with owner_engine.connect() as cn:
             allowed = set(cn.execute(text("""
                 SELECT split_part(f.field_key,'.',2) FROM field_usage_policy f JOIN search_state st USING(policy_version)
@@ -134,7 +144,7 @@ def process_resume(version_id: int):
             card = private_card_fields(pd, allowed)
             records = prepare_extraction(cn, pd)
         if not any(s.raw_text and not s.is_sensitive and s.raw_text.strip("█ ") for s in pd.spans):
-            raise ValueError("未取得可用文本")
+            raise NoUsableResumeText("未取得可用文本")
         from app.parsing.preview import render_preview
         full_word_pages = {}
         try:
@@ -196,9 +206,16 @@ def process_resume(version_id: int):
             from app.core.storage import storage_root
             for key in rendered_keys:
                 (Path(storage_root()) / key).unlink(missing_ok=True)
-        logger.error("process_resume failed for version %s (%s)", version_id, type(exc).__name__)
-        reason = ("新解析未能匹配已复核字段，已保留当前版本。" if isinstance(exc, ReviewReplayError)
-                  else "解析或字段抽取失败，请核对文件格式后重试")
+        diagnostic = getattr(getattr(getattr(exc, "orig", None), "diag", None), "constraint_name", None)
+        logger.error("process_resume failed for version %s (%s, constraint=%s)", version_id, type(exc).__name__, diagnostic)
+        if isinstance(exc, ReviewReplayError):
+            reason = "新解析未能匹配已复核字段，已保留当前版本。"
+        elif isinstance(exc, FileNotFoundError):
+            reason = "解析所需文件缺失，请核对本地原件和解析环境后重试"
+        elif isinstance(exc, NoUsableResumeText):
+            reason = "原件未提取到可用文字，请核对页面或扫描清晰度"
+        else:
+            reason = "解析或字段抽取失败，请核对文件格式后重试"
         with owner_engine.begin() as cn:
             cn.execute(
                 text("UPDATE resume_version SET status='failed', fail_reason=:r WHERE id = :i AND status <> 'published'"),

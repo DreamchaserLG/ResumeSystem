@@ -1,0 +1,67 @@
+"""覆盖原文段落、Word 标签和值的坐标，以及 PDF 区域补读。"""
+import pymupdf
+from docx import Document
+from PIL import Image
+
+from app.core.extraction import extract_document
+from app.core.resume_text import join_resume_text, source_paragraph_text
+from app.parsing.docx_parser import parse_docx
+from app.parsing.ir import ParsedDocument, Span
+from app.parsing.paragraphs import mark_page_paragraphs
+from app.parsing.pdf_parser import parse_pdf
+from app.parsing.pdf_regions import enrich_pdf_regions
+
+
+def test_word_form_and_title_use_original_evidence(tmp_path):
+    path = tmp_path / "resume.docx"
+    doc = Document()
+    doc.sections[0].footer.paragraphs[0].text = "测试页脚"
+    doc.add_paragraph("教育经历")
+    for key, value in (("学校", "南山大学"), ("学历", "本科"), ("专业", "统计学")):
+        row = doc.add_table(rows=1, cols=2).rows[0]
+        row.cells[0].text, row.cells[1].text = key, value
+    for line in ("工作经历", "公司：示例科技有限公司", "岗位：报表分析助理 [2年6个月]", "公司：示例数据有限公司", "岗位：[3年]"):
+        doc.add_paragraph(line)
+    doc.save(path)
+    parsed = parse_docx(str(path))
+    records = extract_document(parsed, {}, {}, {})
+    education, = [r for r in records if r.kind == "education"]
+    assert education.fields["education.major"] == "统计学"
+    source, = education.sources["education.major"]
+    assert parsed.spans[source.span-1].raw_text == "专业 | 统计学"
+    assert parsed.spans[source.span-1].raw_text[source.start:source.end] == "统计学"
+    first, second = [r for r in records if r.kind == "work"]
+    title, = first.sources["work.title"]
+    assert parsed.spans[title.span-1].raw_text[title.start:title.end] == "报表分析助理"
+    assert first.fields["work.title"] == "报表分析助理"
+    assert "work.title" not in second.fields
+    assert second.issues["work.title"][0] == "pending_review"
+
+
+def test_ocr_paragraphs_keep_soft_wrap_and_real_break():
+    lines = ["工作经历", "公司：示例科技有限公司", "负责库存核", "对。月底交接。", "逐项登记本期报表。"]
+    doc = ParsedDocument(spans=[Span("text", value, {"page": 1, "bbox": [10, y, 150, y + 20]}, "ocr",
+                                     ocr_confidence=0.99, reading_order=i)
+                                for i, (value, y) in enumerate(zip(lines, [10, 42, 74, 106, 170]), 1)]).finalize()
+    mark_page_paragraphs(doc)
+    work, = [r for r in extract_document(doc, {}, {}, {}) if r.kind == "work"]
+    assert join_resume_text(source_paragraph_text(s.value, s.paragraph_start)
+                            for s in work.sources["work.description"]) == "负责库存核对。月底交接。\n逐项登记本期报表。"
+
+
+def test_pdf_region_keeps_page_coordinates_and_native_layer(tmp_path, monkeypatch):
+    image = tmp_path / "scan.png"
+    Image.new("RGB", (300, 220), "white").save(image)
+    path = tmp_path / "combined.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=500, height=600)
+        page.insert_text((30, 50), "This text is long enough to keep the native PDF layer.")
+        page.insert_image(pymupdf.Rect(120, 150, 420, 370), filename=str(image))
+        pdf.save(path)
+    parsed = parse_pdf(str(path))
+    monkeypatch.setattr("app.parsing.pdf_regions.ocr_page", lambda _: {
+        "lines": [{"text": "工作经历", "score": .99, "bbox": [10, 12, 90, 30]}],
+    })
+    enrich_pdf_regions(parsed, str(path))
+    assert [s.extraction_method for s in parsed.spans] == ["pdf_text", "ocr"]
+    assert parsed.spans[1].locator == {"page": 1, "bbox": [343, 428, 423, 446], "ocr_dpi": 200}

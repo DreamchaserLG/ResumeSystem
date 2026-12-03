@@ -114,6 +114,38 @@ def test_portable_job_under_named_department_resolves_local_id():
     assert [folder.path for folder in folders if folder.job] == ["新百总部/CTO／CIO"]
 
 
+def test_roster_directory_stays_outside_department_and_job_tree():
+    """名单类顶层目录（含入职/年份，如「2026入职」）：不绑部门、不建岗位，子树整体排除，简历照常保留。"""
+    assert catalog.roster_directory("2026入职") and catalog.roster_directory("2025年归档")
+    assert catalog.roster_directory("2026-11") and catalog.roster_directory("2026")
+    # 编号类名字（部门-1234、uuid 后缀）不是日期，不误伤
+    assert not catalog.roster_directory("百货事业部") and not catalog.roster_directory("CTO／CIO")
+    assert not catalog.roster_directory("部门-1234") and not catalog.roster_directory("目录测试-a1b2c3d4e5f6-部门")
+    source = MemorySource()
+    source.mkdir("2026入职")
+    source.folders["2026入职"]["张三_入职材料.pdf"] = b"%PDF-1.4 roster"
+    source.mkdir("2026入职/技术部")  # 名字与真实部门同名也不继承
+    source.folders["2026入职/技术部"]["李四_工程师.pdf"] = b"%PDF-1.4 roster"
+    source.marker("2026入职/技术部/" + ftp.PORTABLE_JOB_MARKER)
+    source.mkdir("百货事业部")
+    source.mkdir("百货事业部/采购专员")
+    source.folders["百货事业部/采购专员"]["王五_采购.pdf"] = b"%PDF-1.4 job"
+    folders = catalog.snapshot(source, {6: "百货事业部", 7: "技术部"}, {}, keep_unassigned=True)
+    by_path = {folder.path: folder for folder in folders}
+    roster = by_path["2026入职"]
+    assert roster.department is None and not roster.job and roster.files
+    nested = by_path["2026入职/技术部"]
+    # 名单子树内即使用部门同名目录或岗位标记也不绑部门/岗位
+    assert nested.department is None and not nested.job
+    assert by_path["百货事业部/采购专员"].job and by_path["百货事业部/采购专员"].department == 6
+    # 名单分支不会触发自动建部门
+    with owner_engine.connect() as connection:
+        with connection.begin_nested():
+            catalog._register_source_departments(connection, folders, 1)
+            assert connection.execute(text(
+                "SELECT 1 FROM department WHERE name='2026入职'")).first() is None
+
+
 def test_sync_request_threads_use_the_configured_celery_app(monkeypatch):
     monkeypatch.setattr(api, "_require_config", lambda: None)
     monkeypatch.setattr(api, "_admin", lambda auth: None)

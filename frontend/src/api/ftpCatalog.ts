@@ -5,6 +5,8 @@ export interface CatalogFolder {
   department_id: number | null
   job_id: number | null
   writable: boolean
+  /** 名单类顶层目录（含入职/年份，如「2026入职」）：简历归档展示，不算部门/岗位。 */
+  roster?: boolean
 }
 
 export interface FtpCatalog {

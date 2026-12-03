@@ -22,6 +22,15 @@ from app.core.workflow import audit, fresh_departments
 
 LOCK = 2316748309
 DEPARTMENT_MARKER = re.compile(r"\.resume-job-([1-9][0-9]{0,17})", re.I)
+# 名单类顶层目录（如「2026入职」）：入职人员名单、按年份归档的简历收纳目录。
+# 它们是简历来源而非组织架构，不参与部门/岗位体系；其中的简历照常同步解析，但 job、部门均为空。
+# 日期特征限定为明确的日期模式（入职、年份+年/届/级/批、年-月、纯年份），避免误伤编号类部门名。
+ROSTER_PATTERN = re.compile(r"入职|\d{4}\s*[年届级批次]|\d{4}[-/.]\d{1,2}(?!\d)|^\d{4}$")
+
+
+def roster_directory(name):
+    """顶层目录名含「入职」或明确日期模式（如 2026 年）时视为入职名单类目录。"""
+    return bool(ROSTER_PATTERN.search(name))
 
 
 @dataclass
@@ -53,7 +62,7 @@ def snapshot(source, active, previous, *, keep_unassigned=False):
     names = department_names(active)
     folders = []
 
-    def scan(path, inherited, depth):
+    def scan(path, inherited, depth, roster=False):
         if depth > ftp.MAX_DEPTH or len(path.encode()) > 1000:
             raise ftp.CatalogError("FTP 目录层级或路径超出限制")
         entries = source.list(path)
@@ -65,7 +74,7 @@ def snapshot(source, active, previous, *, keep_unassigned=False):
         markers = [None if entry.directory else DEPARTMENT_MARKER.fullmatch(entry.name)
                    for entry in entries if entry.name.lower().startswith(ftp.JOB_MARKER)]
         portable = next((entry for entry in entries if entry.name.casefold() == ftp.PORTABLE_JOB_MARKER), None)
-        if portable is not None or markers:
+        if (portable is not None or markers) and not roster:
             if depth < 2 or (markers and (len(markers) != 1 or not markers[0])):
                 raise ftp.CatalogError("带部门标记的岗位必须位于子目录中")
             if portable is not None:
@@ -86,14 +95,20 @@ def snapshot(source, active, previous, *, keep_unassigned=False):
             name = path.rsplit("/", 1)[-1]
             old = previous.get(path)
             old_dept = old["department_id"] if old and old["job_id"] and old["department_id"] in active else None
-            department = inherited or names.get(name.casefold())
-            candidate = inherited or old_dept
-            is_job = bool(depth >= 2 and candidate and (files or old_dept))
+            if roster:
+                department = None
+                candidate = None
+                is_job = False
+            else:
+                department = inherited or names.get(name.casefold())
+                candidate = inherited or old_dept
+                is_job = bool(depth >= 2 and candidate and (files or old_dept))
             folders.append(Folder(path, candidate if is_job else department, is_job,
                                   files if is_job or keep_unassigned else []))
             inherited = department
         for name in children:
-            scan(ftp.join(path, name), inherited, depth + 1)
+            scan(ftp.join(path, name), inherited, depth + 1,
+                 roster or depth == 0 and roster_directory(name))
 
     scan("", None, 0)
     return folders
@@ -104,7 +119,7 @@ def _register_source_departments(connection, folders, actor_id):
     for folder in folders:
         branches[folder.path.split("/", 1)[0]].append(folder)
     for name, branch in branches.items():
-        if len(name) > 80 or any(folder.department is not None for folder in branch):
+        if len(name) > 80 or roster_directory(name) or any(folder.department is not None for folder in branch):
             continue
         jobs = [folder for folder in branch if "/" in folder.path and (folder.files or folder.explicit_job)]
         if not jobs:
@@ -409,6 +424,8 @@ def create_folder(parent, name, department, auth, details=None):
         raise HTTPException(422, "岗位资料需要指定所属部门")
     if department and (not parent or len(name) > 120):
         raise HTTPException(422, "岗位必须建在子目录中，名称最多 120 个字符")
+    if department and parent and roster_directory(parent.split("/", 1)[0]):
+        raise HTTPException(422, "名单类目录（含入职或年份）是入职人员名单，不能创建岗位")
     with owner_engine.begin() as connection:
         if not lock_catalog(connection):
             raise HTTPException(409, "目录正在同步，请稍后重试")
@@ -481,6 +498,8 @@ def create_department_folder(name, auth):
         raise HTTPException(403, "需要超级管理员权限")
     if len(name) > 80 or not ftp.valid_name(name) or name.startswith(".") or name == "新百公司":
         raise HTTPException(422, "请输入符合 Windows 目录规则的部门名称")
+    if roster_directory(name):
+        raise HTTPException(422, "部门名称不能包含入职或年份日期信息")
     with ftp.open_source() as source:
         created_folder = False
         try:

@@ -78,7 +78,9 @@ def list_folders(auth: AuthContext = Depends(require_auth)):
                     visible.add(path)
                     path = path.rpartition("/")[0]
     return {"enabled": True, "synced_at": timestamp, "folders": [
-        {**folder, "writable": not folder["job_id"] and (admin or folder["department_id"] in scope)}
+        # roster：名单类顶层目录（含入职/年份，如「2026入职」），仅作简历归档展示，不算部门/岗位。
+        {**folder, "writable": not folder["job_id"] and (admin or folder["department_id"] in scope),
+         "roster": ftp_catalog.roster_directory(path.split("/", 1)[0])}
         for path, folder in folders.items() if path in visible
     ]}
 

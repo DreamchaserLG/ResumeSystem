@@ -82,10 +82,11 @@ const nodes = computed(()=>{
       rows.set('job:'+job.id,{key:'job:'+job.id,title:job.title,kind:'job',parent:dept,job})
     }
   }
-  /* 文件夹行标注其下岗位数量，避免逐层点开数子文件夹。字段名避开 ElTable 树形表格保留的 children。 */
+  /* 只统计岗位行（绑定为岗位的目录）数量：未绑定的子文件夹与名单目录（如「2026入职」）不算「N 个岗位」。
+     字段名避开 ElTable 树形表格保留的 children。 */
   const tally = new Map<string, number>()
-  for (const row of rows.values()) tally.set(row.parent, (tally.get(row.parent) ?? 0)+1)
-  for (const row of rows.values()) if (row.kind==='folder') row.childCount = tally.get(row.key) ?? 0
+  for (const row of rows.values()) if (row.kind==='job') tally.set(row.parent, (tally.get(row.parent) ?? 0)+1)
+  for (const row of rows.values()) if (row.kind==='folder' && !row.folder?.roster) row.childCount = tally.get(row.key) ?? 0
   return rows
 })
 const current = computed(()=>nodes.value.get(location.value))
@@ -115,6 +116,7 @@ const visibleRows = computed(()=>{
   })
 })
 const visibleJobs = computed(()=>visibleRows.value.filter(row=>row.job))
+const visibleFolders = computed(()=>visibleRows.value.filter(row=>!row.job && !row.folder?.roster))
 const board = computed(()=>[
   ...visibleRows.value.filter(row=>!row.job).sort((a,b)=>a.title.localeCompare(b.title,'zh-CN')),
   ...visibleJobs.value.slice((page.value-1)*pageSize.value,page.value*pageSize.value),
@@ -144,11 +146,14 @@ if (pageBack) {
   watch([location,()=>selectedJob.value], syncPageBack)
   syncPageBack()
 }
+/* 岗位统计以目录树为准：只有树中的岗位行（绑定为岗位的目录）计入，
+   不含不在目录中的历史岗位，也不含名单类目录（2026入职等）。 */
+const catalogJobs = computed(()=>[...nodes.value.values()].flatMap(row=>row.job ? [row.job] : []))
 const counts = computed(()=>[
-  { title:'全部岗位', value:directory.value.items.length, filter:'' },
-  { title:'进行中', value:directory.value.items.filter(job=>job.status==='open').length, filter:'open' },
-  { title:'未开始', value:directory.value.items.filter(job=>job.status==='paused').length, filter:'paused' },
-  { title:'已结束', value:directory.value.items.filter(job=>job.status==='closed').length, filter:'closed' },
+  { title:'全部岗位', value:catalogJobs.value.length, filter:'' },
+  { title:'进行中', value:catalogJobs.value.filter(job=>job.status==='open').length, filter:'open' },
+  { title:'未开始', value:catalogJobs.value.filter(job=>job.status==='paused').length, filter:'paused' },
+  { title:'已结束', value:catalogJobs.value.filter(job=>job.status==='closed').length, filter:'closed' },
 ])
 const form = reactive({
   title:'', jd:'', status:'paused', department_id:undefined as number|undefined,
@@ -196,7 +201,15 @@ onMounted(()=>{
   void load()
   startRefresh()
 })
-onActivated(()=>{ if(!refreshTimer) startRefresh(); syncPageBack() })
+onActivated(()=>{
+  /* 每次切换进入岗位管理都回到目录首页：不保留上次的文件夹层级、选中岗位与筛选条件。 */
+  location.value=''
+  selectedJob.value=undefined
+  search.value=status.value=kind.value=category.value=processType.value=''
+  page.value=1
+  if(!refreshTimer) startRefresh()
+  syncPageBack()
+})
 onDeactivated(()=>{ clearInterval(refreshTimer); refreshTimer=undefined; if(pageBack) pageBack.visible=false })
 function openJob(mode:typeof drawerMode.value,job:Job) {
   drawerMode.value=mode
@@ -450,7 +463,7 @@ function dateText(value:string) {
       </ElTable>
       <footer class="job-footer">
         <span class="hire-muted" v-if="visibleJobs.length || filteredMode">共 {{ visibleJobs.length }} 个岗位</span>
-        <span class="hire-muted" v-else>共 {{ visibleRows.length }} 个目录</span>
+        <span class="hire-muted" v-else>共 {{ visibleFolders.length }} 个目录</span>
         <ElPagination v-if="visibleJobs.length" v-model:current-page="page" v-model:page-size="pageSize" :page-sizes="[12,24,48]"
           :total="visibleJobs.length" layout="sizes, prev, pager, next" :pager-count="5" background small/>
       </footer>

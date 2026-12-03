@@ -9,6 +9,12 @@ from pathlib import Path
 import psycopg
 
 MIGRATIONS_DIR = Path(__file__).parent / "sql"
+EQUIVALENT_MIGRATIONS = {
+    "039_resume_ability_search.sql": "051_resume_ability_search.sql",
+    "051_resume_ability_search.sql": "039_resume_ability_search.sql",
+    "040_persist_search_inputs.sql": "052_persist_resume_ability_inputs.sql",
+    "052_persist_resume_ability_inputs.sql": "040_persist_search_inputs.sql",
+}
 
 
 def get_dsn() -> str:
@@ -48,13 +54,18 @@ def main() -> int:
                 print(f"migrations up to date ({len(applied)} applied)")
                 return 0
             for fname in pending:
-                sql = render((MIGRATIONS_DIR / fname).read_text(encoding="utf-8"))
-                print(f"applying {fname} ...")
-                cur.execute(sql)
+                equivalent = EQUIVALENT_MIGRATIONS.get(fname)
+                if equivalent in applied:
+                    print(f"recording {fname} (equivalent to {equivalent}) ...")
+                else:
+                    sql = render((MIGRATIONS_DIR / fname).read_text(encoding="utf-8"))
+                    print(f"applying {fname} ...")
+                    cur.execute(sql)
                 cur.execute(
                     "INSERT INTO schema_migrations (filename) VALUES (%s)", (fname,)
                 )
                 cn.commit()
+                applied.add(fname)
                 print(f"  ok: {fname}")
         print("migration complete")
     return 0

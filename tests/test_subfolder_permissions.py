@@ -249,19 +249,37 @@ def test_ST_S03_01_prefix_scopes_jobs_and_catalog_tree():
     tag = uuid4().hex[:8]
     context = _setup_folders(tag)
     job_a = job_b = job_c = None
+    candidate = document = version = application = None
+    granted = f"{context['top']}/岗位%_{tag}"
+    sibling = f"{context['top']}/岗位外_{tag}"
+    path_a, path_b = f"{granted}/招聘", f"{sibling}/招聘"
+    dept = context["dept_a"]
     try:
-        # T/S1 绑定岗位 JA、T/S2 绑定岗位 JB（同部门 D1）；JC 为 D1 未绑定文件夹的岗位
-        job_a = _bind_job(context["dept_a"], context["s1"], f"子树岗位A-{tag}")
-        job_b = _bind_job(context["dept_b"], context["s2"], f"子树岗位B-{tag}")
-        job_b_dept = context["dept_a"]
         with owner_engine.begin() as db:
-            db.execute(text("UPDATE job SET department_id=:d WHERE id=:j"),
-                       {"d": job_b_dept, "j": job_b})
-        job_c = _bind_job(context["dept_a"], None, f"部门岗位C-{tag}")
+            db.execute(text("INSERT INTO ftp_catalog_folder(path,department_id) VALUES(:p,:d)"),
+                       [{"p": p, "d": dept} for p in (granted, sibling, path_a, path_b)])
+        job_a = _bind_job(dept, path_a, f"子树岗位A-{tag}")
+        job_b = _bind_job(dept, path_b, f"子树岗位B-{tag}")
+        job_c = _bind_job(dept, None, f"部门岗位C-{tag}")
+        with owner_engine.begin() as db:
+            candidate = db.execute(text("INSERT INTO candidate DEFAULT VALUES RETURNING id")).scalar_one()
+            document = db.execute(text("""
+                INSERT INTO resume_document(candidate_id,object_key,mime_type,sha256)
+                VALUES (:c,:key,'application/pdf',:key) RETURNING id
+            """), {"c": candidate, "key": tag}).scalar_one()
+            version = db.execute(text("""
+                INSERT INTO resume_version(document_id,version_no,parser_version)
+                VALUES (:doc,1,'test') RETURNING id
+            """), {"doc": document}).scalar_one()
+            application = db.execute(text("""
+                INSERT INTO application(job_id,submitted_job_id,candidate_id,submitted_department_id,
+                                        handling_department_id,submitted_version_id)
+                VALUES (:job,:job,:c,:d,:d,:version) RETURNING id
+            """), {"job": job_b, "c": candidate, "d": dept, "version": version}).scalar_one()
         with TestClient(app) as client:
             admin = sign_in(client, ADMIN).json()
             headers = {"X-Session-Token": admin["token"]}
-            user = _mk_user(client, headers, tag, folder_paths=[context["s1"]])
+            user = _mk_user(client, headers, tag, folder_paths=[granted])
             hr_headers = _sign_in_as(client, user)
             items = client.get("/api/v1/jobs", headers=hr_headers).json()["items"]
             titles = {item["title"] for item in items}
@@ -269,16 +287,25 @@ def test_ST_S03_01_prefix_scopes_jobs_and_catalog_tree():
             assert f"子树岗位B-{tag}" not in titles
             # 未绑定文件夹的 D1 岗位按部门回退可见
             assert f"部门岗位C-{tag}" in titles
+            assert client.get(f"/api/v1/jobs/{job_a}/candidates?ranking=sql", headers=hr_headers).status_code == 200
+            assert client.get(f"/api/v1/jobs/{job_b}/candidates?ranking=sql", headers=hr_headers).status_code == 404
             catalog = client.get("/api/v1/job-catalog", headers=hr_headers).json()
             if catalog.get("enabled"):
                 visible = {f["path"] for f in catalog["folders"]}
-                assert {context["top"], context["s1"]} <= visible
-                assert context["s2"] not in visible
+                assert {context["top"], granted, path_a} <= visible
+                assert not {sibling, path_b} & visible
     finally:
-        for job_id, paths in ((job_a, [context["s1"]]), (job_b, [context["s2"]]),
-                              (job_c, [])):
+        with owner_engine.begin() as db:
+            db.execute(text("DELETE FROM application WHERE id=:id"), {"id": application})
+            db.execute(text("DELETE FROM resume_version WHERE id=:id"), {"id": version})
+            db.execute(text("DELETE FROM resume_document WHERE id=:id"), {"id": document})
+            db.execute(text("DELETE FROM candidate WHERE id=:id"), {"id": candidate})
+        for job_id, paths in ((job_a, [path_a]), (job_b, [path_b]), (job_c, [])):
             if job_id:
                 _unbind_job(job_id, paths)
+        with owner_engine.begin() as db:
+            db.execute(text("DELETE FROM ftp_catalog_folder WHERE path=ANY(:paths)"),
+                       {"paths": [path_a, path_b, granted, sibling]})
         _cleanup_folders(context)
 
 

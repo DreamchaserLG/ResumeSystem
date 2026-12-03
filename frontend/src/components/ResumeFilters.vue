@@ -6,7 +6,6 @@ type Bounds = [number | null, number | null]
 export type FilterSelection = Partial<Record<Facet, string[]>> & {
   department?: number
   jobs?: string[]
-  salaryRange?: Bounds
   experienceRange?: Bounds
   abilityQuery?: string
   enteredMonth?: string
@@ -14,20 +13,19 @@ export type FilterSelection = Partial<Record<Facet, string[]>> & {
 }
 export function filterSize(filters:FilterSelection) {
   return (filters.jobs?.length ?? 0) + Number(Boolean(filters.department))
-    + Number(Boolean(filters.salaryRange)) + Number(Boolean(filters.experienceRange)) + Number(Boolean(filters.enteredMonth))
+    + Number(Boolean(filters.experienceRange)) + Number(Boolean(filters.enteredMonth))
     + Number(Boolean(filters.onboardedMonth))
     + (filters.degree?.length ?? 0) + (filters.school?.length ?? 0)
     + (filters.domain?.length ?? 0) + Number(Boolean(filters.abilityQuery)) + (filters.gender?.length ?? 0)
 }
 
 export function filterSearchBody(filters:FilterSelection) {
-  const {department,jobs,salaryRange,experienceRange,abilityQuery,degree,school,domain,gender}=filters
+  const {department,jobs,experienceRange,abilityQuery,degree,school,domain,gender}=filters
   return {
     department_id:department, job_ids:jobs?.map(Number) ?? [],
     facets:{degree:degree && [...new Set(degree.flatMap(value=>value==='other' ? ['other','high_school'] : [value]))],
       school,domain,gender},
     ability_query:abilityQuery,
-    salary_min:salaryRange?.[0],salary_max:salaryRange?.[1],
     experience_min_months:experienceRange?.[0],experience_max_months:experienceRange?.[1],
   }
 }
@@ -44,9 +42,7 @@ const props = defineProps<{ title:string; selected:FilterSelection; available:st
   jobs:Job[]; requiresDepartment:boolean; showEnteredMonth?:boolean; showOnboardedMonth?:boolean }>()
 const emit = defineEmits<{ close:[]; apply:[filters:FilterSelection] }>()
 const panel = ref<HTMLElement>()
-const salaryMax = 100000
 const experienceMax = 360
-const salary = ref<[number, number]>([props.selected.salaryRange?.[0] ?? 0, props.selected.salaryRange?.[1] ?? salaryMax])
 const experience = ref<[number, number]>([props.selected.experienceRange?.[0] ?? 0, props.selected.experienceRange?.[1] ?? experienceMax])
 const facets: Facet[] = ['degree', 'school', 'domain', 'gender']
 const draft = ref<Partial<Record<Facet, string[]>>>(
@@ -109,9 +105,6 @@ function bounds([min,max]:[number,number], ceiling:number): Bounds | undefined {
   if (min === 0 && max === ceiling) return undefined
   return [min === 0 ? null : min, max === ceiling ? null : max]
 }
-function salaryText(value:number) {
-  return new Intl.NumberFormat('zh-CN', { maximumFractionDigits:1 }).format(value / 1000) + 'K'
-}
 function experienceText(value:number) {
   const years = Math.floor(value / 12)
   const months = value % 12
@@ -132,7 +125,6 @@ function clear() {
   onboardedMonth.value=''
   draft.value = {}
   selectDepartment()
-  salary.value = [0, salaryMax]
   experience.value = [0, experienceMax]
 }
 function apply() {
@@ -142,7 +134,6 @@ function apply() {
     filters.abilityQuery=query
     void api.post('/hr/ability-search/history',{query}).catch(()=>{})
   }
-  if (props.available.includes('salary')) filters.salaryRange = bounds(salary.value, salaryMax)
   if (props.available.includes('experience')) filters.experienceRange = bounds(experience.value, experienceMax)
   if (props.showEnteredMonth && enteredMonth.value) filters.enteredMonth = enteredMonth.value
   if (props.showOnboardedMonth && onboardedMonth.value) filters.onboardedMonth = onboardedMonth.value
@@ -210,14 +201,6 @@ onMounted(() => panel.value?.focus({ preventScroll:true }))
         <ElSlider v-model="experience" range :max="experienceMax" :step="6" :show-tooltip="false" aria-label="工作经验（月）"
           range-start-label="工作经验下限（月）" range-end-label="工作经验上限（月）"/>
         <div class="range-ends"><span>0 年</span><span>30 年以上</span></div>
-      </section>
-      <section v-if="available.includes('salary')" class="filter-group filter-range" aria-labelledby="filter-salary">
-        <header class="group-heading"><h3 id="filter-salary">期望月薪</h3>
-          <button type="button" :aria-pressed="!bounds(salary,salaryMax)" @click="salary=[0,salaryMax]">全部</button></header>
-        <output>{{ rangeText(salary,salaryMax,salaryText) }}</output>
-        <ElSlider v-model="salary" range :max="salaryMax" :step="500" :show-tooltip="false" aria-label="期望月薪（元）"
-          range-start-label="期望月薪下限（元）" range-end-label="期望月薪上限（元）"/>
-        <div class="range-ends"><span>0 元</span><span>100K 以上</span></div>
       </section>
       <section v-for="group in groups" :key="group.key" class="filter-group" :aria-labelledby="'filter-'+group.key">
         <header class="group-heading"><h3 :id="'filter-'+group.key">{{ group.title }}</h3>

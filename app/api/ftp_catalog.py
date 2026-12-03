@@ -65,7 +65,7 @@ def list_folders(auth: AuthContext = Depends(require_auth)):
     elif prefixes:
         # 子文件夹授权：可见集 = 命中前缀的目录（含授权目录自身）+ 祖先链
         for path in folders:
-            if path in prefixes or any(path.startswith(p + "/") for p in prefixes):
+            if ftp_source.matches_folder_prefix(path, prefixes):
                 visible.add(path)
                 parent = path.rpartition("/")[0]
                 while parent and parent not in visible:

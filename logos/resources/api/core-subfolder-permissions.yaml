@@ -117,8 +117,8 @@ paths:
       tags: [jobs]
       summary: 岗位列表（前缀可见性语义）
       description: |
-        非超管且会话含 folder_prefixes（非空且不含 '*'）时，岗位可见 = 绑定文件夹路径命中任一前缀（相等或前缀/）；
-        未绑定任何文件夹的岗位按 effective departments 回退；有本人申请的岗位保持可见（scope OR c.application_count>0 不变）。
+        非超管且会话含 folder_prefixes（非空且不含 '*'）时，已绑定岗位仅在文件夹路径按字面命中任一前缀时可见（相等或前缀/）。
+        未绑定文件夹的岗位沿用部门及其可见申请的回退规则。已绑定的兄弟子树不因处理部门相同或存在部门申请而可见。
         无 folder_prefixes 用户与 '*' 用户行为不变（部门规则 / 全量）。
       operationId: listJobs
       responses:

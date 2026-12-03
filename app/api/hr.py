@@ -573,7 +573,11 @@ def transfer(application_id: int, body: Transfer, background: BackgroundTasks,
 
 @router.post("/applications/{application_id}/purge")
 def purge(application_id: int, body: Reason, auth: AuthContext = Depends(require_recruitment_access)):
+    from app.core.ftp_catalog import lock_catalog
+
     with owner_engine.begin() as cn:
+        if not lock_catalog(cn):
+            raise HTTPException(409, "FTP 目录正在同步，请稍后重试清理申请")
         row = application_lock(cn, application_id, auth)
         if row["pending_version_id"] is not None and cn.execute(
             text("SELECT status FROM resume_version WHERE id=:v"), {"v": row["pending_version_id"]}
@@ -583,15 +587,15 @@ def purge(application_id: int, body: Reason, auth: AuthContext = Depends(require
             text("SELECT status FROM resume_version WHERE id=:v"), {"v": row["submitted_version_id"]}
         ).scalar_one() == "parsing":
             raise HTTPException(409, "解析期间无法清理申请")
-        ftp_paths = purge_application(cn, row, auth.user_id, _note(body.reason))
+        ftp_files = purge_application(cn, row, auth.user_id, _note(body.reason))
     with owner_engine.begin() as cn:
         remaining = cleanup_files(cn)
     # FTP 反向删除在事务提交后异步执行：不能同步删（FTP 挂掉会让清理操作 500），
     # 删除失败由任务重试与同步兜底接力，墓碑保证期间不会重新入库。
     from worker.tasks.ftp_catalog import delete_ftp_catalog_file
-    for path in ftp_paths:
+    for path, removed_at in ftp_files:
         try:
-            delete_ftp_catalog_file.apply_async(args=[path], retry=True)
+            delete_ftp_catalog_file.apply_async(args=[path, removed_at.isoformat()], retry=True)
         except Exception:
             pass  # 队列暂不可用：墓碑已在库，下次同步兜底补删
     return {"ok": True, "cleanup_pending": remaining}

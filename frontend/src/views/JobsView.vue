@@ -10,7 +10,7 @@ import { createCatalogDepartment, createCatalogFolder, fetchCatalog, fetchSync, 
 import JobPostingDetails from '@/components/JobPostingDetails.vue'
 import { useAuthStore } from '@/stores/auth'
 
-type Node = { key:string; title:string; kind:'folder'|'job'; parent:string; departmentId?:number; job?:Job; folder?:CatalogFolder }
+type Node = { key:string; title:string; kind:'folder'|'job'; parent:string; departmentId?:number; job?:Job; folder?:CatalogFolder; childCount?:number }
 const catalog = ref<FtpCatalog>({enabled:false,synced_at:null,folders:[]})
 const location = ref('')
 type CreateKind = 'department'|'folder'|'job'
@@ -75,12 +75,17 @@ const nodes = computed(()=>{
       rows.set(key,{key,title,kind:'folder',parent,folder,departmentId:folder.department_id ?? undefined})
     }
   }
-  if (catalog.value.enabled && (rows.size || catalog.value.synced_at)) return rows
-  for (const job of directory.value.items) {
-    const dept='department:'+job.department_id
-    if (!rows.has(dept)) rows.set(dept,{key:dept,title:job.department_name,kind:'folder',parent:'',departmentId:job.department_id})
-    rows.set('job:'+job.id,{key:'job:'+job.id,title:job.title,kind:'job',parent:dept,job})
+  if (!(catalog.value.enabled && (rows.size || catalog.value.synced_at))) {
+    for (const job of directory.value.items) {
+      const dept='department:'+job.department_id
+      if (!rows.has(dept)) rows.set(dept,{key:dept,title:job.department_name,kind:'folder',parent:'',departmentId:job.department_id})
+      rows.set('job:'+job.id,{key:'job:'+job.id,title:job.title,kind:'job',parent:dept,job})
+    }
   }
+  /* 文件夹行标注其下岗位数量，避免逐层点开数子文件夹。字段名避开 ElTable 树形表格保留的 children。 */
+  const tally = new Map<string, number>()
+  for (const row of rows.values()) tally.set(row.parent, (tally.get(row.parent) ?? 0)+1)
+  for (const row of rows.values()) if (row.kind==='folder') row.childCount = tally.get(row.key) ?? 0
   return rows
 })
 const current = computed(()=>nodes.value.get(location.value))
@@ -408,7 +413,7 @@ function dateText(value:string) {
           <template #default="{row}">
             <button v-if="row.job" type="button" class="job-title hire-inline-button" @click.stop="selectedJob=row.job.id">{{ row.title }}</button>
             <button v-else type="button" class="folder-title hire-inline-button" @click.stop="openFolder(row.key)">
-              <FolderOpenOutline/>{{ row.title }}
+              <FolderOpenOutline/>{{ row.title }}<small v-if="row.childCount" class="folder-count">{{ row.childCount }} 个岗位</small>
             </button>
           </template>
         </ElTableColumn>
@@ -656,6 +661,7 @@ function dateText(value:string) {
 .job-sync-time {font-size:12px}
 .folder-title {text-align:left;white-space:normal;overflow-wrap:anywhere}
 .folder-title svg {color:#a67322}
+.folder-count {font-weight:450;font-size:12px;color:var(--hire-muted);margin-inline-start:3px;white-space:nowrap}
 .folder-editor,.folder-editor label {display:grid;gap:9px}
 .folder-editor {gap:16px}
 .create-hint {font-size:12px;line-height:1.6;margin:0 0 2px}

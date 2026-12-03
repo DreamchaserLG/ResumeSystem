@@ -3,6 +3,7 @@ import hashlib
 import re
 from contextlib import suppress
 from dataclasses import dataclass
+from ftplib import Error
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
@@ -234,6 +235,22 @@ def _write_file(connection, source, folder, job_id, entry, previous, created_obj
     return outcome, stale_id
 
 
+def finish_removed_file(connection, source, row, entry):
+    path = row["path"]
+    status = "missing"
+    if entry is not None:
+        status = "replaced"
+        if not entry.directory and row["sha256"] and entry.size == row["file_size"]:
+            size, modified = source.fingerprint(path, entry)
+            if hashlib.sha256(source.read(path, size, modified)).hexdigest() == row["sha256"]:
+                source.delete(path)
+                status = "deleted"
+    connection.execute(text("""
+        UPDATE ftp_catalog_file SET present=false, removed_at=NULL WHERE path=:p
+    """), {"p": path})
+    return status
+
+
 def _apply(connection, source, actor_id, created_objects):
     old_folders = {row["path"]: row for row in connection.execute(text("SELECT * FROM ftp_catalog_folder")).mappings()}
     old_files = {row["path"]: row for row in connection.execute(text("SELECT * FROM ftp_catalog_file")).mappings()}
@@ -249,7 +266,14 @@ def _apply(connection, source, actor_id, created_objects):
             previous = old_files.get(path)
             seen_files.add(path)
             if previous and previous["removed_at"]:
-                continue  # 墓碑：网站已删除，等反向删除任务清理，不重建申请
+                try:
+                    status = finish_removed_file(connection, source, previous, entry)
+                except (ftp.CatalogError, Error, OSError, EOFError):
+                    continue  # 远端尚不可确认，保留删除标记等待重试。
+                if status == "deleted":
+                    result["deleted"] += 1
+                    continue
+                previous = {**previous, "present": False, "removed_at": None}
             status, stale = _write_file(connection, source, folder, job_id, entry, previous, created_objects)
             result[status] += 1
             if stale:
@@ -272,22 +296,13 @@ def _apply(connection, source, actor_id, created_objects):
             RETURNING CASE WHEN managed_application THEN application_id END
         """), {"paths": removed_files}).scalars()
         stale_ids.update(key for key in ids if key is not None)
-        result["deleted"] = len(removed_files)
+        result["deleted"] += len(removed_files)
     if stale_ids:
         connection.execute(text("""
             UPDATE application a SET deleted_at=now(),workflow_version=workflow_version+1
             WHERE a.id=ANY(CAST(:ids AS bigint[])) AND a.deleted_at IS NULL
               AND NOT EXISTS (SELECT 1 FROM ftp_catalog_file f WHERE f.application_id=a.id AND f.present)
         """), {"ids": list(stale_ids)})
-    # 墓碑兜底：删除任务重试耗尽后，由后续同步接力物理删除（FTP 恢复后自动完成）
-    for path in [row["path"] for row in old_files.values() if row["removed_at"]]:
-        try:
-            source.delete(path)
-        except Exception:
-            continue  # FTP 仍不可达：保留墓碑，下次同步再补删
-        connection.execute(text(
-            "UPDATE ftp_catalog_file SET present=false, removed_at=NULL WHERE path=:p"), {"p": path})
-        result["deleted"] += 1
     if any(result[key] for key in ("folders", "added", "updated", "deleted")):
         bump_search(connection)
         audit(connection, actor_id, "ftp_catalog_synced", "ftp", result, target_type="ftp_catalog")

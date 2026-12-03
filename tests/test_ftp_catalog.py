@@ -360,17 +360,18 @@ def test_purge_tombstone_blocks_resync_and_sweep(monkeypatch, tmp_path):
             source.folders[position]["候选人.pdf"] = b"%PDF-first"
             source.versions[file_path] = "20261201000000"
             assert catalog.synchronize()["added"] == 1
-            application = connection.execute(text(
-                "SELECT application_id FROM ftp_catalog_file WHERE path=:p"), {"p": file_path}).scalar_one()
+            def mark_removed(path):
+                row = connection.execute(text("""
+                    SELECT a.id,a.candidate_id FROM application a
+                    JOIN ftp_catalog_file f ON f.application_id=a.id WHERE f.path=:p
+                """), {"p": path}).mappings().one()
+                [(marked_path, removed_at)] = workflow.purge_application(connection, row, admin.user_id, "测试清理")
+                assert marked_path == path and removed_at is not None
+                assert connection.execute(text(
+                    "SELECT 1 FROM application WHERE id=:a"), {"a": row["id"]}).first() is None
+                return removed_at.isoformat()
 
-            # purge 在事务内先标墓碑（application_id 外键是 ON DELETE SET NULL，必须赶在硬删之前）
-            row = connection.execute(text("SELECT id, candidate_id FROM application WHERE id=:a"),
-                                     {"a": application}).mappings().first()
-            assert workflow.purge_application(connection, row, admin.user_id, "测试清理") == [file_path]
-            assert connection.execute(text(
-                "SELECT removed_at FROM ftp_catalog_file WHERE path=:p"), {"p": file_path}).scalar_one() is not None
-            assert connection.execute(text(
-                "SELECT 1 FROM application WHERE id=:a"), {"a": application}).first() is None
+            token = mark_removed(file_path)
 
             # 场景 B：删除任务重试期间同步先跑——墓碑保留，文件不复活
             source.fail_delete = True
@@ -385,28 +386,48 @@ def test_purge_tombstone_blocks_resync_and_sweep(monkeypatch, tmp_path):
 
             # 场景 C：worker 反向删除任务——先删远端，成功后才清墓碑
             source.fail_delete = False
-            assert delete_ftp_catalog_file(file_path) == {"status": "deleted", "path": file_path}
-            assert file_path not in source.folders[position]
+            assert delete_ftp_catalog_file(file_path, token) == {"status": "deleted", "path": file_path}
+            assert "候选人.pdf" not in source.folders[position]
             assert connection.execute(text(
                 "SELECT present, removed_at FROM ftp_catalog_file WHERE path=:p"),
                 {"p": file_path}).one() == (False, None)
 
             # 场景 D：重复投递（墓碑已清）安全跳过
-            assert delete_ftp_catalog_file(file_path) == {"status": "skipped", "path": file_path}
+            assert delete_ftp_catalog_file(file_path, token) == {"status": "skipped", "path": file_path}
 
             # 场景 A：任务重试耗尽后由下一次同步兜底接力
             second = f"{position}/第二候选人.pdf"
             source.folders[position]["第二候选人.pdf"] = b"%PDF-two"
             source.versions[second] = "20261202000000"
             assert catalog.synchronize()["added"] == 1
-            application = connection.execute(text(
-                "SELECT application_id FROM ftp_catalog_file WHERE path=:p"), {"p": second}).scalar_one()
-            row = connection.execute(text("SELECT id, candidate_id FROM application WHERE id=:a"),
-                                     {"a": application}).mappings().first()
-            assert workflow.purge_application(connection, row, admin.user_id, "测试清理") == [second]
+            mark_removed(second)
             assert catalog.synchronize()["deleted"] == 1
             assert connection.execute(text(
                 "SELECT present, removed_at FROM ftp_catalog_file WHERE path=:p"),
                 {"p": second}).one() == (False, None)
-            assert second not in source.folders[position]
+            assert "第二候选人.pdf" not in source.folders[position]
+
+            # 远端同名换版即使大小、时间戳相同也需保留，并由下轮同步重新入库。
+            source.folders[position]["候选人.pdf"] = b"%PDF-third"
+            assert catalog.synchronize()["added"] == 1
+            replaced_token = mark_removed(file_path)
+            assert delete_ftp_catalog_file(file_path)["status"] == "skipped"
+            assert delete_ftp_catalog_file(file_path, token)["status"] == "skipped"
+            source.folders[position]["候选人.pdf"] = b"%PDF-fresh"
+            assert delete_ftp_catalog_file(file_path, replaced_token)["status"] == "replaced"
+            assert source.folders[position]["候选人.pdf"] == b"%PDF-fresh"
+            assert catalog.synchronize()["added"] == 1
+
+            # 同步兜底采用同一版本检查。远端已经删除时，任务应幂等完成。
+            mark_removed(file_path)
+            source.folders[position]["候选人.pdf"] = b"%PDF-sweep"
+            result = catalog.synchronize()
+            assert result["added"] == 1 and result["deleted"] == 0
+            assert source.folders[position]["候选人.pdf"] == b"%PDF-sweep"
+            missing_token = mark_removed(file_path)
+            del source.folders[position]["候选人.pdf"]
+            assert delete_ftp_catalog_file(file_path, missing_token)["status"] == "missing"
+            assert connection.execute(text(
+                "SELECT present, removed_at FROM ftp_catalog_file WHERE path=:p"),
+                {"p": file_path}).one() == (False, None)
         transaction.rollback()

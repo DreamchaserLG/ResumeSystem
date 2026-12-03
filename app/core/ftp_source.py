@@ -86,6 +86,10 @@ def join(parent, name):
     return f"{parent}/{name}" if parent else name
 
 
+def matches_folder_prefix(path, prefixes):
+    return any(path == prefix or path.startswith(prefix + "/") for prefix in prefixes)
+
+
 def file_mime(name):
     suffix = PurePosixPath(name).suffix.lower()
     if suffix in SKIPPED_SUFFIXES:
@@ -245,12 +249,8 @@ class FtpSource:
         return self._attempt(download)
 
     def delete(self, path):
-        """删除 FTP 文件（网站清理申请的反向同步）。
-
-        路径必须使用目录列表（MLSD/NLST）返回的完整原名，避免按空格重新拼接被截断；
-        网络中断由 _attempt 透明重连一次，永久失败交给任务层重试。
-        """
-        return self._attempt(lambda: self.client.delete(path))
+        # 重试由调用者重新确认远端内容，避免连接中断后按旧路径再次删除。
+        return self.client.delete(path)
 
     def mkdir(self, path):
         self.client.mkd(path)

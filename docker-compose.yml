@@ -80,6 +80,20 @@ services:
       migrate: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
 
+  # 评分暂存守护：监听 workspace_score_refresh 并每 30 秒对账，
+  # 只计算检索索引已就绪（SCORE_STAMP 非空）的申请，随索引代际自动重算后写入 workspace_job_score。
+  # 脚本未进 api 镜像，按 retrieval-indexer 同款方式只读挂载。
+  score-refresh:
+    build: {context: ., dockerfile: deploy/Dockerfile, target: api}
+    environment: *app-env
+    command: ["python", "scripts/refresh_workspace_scores.py"]
+    volumes:
+      - "./scripts/refresh_workspace_scores.py:/srv/scripts/refresh_workspace_scores.py:ro"
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+    restart: unless-stopped
+
   frontend:
     build: {context: frontend}
     ports: ["${FRONTEND_BIND:-127.0.0.1}:${FRONTEND_PORT:-5173}:80"]

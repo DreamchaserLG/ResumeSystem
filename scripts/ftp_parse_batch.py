@@ -39,7 +39,7 @@ def parse_counts():
                 "last_sync": connection.execute(text("SELECT synced_at FROM ftp_catalog_state")).scalar_one_or_none()}
 
 
-def enqueue_reparse(limit):
+def enqueue_reparse(limit, *, retry_failed=False):
     marker = f"ftp-reparse-{RULE_VERSION}"
     with owner_engine.begin() as connection:
         applications = connection.execute(text("""
@@ -47,17 +47,24 @@ def enqueue_reparse(limit):
             FROM application a JOIN resume_version v ON v.id=coalesce(a.pending_version_id,a.active_version_id,a.submitted_version_id)
             WHERE a.deleted_at IS NULL AND EXISTS (
                 SELECT 1 FROM ftp_catalog_file f WHERE f.application_id=a.id AND f.present
-            ) AND v.status IN ('published','failed') AND v.extractor_version IS DISTINCT FROM :rules
-              AND v.parser_version IS DISTINCT FROM :marker
+            ) AND v.extractor_version IS DISTINCT FROM :rules AND (
+              (:retry AND v.status='failed' AND v.parser_version=:marker) OR
+              (NOT :retry AND v.status IN ('published','failed') AND v.parser_version IS DISTINCT FROM :marker)
+            )
             ORDER BY (v.status='failed') DESC, a.id LIMIT :limit FOR UPDATE OF a SKIP LOCKED
-        """), {"rules": RULE_VERSION, "marker": marker, "limit": limit}).mappings().all()
+        """), {"rules": RULE_VERSION, "marker": marker, "limit": limit, "retry": retry_failed}).mappings().all()
         versions = []
         for application in applications:
-            version = new_version(connection, application["version_id"], "parsing")
-            connection.execute(text("UPDATE resume_version SET parser_version=:marker WHERE id=:version"),
-                               {"version": version, "marker": marker})
-            connection.execute(text("UPDATE application SET pending_version_id=:version WHERE id=:application"),
-                               {"version": version, "application": application["id"]})
+            if retry_failed:
+                version = application["version_id"]
+                connection.execute(text("UPDATE resume_version SET status='parsing',fail_reason=NULL WHERE id=:version"),
+                                   {"version": version})
+            else:
+                version = new_version(connection, application["version_id"], "parsing")
+                connection.execute(text("UPDATE resume_version SET parser_version=:marker WHERE id=:version"),
+                                   {"version": version, "marker": marker})
+                connection.execute(text("UPDATE application SET pending_version_id=:version WHERE id=:application"),
+                                   {"version": version, "application": application["id"]})
             audit(connection, None, "resume_reparse", application["id"], {"version_id": version, "origin": "ftp_batch"})
             versions.append(version)
     queued, failed = 0, 0
@@ -75,7 +82,10 @@ def main():
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--verify-ftp", action="store_true", help="提交全量原件校验与增量入库")
     actions.add_argument("--enqueue", type=int, metavar="数量", help="为旧规则版本创建重解析任务")
+    parser.add_argument("--retry-failed", action="store_true", help="配合 --enqueue 重试本规则失败的批次版本")
     args = parser.parse_args()
+    if args.retry_failed and args.enqueue is None:
+        parser.error("--retry-failed 要与 --enqueue 一起使用")
     if args.verify_ftp:
         from worker.tasks.ftp_catalog import sync_ftp_catalog
 
@@ -83,7 +93,7 @@ def main():
     elif args.enqueue is not None:
         if not 1 <= args.enqueue <= 1000:
             parser.error("每批必须为 1 至 1000 份")
-        result = enqueue_reparse(args.enqueue)
+        result = enqueue_reparse(args.enqueue, retry_failed=args.retry_failed)
     else:
         result = parse_counts()
     print(json.dumps(result, ensure_ascii=False, default=str))

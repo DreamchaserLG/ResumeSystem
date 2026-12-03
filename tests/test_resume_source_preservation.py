@@ -65,3 +65,15 @@ def test_pdf_region_keeps_page_coordinates_and_native_layer(tmp_path, monkeypatc
     enrich_pdf_regions(parsed, str(path))
     assert [s.extraction_method for s in parsed.spans] == ["pdf_text", "ocr"]
     assert parsed.spans[1].locator == {"page": 1, "bbox": [343, 428, 423, 446], "ocr_dpi": 200}
+
+
+def test_null_glyphs_are_removed_before_fields_keep_their_offsets():
+    raw = "\0姓名：周宁\n工作经历"
+    document = ParsedDocument(spans=[Span("text", raw, {"page": 1, "paragraph_starts": [7]}, "pdf_text")]).finalize()
+    profile = extract_document(document, {}, {}, {})[0]
+    span = document.spans[0]
+    source, = profile.sources["profile.name"]
+    assert span.raw_text == " 姓名：周宁\n工作经历"
+    assert len(span.raw_text) == len(raw)
+    assert span.raw_text[source.start:source.end] == raw[source.start:source.end] == "周宁"
+    assert span.locator["paragraph_starts"] == [7]

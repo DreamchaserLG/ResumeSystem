@@ -41,4 +41,6 @@ docker exec -i resume_lan-ftp-worker-1 python - --enqueue 35 < app/scripts/ftp_p
 bash app/deploy/ftp-health-check.sh
 ```
 
+修复批次失败原因后，可使用 `--enqueue 35 --retry-failed` 重试已失败的批次版本。该模式复用尚未发布的版本，并保留已有生效版本。
+
 服务器可每两小时运行 `bash /opt/resume-lan/app/deploy/ftp-health-check.sh`。巡检日志包含 Git 版本、容器和 API 健康、待消费任务、FTP 文件数、失败类别及磁盘用量。先验证一次健康状态，再配置计划任务定期追加日志。

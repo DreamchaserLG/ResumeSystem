@@ -143,7 +143,7 @@ def process_resume(version_id: int):
             """)).scalars())
             card = private_card_fields(pd, allowed)
             records = prepare_extraction(cn, pd)
-        if not any(s.raw_text and not s.is_sensitive and s.raw_text.strip("█ ") for s in pd.spans):
+        if not any(s.raw_text and not s.is_sensitive and s.raw_text.strip("█ \r\n\t") for s in pd.spans):
             raise NoUsableResumeText("未取得可用文本")
         from app.parsing.preview import render_preview
         full_word_pages = {}

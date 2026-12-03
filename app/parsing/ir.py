@@ -45,6 +45,9 @@ class ParsedDocument:
         for s in self.spans:
             if s.span_kind == "photo":
                 s.raw_text = None
+            elif s.raw_text and "\0" in s.raw_text:
+                # NUL 不可见且 PostgreSQL text 无法存储。保留字符位置以免证据偏移量移动。
+                s.raw_text = s.raw_text.replace("\0", " ")
         self.meta["span_count"] = len(self.spans)
         self.meta["photo_span_count"] = sum(1 for s in self.spans if s.span_kind == "photo")
         return self

@@ -154,3 +154,40 @@ def test_image_ocr_pipeline(tmp_path):
     assert all(s.extraction_method == "ocr" for s in text_spans)
     assert all(s.ocr_confidence is not None and 0 <= s.ocr_confidence <= 1 for s in text_spans)
     assert "Example Candidate" in " ".join(s.raw_text or "" for s in text_spans)
+
+
+def test_validate_upload_rejects_oversized_image():
+    """超宽/超高拼图会让 OCR 版面分析 OOM：只读图像头的像素尺寸也要拦截。"""
+    import struct
+    import zlib
+
+    from fastapi import HTTPException
+
+    from app.api.uploads import validate_upload
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (10, 10), "white").save(buffer, format="PNG")
+    ok = buffer.getvalue()
+    validate_upload("image/png", ok)  # 正常尺寸通过
+    forged = bytearray(ok)
+    forged[16:24] = struct.pack(">II", 6600, 1700)  # 改写 PNG IHDR 宽高字段
+    forged[29:33] = struct.pack(">I", zlib.crc32(bytes(forged[12:29])))  # 同步更新 CRC，否则 PIL 拒读
+    with pytest.raises(HTTPException) as exc:
+        validate_upload("image/png", bytes(forged))
+    assert exc.value.status_code == 422
+
+
+def test_embedded_avatar_crops_from_detected_face():
+    """DOCX 无 LibreOffice 时的头像兜底：从检出人脸的嵌入图直接裁剪。"""
+    from app.parsing.preview import embedded_avatar
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (200, 200), "white").save(buffer, format="PNG")
+    blob = buffer.getvalue()
+    face = (20, 10, 120, 110)
+    avatar = embedded_avatar([(blob, face, (200, 200))], True)
+    assert avatar and len(avatar) > 100
+    # 头像开关关闭、检测框过小、占比超限都拒绝
+    assert embedded_avatar([(blob, face, (200, 200))], False) is None
+    assert embedded_avatar([(blob, (0, 0, 10, 10), (200, 200))], True) is None
+    assert embedded_avatar([(blob, (0, 0, 190, 190), (200, 200))], True) is None

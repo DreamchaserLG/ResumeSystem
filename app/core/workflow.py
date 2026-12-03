@@ -317,6 +317,13 @@ def cleanup_files(connection):
 def purge_application(connection, row, actor, reason):
     candidate = row["candidate_id"]
     connection.execute(text("SELECT id FROM candidate WHERE id=:c FOR UPDATE"), {"c": candidate})
+    # 反向同步墓碑：必须在 DELETE application 之前标记（application_id 外键是 ON DELETE SET NULL，
+    # 删除后就找不到关联行了）。标记后同步会跳过这些文件，反向删除任务接力物理删除。
+    ftp_paths = connection.execute(text("""
+        UPDATE ftp_catalog_file SET removed_at=now()
+        WHERE application_id=:a AND present AND removed_at IS NULL
+        RETURNING path
+    """), {"a": row["id"]}).scalars().all()
     connection.execute(text("DELETE FROM application WHERE id=:a"), {"a": row["id"]})
     if not connection.execute(text("SELECT 1 FROM application WHERE candidate_id=:c LIMIT 1"), {"c": candidate}).first():
         connection.execute(text("""
@@ -338,5 +345,6 @@ def purge_application(connection, row, actor, reason):
         connection.execute(text("DELETE FROM resume_version USING resume_document d WHERE d.id=document_id AND d.candidate_id=:c"), {"c": candidate})
         connection.execute(text("DELETE FROM resume_document WHERE candidate_id=:c"), {"c": candidate})
         connection.execute(text("DELETE FROM candidate WHERE id=:c AND NOT EXISTS (SELECT 1 FROM candidate x WHERE x.merged_into=:c)"), {"c": candidate})
-    audit(connection, actor, "application_purge", row["id"], {"reason": reason})
+    audit(connection, actor, "application_purge", row["id"], {"reason": reason, "ftp_files": len(ftp_paths)})
     bump_search(connection)
+    return ftp_paths

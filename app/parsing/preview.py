@@ -69,6 +69,29 @@ def _page_art(image, photos, boxes, avatar_allowed):
     return _encoded(image), avatar, _encoded(visible_photos) if visible_photos is not None and avatar is not None else None
 
 
+def embedded_avatar(candidates, avatar_allowed):
+    """DOCX 无 LibreOffice 时的头像兜底：从检出人脸的嵌入图直接裁剪。
+
+    candidates 为 (blob, bbox, (width, height))，bbox 是 YuNet 在嵌入图上的像素框。
+    安全约束与 _page_art 对齐：框过小不可信；独立嵌入图不是版式页面，
+    面积占比放宽到 60%（整图头像特写是合法场景），多个候选取框最大的。
+    """
+    if not avatar_allowed or not candidates:
+        return None
+    from PIL import Image, ImageOps
+
+    blob, box, (width, height) = max(
+        candidates, key=lambda item: (item[1][2] - item[1][0]) * (item[1][3] - item[1][1]))
+    x0, y0, x1, y1 = box
+    if x1 - x0 < 40 or y1 - y0 < 40 or (x1 - x0) * (y1 - y0) > width * height * .6:
+        return None
+    with Image.open(io.BytesIO(blob)) as image:
+        rect = (max(0, int(x0)), max(0, int(y0)), min(image.width, int(x1)), min(image.height, int(y1)))
+        if rect[2] - rect[0] < 30 or rect[3] - rect[1] < 30:
+            return None
+        return _encoded(ImageOps.fit(image.convert("RGB").crop(rect), (320, 320)))
+
+
 def _span_boxes(spans, scale):
     photos, boxes = [], []
     for span in spans:

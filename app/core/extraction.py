@@ -46,6 +46,9 @@ SECTION = {
     **dict.fromkeys(("求职意向", "个人总结", "个人简介", "个人优势", "自我评价", "summary", "objective"), "summary"),
     **dict.fromkeys(("补充信息", "其他", "证书", "证书与资质", "语言能力", "获奖经历", "论文与出版物", "专利", "志愿服务", "additional information", "certifications"), "other"),
 }
+# 中文模板常用字间距排版（"姓    名：潘洁"、"工 作 经 历"），norm 只把空白压成单空格；
+# 无空格索引让这类压缩空格标签/节标题仍能命中（英文键带空格的先命中原表，不冲突）。
+SECTION_TIGHT = {key.replace(" ", ""): value for key, value in SECTION.items()}
 LABELS = {
     "求职岗位": "profile.target_role", "应聘岗位": "profile.target_role", "期望职位": "profile.target_role", "应聘职位": "profile.target_role",
     "目标岗位": "profile.target_role", "desired position": "profile.target_role",
@@ -61,6 +64,7 @@ LABELS = {
     "description": "work.description", "时间": "period", "起止时间": "period", "dates": "period",
     "技能": "skill.name", "skills": "skill.name", "技术栈": "skill.name",
 }
+TIGHT_LABELS = {key.replace(" ", ""): value for key, value in LABELS.items()}
 # Headings indicate where to look for skills; they do not assign capabilities by themselves.
 SKILL_HEADERS = set(map(str.casefold, (
     "技能", "技术栈", "专业技能", "核心能力", "职业技能", "后端技能", "后端框架", "前端技能", "前端框架",
@@ -153,6 +157,7 @@ PRIVATE_LABELS = {
     **dict.fromkeys(("性别", "gender", "sex"), "gender"),
     **dict.fromkeys(("地址", "详细地址", "联系地址", "家庭住址", "通讯地址", "住址", "home address", "address"), "address"),
 }
+PRIVATE_TIGHT = {key.replace(" ", ""): value for key, value in PRIVATE_LABELS.items()}
 GENDERS = {"男": "male", "男性": "male", "女": "female", "女性": "female",
            "male": "male", "female": "female", "nonbinary": "other", "non-binary": "other", "非二元": "other"}
 GENDER_LABEL = re.compile(r"(?<![\w])(?:gender|sex)\s*[:：]?\s*(male|female|non[ -]?binary)(?![a-z])|"
@@ -175,7 +180,7 @@ def private_card_fields(document, allowed):
             match = PAIR.fullmatch(fragment)
             if not match:
                 continue
-            kind = PRIVATE_LABELS.get(norm(match[1]))
+            kind = PRIVATE_LABELS.get(label := norm(match[1])) or PRIVATE_TIGHT.get(label.replace(" ", ""))
             if kind not in allowed:
                 continue
             raw = match[2].strip()
@@ -256,8 +261,9 @@ def _line_parts(span, aliases):
         pair = PAIR.fullmatch(value)
         head = norm(pair[1]) if pair else ""
         packed = re.search(r"[|；;]\s*([^:：|；;\n]{1,25})[:：]", value)
-        labelled = (head in LABELS or head in aliases) and packed and (
-            norm(packed[1]) in LABELS or norm(packed[1]) in aliases
+        tail = norm(packed[1]) if packed else ""
+        labelled = (head in LABELS or head.replace(" ", "") in TIGHT_LABELS or head in aliases) and packed and (
+            tail in LABELS or tail.replace(" ", "") in TIGHT_LABELS or tail in aliases
         )
         split = span.span_kind == "table" or labelled
         parts = PART.finditer(value) if split else (line,)
@@ -374,7 +380,7 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
             normalized_heading = norm(text.rstrip("：:"))
             if normalized_heading in {"简历", "个人简历", "求职简历", "演示简历", "resume", "curriculum vitae", "cv"}:
                 continue
-            heading = SECTION.get(normalized_heading)
+            heading = SECTION.get(normalized_heading) or SECTION_TIGHT.get(normalized_heading.replace(" ", ""))
             if section == "project" and normalized_heading == "技术栈":
                 current.add("project.description", text, line)
                 continue
@@ -386,8 +392,10 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
                 continue
             pair = PAIR.fullmatch(text)
             heading_key = norm(pair[1]) if pair else ""
-            key = aliases.get(heading_key) or LABELS.get(heading_key)
-            if heading_key != "求职意向" and SECTION.get(heading_key) == "summary":
+            tight_key = heading_key.replace(" ", "")
+            key = aliases.get(heading_key) or LABELS.get(heading_key) or TIGHT_LABELS.get(tight_key)
+            section_hint = SECTION.get(heading_key) or SECTION_TIGHT.get(tight_key)
+            if heading_key != "求职意向" and section_hint == "summary":
                 key = "profile.summary"
                 if current.kind != "summary":
                     current = Record("summary")

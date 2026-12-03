@@ -9,12 +9,13 @@ from fastapi.testclient import TestClient
 from sqlalchemy import text
 
 from app.api import ftp_catalog as api
-from app.core import ftp_catalog as catalog, ftp_source as ftp
+from app.core import ftp_catalog as catalog, ftp_source as ftp, workflow
 from app.core.auth import AuthContext, require_auth
 from app.core.config import Settings
 from app.core.db import owner_engine
 from app.main import app
 from worker.celery_app import celery_app
+from worker.tasks.ftp_catalog import delete_ftp_catalog_file
 
 
 class MemorySource:
@@ -23,6 +24,7 @@ class MemorySource:
         self.versions = {}
         self.downloads = []
         self.fail_read = False
+        self.fail_delete = False
 
     def list(self, path):
         return [ftp.Entry(name, data is None, len(data or b""), self.versions.get(ftp.join(path, name), ""))
@@ -50,6 +52,12 @@ class MemorySource:
     def upload(self, folder, name, data):
         self.folders[folder][name] = data
         self.versions[ftp.join(folder, name)] = "20260822000000"
+
+    def delete(self, path):
+        if self.fail_delete:
+            raise OSError("模拟 FTP 删除失败")
+        parent, _, name = path.rpartition("/")
+        self.folders[parent].pop(name, None)
 
 
 def test_file_mime_skips_markdown():
@@ -280,3 +288,125 @@ def test_ftp_negotiates_utf8_before_opening_the_catalog(monkeypatch):
                         resume_ftp_password="fixture", resume_ftp_tls=False, resume_ftp_root="/岗位目录")
     with ftp.open_source(settings):
         assert calls[-2:] == [("option", "OPTS UTF8 ON"), ("cwd", "/岗位目录")]
+
+
+def test_stale_connection_reconnects_and_retries(monkeypatch):
+    """长连接被 IIS 空闲超时掎断：整操作重试一次（重连后接着干），无配置的测试桩原样抛。"""
+    attempts = []
+
+    class Flaky:
+        def __init__(self, tag):
+            self.tag = tag
+
+        def mlsd(self, location, facts):
+            attempts.append(self.tag)
+            if self.tag == "first":
+                raise EOFError("服务器空闲超时已掎断连接")
+            return [("候选人.pdf", {"type": "file", "size": "10", "modify": "20261201000000"})]
+
+    monkeypatch.setattr(ftp, "_connect_client", lambda settings: Flaky("second"))
+    source = ftp.FtpSource(Flaky("first"), settings=SimpleNamespace())
+    assert [entry.name for entry in source.list("")] == ["候选人.pdf"]
+    assert attempts == ["first", "second"]
+    assert source.client.tag == "second"
+    with pytest.raises(EOFError):
+        ftp.FtpSource(Flaky("first")).list("")
+    assert attempts == ["first", "second", "first"]
+
+
+def test_purge_tombstone_blocks_resync_and_sweep(monkeypatch, tmp_path):
+    """网站清理申请→FTP 反向删除闭环：墓碑防复活（B）、任务接力（C）、重复投递（D）、同步兜底（A）。"""
+    source = MemorySource()
+    admin = AuthContext(1, "", "", "super_admin", 1, [1, 2])
+    namespace = "墓碑-" + uuid4().hex
+    role_path = f"{namespace}/部门-1"
+    position = f"{role_path}/开发岗位"
+    file_path = f"{position}/候选人.pdf"
+    monkeypatch.setattr(ftp, "enabled", lambda settings=None: True)
+
+    @contextmanager
+    def open_source():
+        yield source
+
+    monkeypatch.setattr(ftp, "open_source", open_source)
+    monkeypatch.setattr(api, "get_redis", lambda: None)
+    monkeypatch.setattr("app.core.storage.get_settings", lambda: type("Local", (), {"storage_root": str(tmp_path)})())
+    monkeypatch.setattr(catalog, "fresh_departments", lambda connection, auth: auth.departments)
+    monkeypatch.setattr(api, "fresh_departments", lambda connection, auth: auth.departments)
+    monkeypatch.setitem(app.dependency_overrides, require_auth, lambda: admin)
+
+    with owner_engine.connect() as connection, connection.begin() as transaction:
+        class IsolatedEngine:
+            @contextmanager
+            def begin(self):
+                with connection.begin_nested():
+                    yield connection
+
+        monkeypatch.setattr(catalog, "owner_engine", IsolatedEngine())
+        monkeypatch.setattr(api, "owner_engine", IsolatedEngine())
+        monkeypatch.setattr("worker.tasks.ftp_catalog.owner_engine", IsolatedEngine())
+        with TestClient(app) as client:
+            base = "/api/v1/job-catalog"
+            assert client.post(base + "/departments", json={"name": namespace + "-部门"}).status_code == 201
+            assert client.post(base + "/folders", json={"name": namespace}).status_code == 201
+            assert client.post(base + "/folders", json={"parent": namespace, "name": "部门-1"}).status_code == 201
+            created = client.post(base + "/folders", json={
+                "parent": role_path, "name": "开发岗位", "department_id": 1,
+            })
+            assert created.status_code == 201, created.json()
+            connection.execute(text("UPDATE job SET status='open' WHERE id=:job"),
+                               {"job": created.json()["job_id"]})
+
+            source.folders[position]["候选人.pdf"] = b"%PDF-first"
+            source.versions[file_path] = "20261201000000"
+            assert catalog.synchronize()["added"] == 1
+            application = connection.execute(text(
+                "SELECT application_id FROM ftp_catalog_file WHERE path=:p"), {"p": file_path}).scalar_one()
+
+            # purge 在事务内先标墓碑（application_id 外键是 ON DELETE SET NULL，必须赶在硬删之前）
+            row = connection.execute(text("SELECT id, candidate_id FROM application WHERE id=:a"),
+                                     {"a": application}).mappings().first()
+            assert workflow.purge_application(connection, row, admin.user_id, "测试清理") == [file_path]
+            assert connection.execute(text(
+                "SELECT removed_at FROM ftp_catalog_file WHERE path=:p"), {"p": file_path}).scalar_one() is not None
+            assert connection.execute(text(
+                "SELECT 1 FROM application WHERE id=:a"), {"a": application}).first() is None
+
+            # 场景 B：删除任务重试期间同步先跑——墓碑保留，文件不复活
+            source.fail_delete = True
+            blocked = catalog.synchronize()
+            assert blocked["added"] == 0 and blocked["deleted"] == 0
+            assert connection.execute(text(
+                "SELECT present, removed_at IS NOT NULL FROM ftp_catalog_file WHERE path=:p"),
+                {"p": file_path}).one() == (True, True)
+            assert connection.execute(text(
+                "SELECT 1 FROM ftp_catalog_file WHERE path=:p AND application_id IS NOT NULL"),
+                {"p": file_path}).first() is None
+
+            # 场景 C：worker 反向删除任务——先删远端，成功后才清墓碑
+            source.fail_delete = False
+            assert delete_ftp_catalog_file(file_path) == {"status": "deleted", "path": file_path}
+            assert file_path not in source.folders[position]
+            assert connection.execute(text(
+                "SELECT present, removed_at FROM ftp_catalog_file WHERE path=:p"),
+                {"p": file_path}).one() == (False, None)
+
+            # 场景 D：重复投递（墓碑已清）安全跳过
+            assert delete_ftp_catalog_file(file_path) == {"status": "skipped", "path": file_path}
+
+            # 场景 A：任务重试耗尽后由下一次同步兜底接力
+            second = f"{position}/第二候选人.pdf"
+            source.folders[position]["第二候选人.pdf"] = b"%PDF-two"
+            source.versions[second] = "20261202000000"
+            assert catalog.synchronize()["added"] == 1
+            application = connection.execute(text(
+                "SELECT application_id FROM ftp_catalog_file WHERE path=:p"), {"p": second}).scalar_one()
+            row = connection.execute(text("SELECT id, candidate_id FROM application WHERE id=:a"),
+                                     {"a": application}).mappings().first()
+            assert workflow.purge_application(connection, row, admin.user_id, "测试清理") == [second]
+            assert catalog.synchronize()["deleted"] == 1
+            assert connection.execute(text(
+                "SELECT present, removed_at FROM ftp_catalog_file WHERE path=:p"),
+                {"p": second}).one() == (False, None)
+            assert second not in source.folders[position]
+        transaction.rollback()

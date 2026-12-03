@@ -98,53 +98,107 @@ def check_root(entries):
         raise CatalogError("FTP 根目录标记缺失，请检查文件服务器配置")
 
 
-class FtpSource:
-    def __init__(self, client, zone=ZoneInfo("Asia/Shanghai")):
-        self.client = client
-        self.zone = zone
-        self.use_mlsd = True
+def _connect_client(settings):
+    """按配置建立并登录 FTP 连接（含 TLS 与 UTF8 握手），返回未关闭的 client。
 
-    def list(self, path):
-        location = path or "."
-        if self.use_mlsd:
+    连接失败时 ftplib 会在 connect 内部关闭套接字；登录/切换目录失败则在此显式
+    关闭，避免长批量同步里的半开连接堆积。
+    """
+    client = (
+        FTP_TLS(context=ssl.create_default_context(cafile=settings.resume_ftp_ca_file or None),
+                encoding=settings.resume_ftp_encoding)
+        if settings.resume_ftp_tls else FTP(encoding=settings.resume_ftp_encoding)
+    )
+    try:
+        client.connect(settings.resume_ftp_host, settings.resume_ftp_port, timeout=15)
+        client.login(settings.resume_ftp_user, settings.resume_ftp_password.get_secret_value())
+        if settings.resume_ftp_tls:
+            client.prot_p()
+        if codecs.lookup(settings.resume_ftp_encoding).name == "utf-8":
             try:
-                entries = list(self.client.mlsd(location, facts=["type", "size", "modify"]))
+                client.sendcmd("OPTS UTF8 ON")
             except error_perm as error:
                 if str(error)[:3] not in {"500", "501", "502", "504"}:
                     raise
-                self.use_mlsd = False
-            else:
-                result = []
-                for name, facts in entries:
-                    kind = facts.get("type", "").lower()
-                    if kind in {"cdir", "pdir"} or "slink" in kind:
-                        continue
-                    if kind not in {"dir", "file"}:
-                        raise CatalogError("FTP 返回了无法识别的目录项")
-                    result.append(Entry(name, kind == "dir", int(facts.get("size", "0")), facts.get("modify", "")))
-                return self._validated(result)
-        result = []
-        lines = []
-        self.client.retrlines(f"LIST {location}", lines.append)
-        for line in lines:
-            if re.fullmatch(r"total\s+\d+", line):
-                continue
-            dos = DOS_ENTRY.fullmatch(line)
-            unix = UNIX_ENTRY.fullmatch(line)
-            if dos:
-                date, clock, meridiem, size, name = dos.groups()
-                directory = size.upper() == "<DIR>"
-                modified = dos_modified(date, clock, meridiem, self.zone)
-            elif unix:
-                kind, size, name = unix.groups()
-                directory = kind == "d"
-                modified = ""
-            elif line.startswith("l"):
-                continue
-            else:
-                raise CatalogError("FTP 返回了无法识别的目录列表")
-            result.append(Entry(name, directory, 0 if directory else int(size), modified))
-        return self._validated(result)
+        client.cwd(settings.resume_ftp_root or "/")
+    except BaseException:
+        with suppress(Exception):
+            client.close()
+        raise
+    return client
+
+
+class FtpSource:
+    def __init__(self, client, zone=ZoneInfo("Asia/Shanghai"), settings=None):
+        self.client = client
+        self.zone = zone
+        # 持有配置以支持长连接被服务器掐断后的透明重连；测试桩传 None 则不重连。
+        self.settings = settings
+        self.use_mlsd = True
+
+    def _reconnect(self):
+        """IIS 空闲超时会掐断长连接：重建连接（保留 TLS/编码握手）供重试使用。"""
+        stale, self.client = self.client, _connect_client(self.settings)
+        with suppress(Exception):
+            stale.quit()
+
+    def _attempt(self, action):
+        """对网络中断（Error/OSError/EOFError）透明重试一次。
+
+        重试语义是整操作重来：read 断在半途就整文件重下。error_perm 也是 Error
+        子类，对不存在的路径多一次往返可接受；业务校验 CatalogError 不重试。
+        """
+        try:
+            return action()
+        except (Error, OSError, EOFError):
+            if self.settings is None:
+                raise
+            self._reconnect()
+            return action()
+
+    def list(self, path):
+        location = path or "."
+        def scan():
+            if self.use_mlsd:
+                try:
+                    entries = list(self.client.mlsd(location, facts=["type", "size", "modify"]))
+                except error_perm as error:
+                    if str(error)[:3] not in {"500", "501", "502", "504"}:
+                        raise
+                    self.use_mlsd = False
+                else:
+                    result = []
+                    for name, facts in entries:
+                        kind = facts.get("type", "").lower()
+                        if kind in {"cdir", "pdir"} or "slink" in kind:
+                            continue
+                        if kind not in {"dir", "file"}:
+                            raise CatalogError("FTP 返回了无法识别的目录项")
+                        result.append(Entry(name, kind == "dir", int(facts.get("size", "0")), facts.get("modify", "")))
+                    return self._validated(result)
+            result = []
+            lines = []
+            self.client.retrlines(f"LIST {location}", lines.append)
+            for line in lines:
+                if re.fullmatch(r"total\s+\d+", line):
+                    continue
+                dos = DOS_ENTRY.fullmatch(line)
+                unix = UNIX_ENTRY.fullmatch(line)
+                if dos:
+                    date, clock, meridiem, size, name = dos.groups()
+                    directory = size.upper() == "<DIR>"
+                    modified = dos_modified(date, clock, meridiem, self.zone)
+                elif unix:
+                    kind, size, name = unix.groups()
+                    directory = kind == "d"
+                    modified = ""
+                elif line.startswith("l"):
+                    continue
+                else:
+                    raise CatalogError("FTP 返回了无法识别的目录列表")
+                result.append(Entry(name, directory, 0 if directory else int(size), modified))
+            return self._validated(result)
+        return self._attempt(scan)
 
     @staticmethod
     def _validated(entries):
@@ -167,24 +221,36 @@ class FtpSource:
         return entry.size, modified
 
     def modified(self, path):
-        response = self.client.sendcmd(f"MDTM {path}")
-        modified = response[4:]
-        if not response.startswith("213 ") or not MODIFIED.fullmatch(modified):
-            raise CatalogError("FTP 未返回有效的文件修改时间")
-        return modified
+        def query():
+            response = self.client.sendcmd(f"MDTM {path}")
+            modified = response[4:]
+            if not response.startswith("213 ") or not MODIFIED.fullmatch(modified):
+                raise CatalogError("FTP 未返回有效的文件修改时间")
+            return modified
+        return self._attempt(query)
 
     def read(self, path, size, modified):
-        data = bytearray()
+        def download():
+            data = bytearray()
 
-        def append(block):
-            if len(data) + len(block) > size:
+            def append(block):
+                if len(data) + len(block) > size:
+                    raise CatalogError("FTP 文件在同步期间发生变化，请稍后重试")
+                data.extend(block)
+
+            self.client.retrbinary(f"RETR {path}", append)
+            if len(data) != size or modified_minute(self.modified(path)) != modified_minute(modified):
                 raise CatalogError("FTP 文件在同步期间发生变化，请稍后重试")
-            data.extend(block)
+            return bytes(data)
+        return self._attempt(download)
 
-        self.client.retrbinary(f"RETR {path}", append)
-        if len(data) != size or modified_minute(self.modified(path)) != modified_minute(modified):
-            raise CatalogError("FTP 文件在同步期间发生变化，请稍后重试")
-        return bytes(data)
+    def delete(self, path):
+        """删除 FTP 文件（网站清理申请的反向同步）。
+
+        路径必须使用目录列表（MLSD/NLST）返回的完整原名，避免按空格重新拼接被截断；
+        网络中断由 _attempt 透明重连一次，永久失败交给任务层重试。
+        """
+        return self._attempt(lambda: self.client.delete(path))
 
     def mkdir(self, path):
         self.client.mkd(path)
@@ -234,21 +300,10 @@ def open_source(settings=None):
         zone = ZoneInfo(settings.resume_ftp_timezone)
     except (ZoneInfoNotFoundError, ValueError):
         raise CatalogError("FTP 服务器时区配置无效") from None
-    client = (
-        FTP_TLS(context=ssl.create_default_context(cafile=settings.resume_ftp_ca_file or None),
-                encoding=settings.resume_ftp_encoding)
-        if settings.resume_ftp_tls else FTP(encoding=settings.resume_ftp_encoding)
-    )
-    with client:
-        client.connect(settings.resume_ftp_host, settings.resume_ftp_port, timeout=15)
-        client.login(settings.resume_ftp_user, settings.resume_ftp_password.get_secret_value())
-        if settings.resume_ftp_tls:
-            client.prot_p()
-        if codecs.lookup(settings.resume_ftp_encoding).name == "utf-8":
-            try:
-                client.sendcmd("OPTS UTF8 ON")
-            except error_perm as error:
-                if str(error)[:3] not in {"500", "501", "502", "504"}:
-                    raise
-        client.cwd(settings.resume_ftp_root or "/")
-        yield FtpSource(client, zone)
+    source = FtpSource(_connect_client(settings), zone, settings)
+    try:
+        yield source
+    finally:
+        # 重连后 client 已更换，退出时关闭的是当前持有的连接
+        with suppress(Exception):
+            source.client.quit()

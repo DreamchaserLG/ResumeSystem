@@ -10,6 +10,7 @@ import uuid
 from zipfile import BadZipFile, ZipFile
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile
+from PIL import Image
 from sqlalchemy import text
 
 from app.core.auth import AuthContext, require_recruitment_access
@@ -27,6 +28,11 @@ ALLOWED_MIME = {
     "image/jpeg": "img",
     "image/webp": "img",
 }
+
+
+# 超宽/超高拼图会让 OCR 版面分析在放大后耗尽内存（实测 6600×1700 拼图 OOM，EXIT=137），
+# 在上传闸就拒绝；FTP 同步与手动上传共用此函数，一处修复两处生效。
+MAX_IMAGE_SIDE = 4000
 
 
 def validate_upload(mime, data):
@@ -51,6 +57,15 @@ def validate_upload(mime, data):
         valid = False
     if not valid:
         raise HTTPException(415, "文件内容与简历格式不符")
+    if mime in {"image/png", "image/jpeg", "image/webp"}:
+        # 只读图像头不解码像素（懒加载）；魔数已过但头损坏的文件仍归为格式不符
+        try:
+            with Image.open(io.BytesIO(data)) as probe:
+                width, height = probe.size
+        except (OSError, ValueError):
+            raise HTTPException(415, "文件内容与简历格式不符")
+        if max(width, height) > MAX_IMAGE_SIDE:
+            raise HTTPException(422, "图片尺寸过大，请拆分后上传")
 
 
 @router.post("/applications", status_code=202)

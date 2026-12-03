@@ -3,6 +3,7 @@
 失败路径：version.status=failed + fail_reason，申请保留在 HR 待处理列表（01 设计）。
 """
 import logging
+import re
 import subprocess
 
 from celery import shared_task
@@ -18,6 +19,20 @@ logger = logging.getLogger("worker.parse")
 
 # Word 文本少于该长度视为整页图片模板，需对嵌入图片做 OCR（该文本通常只有姓名与联系方式）
 DOCX_OCR_TEXT_THRESHOLD = 120
+
+# 重建件正文尾部的数据准备标记（本地源库重建时追加，非简历内容）
+REBUILD_NOTE = re.compile(r"^源库记录\s*R\d+\b.*根据源库内容重建\s*$")
+
+
+def scrub_rebuild_notes(pd):
+    """剔除重建件正文尾部的重建说明行：保留简历本体入库，只去检索/经历描述里的污染。"""
+    for span in pd.spans:
+        if not span.raw_text or "根据源库内容重建" not in span.raw_text:
+            continue
+        lines = span.raw_text.splitlines()
+        kept = [line for line in lines if not REBUILD_NOTE.fullmatch(line.strip())]
+        if len(kept) != len(lines):
+            span.raw_text = "\n".join(kept)
 
 
 @shared_task(name="worker.process_resume", max_retries=1)
@@ -56,6 +71,7 @@ def process_resume(version_id: int):
                     pd.spans.extend(pipeline.detect_photo_on_pdf_page(path, pno))
             pd.finalize()
         # ④ DOCX 内嵌图片照片检测
+        avatar_candidates = []
         if mime_type.endswith("wordprocessingml.document"):
             from PIL import Image
             import io
@@ -70,7 +86,14 @@ def process_resume(version_id: int):
                     img = Image.open(io.BytesIO(blob)).convert("RGB")
                 except Exception:
                     continue
-                pd.spans.extend(photo_detect.detect_photo_regions(img, page_no=1))
+                try:
+                    for detected in photo_detect.detect_photo_regions(img, page_no=1):
+                        pd.spans.append(detected)
+                        box = detected.locator.get("bbox")
+                        if box:
+                            avatar_candidates.append((blob, box, img.size))
+                finally:
+                    img.close()
             # Image-only DOCX templates contain a full-page resume picture and only
             # a name/contact block as Word text. That block becomes sensitive during
             # extraction, so the "usable text" test must not be the trigger here:
@@ -98,6 +121,7 @@ def process_resume(version_id: int):
             pd.finalize()
 
         # ⑤ 脱敏预览（图片/PDF 保留版式；DOCX 无 Office 时生成安全文本预览）
+        scrub_rebuild_notes(pd)
         pd.finalize()
         with owner_engine.connect() as cn:
             allowed = set(cn.execute(text("""
@@ -119,6 +143,12 @@ def process_resume(version_id: int):
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             logger.warning("Page preview could not be rendered for version %s", version_id)
             pages, avatar = [], None
+        # DOCX 走文本预览兜底（无 LibreOffice）时没有页图可裁，
+        # 用检出人脸的嵌入图直接生成头像，避免 docx 简历永远无头像。
+        if avatar is None and avatar_candidates:
+            from app.parsing.preview import embedded_avatar
+
+            avatar = embedded_avatar(avatar_candidates, True)
 
         # ⑥ 原子发布：spans + has_photo + version.published + application.active_version
         with owner_engine.begin() as cn:

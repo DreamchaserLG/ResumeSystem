@@ -55,3 +55,33 @@ def sync_ftp_catalog(actor_id=None):
         logger.error("FTP 简历进入解析队列失败，异常类型：%s", type(error).__name__)
         return {"status": "complete", **result, "message": "目录已同步，暂未提交简历解析，将在下次同步重试"}
     return {"status": "complete", **result}
+
+
+@shared_task(name="worker.delete_ftp_catalog_file", queue=QUEUE, acks_late=True,
+             max_retries=10, default_retry_delay=60,
+             retry_backoff=True, retry_backoff_max=1800, retry_jitter=True)
+def delete_ftp_catalog_file(path: str):
+    """网站清理申请后的 FTP 反向删除：先删远端，成功后才清墓碑并置 present=false。
+
+    顺序不能颠倒：若先清标记，同步会把仍在 FTP 上的文件重新入库（申请已硬删、
+    sha 去重落空），刚删掉的简历又会回来。删除失败保留墓碑重试，
+    重试耗尽后由同步兜底接力（FTP 恢复后自动完成）。
+    """
+    try:
+        with owner_engine.begin() as connection:
+            if not ftp_catalog.lock_catalog(connection):
+                raise delete_ftp_catalog_file.retry(countdown=60)  # 同步进行中，稍后再试
+            row = connection.execute(text(
+                "SELECT present, removed_at FROM ftp_catalog_file WHERE path=:p"), {"p": path}
+            ).mappings().first()
+            if row is None or not row["removed_at"]:
+                return {"status": "skipped", "path": path}  # 重复投递或已由同步兜底清理
+            with ftp_source.open_source() as source:
+                source.delete(path)
+            connection.execute(text("""
+                UPDATE ftp_catalog_file SET present=false, removed_at=NULL WHERE path=:p
+            """), {"p": path})
+        return {"status": "deleted", "path": path}
+    except (ftp_source.CatalogError, Error, OSError, EOFError) as error:
+        logger.warning("FTP 文件反向删除失败，将重试：%s（%s）", path, type(error).__name__)
+        raise delete_ftp_catalog_file.retry(exc=error)

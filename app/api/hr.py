@@ -583,9 +583,17 @@ def purge(application_id: int, body: Reason, auth: AuthContext = Depends(require
             text("SELECT status FROM resume_version WHERE id=:v"), {"v": row["submitted_version_id"]}
         ).scalar_one() == "parsing":
             raise HTTPException(409, "解析期间无法清理申请")
-        purge_application(cn, row, auth.user_id, _note(body.reason))
+        ftp_paths = purge_application(cn, row, auth.user_id, _note(body.reason))
     with owner_engine.begin() as cn:
         remaining = cleanup_files(cn)
+    # FTP 反向删除在事务提交后异步执行：不能同步删（FTP 挂掉会让清理操作 500），
+    # 删除失败由任务重试与同步兜底接力，墓碑保证期间不会重新入库。
+    from worker.tasks.ftp_catalog import delete_ftp_catalog_file
+    for path in ftp_paths:
+        try:
+            delete_ftp_catalog_file.apply_async(args=[path], retry=True)
+        except Exception:
+            pass  # 队列暂不可用：墓碑已在库，下次同步兜底补删
     return {"ok": True, "cleanup_pending": remaining}
 
 

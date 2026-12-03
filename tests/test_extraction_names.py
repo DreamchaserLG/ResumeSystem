@@ -35,6 +35,32 @@ def test_explicit_name_after_document_title_and_unlabeled_heading():
     assert [source.value for source in profile.sources["profile.name"]] == ["沈嘉禾"]
 
 
+def test_compressed_spacing_labels_are_recognized():
+    # 中文模板常用字间距排版（"姓    名：潘洁"），norm 只压成单空格，靠无空格索引命中
+    doc = ParsedDocument(spans=[
+        Span("text", "姓    名：潘洁", {"page": 1}, "pdf_text", reading_order=1),
+    ]).finalize()
+    profile, = extract_document(doc, {}, {}, {})
+    assert profile.fields["profile.name"] == "潘洁"
+    assert "profile.name" not in profile.issues
+
+
+def test_compressed_spacing_section_heading_switches_section():
+    doc = ParsedDocument(spans=[
+        Span("heading", "工 作 经 历", {"page": 1}, "pdf_text", reading_order=1),
+        Span("text", "2020.01–2024.12 示例科技有限公司", {"page": 1}, "pdf_text", reading_order=2),
+    ]).finalize()
+    records = extract_document(doc, {}, {}, {})
+    assert any(record.kind == "work" for record in records)
+
+
+def test_tight_indexes_mirror_the_spaced_tables():
+    from app.core.extraction import SECTION_TIGHT, TIGHT_LABELS
+    assert TIGHT_LABELS["姓名"] == "profile.name"
+    assert TIGHT_LABELS["desiredposition"] == "profile.target_role"
+    assert SECTION_TIGHT["工作经历"] == "work"
+
+
 def test_resume_narrative_keeps_bullets_dates_unknown_labels_and_skill_text():
     lines = [
         "工作经历", "2020.01–2024.12 示例科技有限公司",

@@ -246,8 +246,11 @@ def _apply(connection, source, actor_id, created_objects):
         result["folders"] += int(changed)
         for entry in folder.files:
             path = ftp.join(folder.path, entry.name)
+            previous = old_files.get(path)
             seen_files.add(path)
-            status, stale = _write_file(connection, source, folder, job_id, entry, old_files.get(path), created_objects)
+            if previous and previous["removed_at"]:
+                continue  # 墓碑：网站已删除，等反向删除任务清理，不重建申请
+            status, stale = _write_file(connection, source, folder, job_id, entry, previous, created_objects)
             result[status] += 1
             if stale:
                 stale_ids.add(stale)
@@ -265,7 +268,7 @@ def _apply(connection, source, actor_id, created_objects):
         result["folders"] += len(removed_folders)
     if removed_files:
         ids = connection.execute(text("""
-            UPDATE ftp_catalog_file SET present=false WHERE path=ANY(CAST(:paths AS text[]))
+            UPDATE ftp_catalog_file SET present=false, removed_at=NULL WHERE path=ANY(CAST(:paths AS text[]))
             RETURNING CASE WHEN managed_application THEN application_id END
         """), {"paths": removed_files}).scalars()
         stale_ids.update(key for key in ids if key is not None)
@@ -276,6 +279,15 @@ def _apply(connection, source, actor_id, created_objects):
             WHERE a.id=ANY(CAST(:ids AS bigint[])) AND a.deleted_at IS NULL
               AND NOT EXISTS (SELECT 1 FROM ftp_catalog_file f WHERE f.application_id=a.id AND f.present)
         """), {"ids": list(stale_ids)})
+    # 墓碑兜底：删除任务重试耗尽后，由后续同步接力物理删除（FTP 恢复后自动完成）
+    for path in [row["path"] for row in old_files.values() if row["removed_at"]]:
+        try:
+            source.delete(path)
+        except Exception:
+            continue  # FTP 仍不可达：保留墓碑，下次同步再补删
+        connection.execute(text(
+            "UPDATE ftp_catalog_file SET present=false, removed_at=NULL WHERE path=:p"), {"p": path})
+        result["deleted"] += 1
     if any(result[key] for key in ("folders", "added", "updated", "deleted")):
         bump_search(connection)
         audit(connection, actor_id, "ftp_catalog_synced", "ftp", result, target_type="ftp_catalog")

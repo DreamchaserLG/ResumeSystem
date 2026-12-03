@@ -3,6 +3,7 @@
 OCR 置信度路由（03 §5）：≥0.90 直接；0.75–0.90 关键字段低置信 issue；<0.75 span 保留但标低置信。
 """
 import hashlib
+import logging
 from statistics import median
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ from app.parsing.pdf_parser import parse_pdf
 
 LOW_CONF_THRESHOLD = 0.75
 HIGH_CONF_THRESHOLD = 0.90
+logger = logging.getLogger(__name__)
 
 
 class ParserNotSupported(Exception):
@@ -142,17 +144,31 @@ def enrich_pdf_with_ocr(pd: ParsedDocument, pdf_path: str) -> ParsedDocument:
     with pymupdf.open(pdf_path) as doc, TemporaryDirectory(prefix="resume-pdf-ocr-") as directory:
         for pno in pd.meta["ocr_pages"]:
             image = Path(directory) / f"page-{pno}.png"
-            doc[pno-1].get_pixmap(dpi=200).save(str(image))
-            page = _parse_image(str(image), "image/png")
+            page, dpi = _ocr_pdf_page(doc[pno-1], image)
             for span in page.spans:
                 span.locator["page"] = pno
-                span.locator["ocr_dpi"] = 200
+                span.locator["ocr_dpi"] = dpi
                 pd.spans.append(span)
     pd.meta["has_photo"] = pd.meta.get("has_photo", False) or any(
         s.span_kind == "photo" for s in pd.spans
     )
     pd.finalize()
     return pd
+
+
+def _ocr_pdf_page(page, image):
+    # 长页的位图和 Paddle 张量都需要内存。限制初始位图像素，遇到内存异常时降分辨率重试。
+    points = max(1, page.rect.width * page.rect.height)
+    pixel_limit_dpi = max(1, int(72 * (10_000_000 / points) ** .5))
+    dpi_choices = sorted({min(candidate, pixel_limit_dpi) for candidate in (200, 144, 110)}, reverse=True)
+    for dpi in dpi_choices:
+        try:
+            page.get_pixmap(dpi=dpi).save(str(image))
+            return _parse_image(str(image), "image/png"), dpi
+        except MemoryError:
+            if dpi == dpi_choices[-1]:
+                raise
+            logger.warning("PDF 第 %s 页 OCR 内存不足，以更低分辨率重试", page.number + 1)
 
 
 def emit_spans(pd: ParsedDocument, version_id: int, owner_conn) -> int:

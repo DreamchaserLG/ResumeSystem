@@ -10,6 +10,7 @@ from app.parsing.ir import ParsedDocument, Span
 from app.parsing.paragraphs import mark_page_paragraphs
 from app.parsing.pdf_parser import parse_pdf
 from app.parsing.pdf_regions import enrich_pdf_regions
+from app.parsing.pipeline import enrich_pdf_with_ocr
 
 
 def test_word_form_and_title_use_original_evidence(tmp_path):
@@ -77,3 +78,25 @@ def test_null_glyphs_are_removed_before_fields_keep_their_offsets():
     assert len(span.raw_text) == len(raw)
     assert span.raw_text[source.start:source.end] == raw[source.start:source.end] == "周宁"
     assert span.locator["paragraph_starts"] == [7]
+
+
+def test_ocr_memory_retry_keeps_the_actual_render_scale(tmp_path, monkeypatch):
+    path = tmp_path / "long-scan.pdf"
+    with pymupdf.open() as pdf:
+        pdf.new_page(width=600, height=1500)
+        pdf.save(path)
+    doc = ParsedDocument(meta={"ocr_pages": [1]})
+    attempts = []
+
+    def parse_image(image, _mime):
+        attempts.append(image)
+        if len(attempts) == 1:
+            raise MemoryError
+        return ParsedDocument(spans=[Span("text", "工作经历", {"page": 1, "bbox": [4, 8, 80, 22]}, "ocr",
+                                          ocr_confidence=.99)])
+
+    monkeypatch.setattr("app.parsing.pipeline._parse_image", parse_image)
+    enrich_pdf_with_ocr(doc, str(path))
+    assert len(attempts) == 2
+    span, = doc.spans
+    assert span.locator == {"page": 1, "bbox": [4, 8, 80, 22], "ocr_dpi": 144}

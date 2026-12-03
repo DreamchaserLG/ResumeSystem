@@ -43,4 +43,6 @@ bash app/deploy/ftp-health-check.sh
 
 修复批次失败原因后，可使用 `--enqueue 35 --retry-failed` 重试已失败的批次版本。该模式复用尚未发布的版本，并保留已有生效版本。
 
+扫描页优先采用 200 DPI。页面位图尺寸超限或 OCR 内存不足时使用较低分辨率，证据记录实际 DPI。原件文件和 SHA-256 继续保留。
+
 服务器可每两小时运行 `bash /opt/resume-lan/app/deploy/ftp-health-check.sh`。巡检日志包含 Git 版本、容器和 API 健康、待消费任务、FTP 文件数、失败类别及磁盘用量。先验证一次健康状态，再配置计划任务定期追加日志。

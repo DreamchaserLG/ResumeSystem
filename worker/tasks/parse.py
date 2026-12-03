@@ -214,6 +214,8 @@ def process_resume(version_id: int):
             reason = "解析所需文件缺失，请核对本地原件和解析环境后重试"
         elif isinstance(exc, NoUsableResumeText):
             reason = "原件未提取到可用文字，请核对页面或扫描清晰度"
+        elif isinstance(exc, MemoryError):
+            reason = "解析内存不足，请核对扫描页尺寸或降低分辨率后重试"
         else:
             reason = "解析或字段抽取失败，请核对文件格式后重试"
         with owner_engine.begin() as cn:

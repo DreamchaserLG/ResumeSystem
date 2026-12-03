@@ -1,5 +1,8 @@
 FROM public.ecr.aws/docker/library/python:3.12-slim AS base
-ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1
+# 内网服务器直连 files.pythonhosted.org 下载大 wheel 易超时（imagesize 元数据解析报 versions: none），
+# 换用国内镜像源保证依赖安装稳定。
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1 \
+    PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 WORKDIR /srv
 COPY requirements.txt .
 RUN sed '/^# M3/,$d' requirements.txt >/tmp/requirements-api.txt \

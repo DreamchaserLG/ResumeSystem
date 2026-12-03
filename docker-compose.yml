@@ -85,7 +85,10 @@ services:
   # 脚本未进 api 镜像，按 retrieval-indexer 同款方式只读挂载。
   score-refresh:
     build: {context: ., dockerfile: deploy/Dockerfile, target: api}
-    environment: *app-env
+    environment:
+      <<: *app-env
+      # 脚本位于 /srv/scripts，python 的 sys.path[0] 不含 /srv，需显式补充才能 import app
+      PYTHONPATH: /srv
     command: ["python", "scripts/refresh_workspace_scores.py"]
     volumes:
       - "./scripts/refresh_workspace_scores.py:/srv/scripts/refresh_workspace_scores.py:ro"

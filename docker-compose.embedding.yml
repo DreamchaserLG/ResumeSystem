@@ -59,6 +59,9 @@ services:
   retrieval-indexer:
     image: ${EMBED_IMAGE:-resume-embed-cpu:latest}
     restart: unless-stopped
+    # 阶段语义：解析收口后由巡检脚本启动（--profile pipeline），常规部署不自动拉起，
+    # 避免与解析 worker 争 CPU。手动调试：docker compose ... --profile pipeline up -d retrieval-indexer
+    profiles: ["pipeline"]
     working_dir: /srv
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-resume}:${POSTGRES_PASSWORD:-resume}@pg:5432/${POSTGRES_DB:-resume}

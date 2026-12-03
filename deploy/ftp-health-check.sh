@@ -31,9 +31,9 @@ printf '解析进度 published=%s parsing=%s failed_current=%s\n' "${published:-
 if [[ ${parsing:-1} -eq 0 && ${queue:-1} -eq 0 ]]; then
   # 解析收口：启动向量化索引（幂等），随后对失败件做一次按批重试（日锁防重复）。
   if [[ $indexer_state != running ]]; then
-    # 容器仍在（含手动 stop 的 Exited）用 docker start；容器被移除则按 up.sh 同款文件列表重建。
+    # 容器仍在（含手动 stop 的 Exited）用 docker start；容器被移除则按 up.sh 同款文件列表重建（profiles 激活 pipeline）。
     docker start resume_lan-retrieval-indexer-1 >/dev/null 2>&1 || \
-      docker compose -p resume_lan -f app/docker-compose.yml -f app/docker-compose.ftp.yml \
+      docker compose -p resume_lan --profile pipeline -f app/docker-compose.yml -f app/docker-compose.ftp.yml \
         -f ../compose-lan.yml -f app/docker-compose.embedding.yml -f ../compose-isolation.yml \
         up -d --no-build retrieval-indexer >/dev/null
     indexer_state=running

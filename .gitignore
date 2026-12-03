@@ -30,3 +30,17 @@ dist/
 *.pfx
 .DS_Store
 .workbuddy/
+# AI 助手工具的本地配置与运行时产物，不入仓库。
+/.agents/
+/.claude/
+/.codex/
+/.codex-plugin/
+/.cursor/
+/.opencode/
+/.qoder/
+/.zcode/
+/opencode.json
+/out.jsonl
+/logos/.openlogos-guard
+/logos/.openlogos-sync.json
+/scripts/_probe_*.py

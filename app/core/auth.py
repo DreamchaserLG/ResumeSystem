@@ -28,6 +28,7 @@ class AuthContext:
     role: str                      # super_admin | dept_hr
     perm_version: int
     departments: list[int] = field(default_factory=list)
+    folder_prefixes: list[str] = field(default_factory=list)  # user_folder_perm 授权路径（'*'=全公司）
 
 
 SESSION_PREFIX = "rs:active-login:"
@@ -74,6 +75,7 @@ def create_session(user: dict, replace_login: str | None = None) -> tuple[str | 
     payload = {
         "user_id": user["id"], "email": user["email"], "display_name": user["display_name"],
         "role": user["role"], "departments": user["departments"], "perm_version": user["perm_version"],
+        "folder_prefixes": user.get("folder_prefixes", []),
         "created_at": int(time.time()), "login_id": uuid4().hex, "token_digest": _digest(token),
     }
     result = get_redis().eval(INSTALL_SESSION, 1, _session_key(user["id"]),
@@ -151,6 +153,7 @@ def require_auth(request: Request) -> AuthContext:
         role=sess["role"],
         perm_version=fresh,
         departments=[int(d) for d in sess.get("departments", [])],
+        folder_prefixes=[str(p) for p in sess.get("folder_prefixes", [])],
     )
 
 

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, provide, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   NLayout,
@@ -8,6 +8,7 @@ import {
   NLayoutContent,
 } from 'naive-ui'
 import {
+  ArrowBackOutline,
   BriefcaseOutline,
   DocumentsOutline,
   PeopleOutline,
@@ -50,6 +51,7 @@ onUnmounted(()=>{
   document.removeEventListener('visibilitychange',checkSession)
   siderEl?.removeEventListener('click',expandSider)
   clearInterval(sessionTimer)
+  removeScrollGuards.forEach(remove => remove())
 })
 const menuItems = computed(()=>[
   ...(auth.isSuperAdmin?[{label:'用户管理',key:'users',icon:PeopleOutline}]:[]),
@@ -62,6 +64,33 @@ const menuItems = computed(()=>[
   ] : []),
 ])
 const activeMenu = computed(() => route.name === 'job-candidates' ? 'jobs' : route.name === 'application-detail' ? 'applications' : route.name)
+/* 统一小返回：子页面（meta.back）在头部标题右侧显示，回历史上一页而非硬跳列表。
+   工作台页可注册页面内返回语义（如岗位管理的目录上一级），样式与位置不变。 */
+const pageBack = reactive<{ visible:boolean; label:string; run:()=>void }>({ visible:false, label:'返回上一级', run:()=>{} })
+provide('pageBack', pageBack)
+const showBack = computed(() => route.meta.back === true || pageBack.visible)
+const backLabel = computed(() => pageBack.visible ? pageBack.label : '返回上一页')
+function goBack() {
+  if (pageBack.visible) { pageBack.run(); return }
+  if (window.history.state?.back != null) router.back()
+  else router.push({ name: 'jobs' })
+}
+/* 返回保留状态：KeepAlive 缓存顶层工作台页（离开再回来不重置筛选/分页），
+   并按路由记忆滚动位置，返回时回到离开时的浏览点。 */
+const scrollMemory = new Map<string, number>()
+const scrollEl = () => document.querySelector('.n-layout-scroll-container')
+const removeScrollGuards = [
+  router.beforeEach((_to, from) => {
+    const el = scrollEl()
+    if (el) scrollMemory.set(from.fullPath, el.scrollTop)
+  }),
+  router.afterEach(to => {
+    void nextTick(() => requestAnimationFrame(() => requestAnimationFrame(() => {
+      const el = scrollEl()
+      if (el) el.scrollTop = scrollMemory.get(to.fullPath) ?? 0
+    })))
+  }),
+]
 /* 收起状态点侧边栏任意位置都展开，接近 GPT 的操作手感。 */
 function expandSider() { if (collapsed.value) collapsed.value = false }
 
@@ -146,6 +175,9 @@ function logout() {
       <NLayoutHeader v-if="route.name !== 'analysis'" bordered class="header">
         <div class="header-left">
           <span v-if="route.name !== 'analysis'" class="page-title">{{ (route.meta.title as string) ?? '' }}</span>
+          <button v-if="showBack" type="button" class="header-back" :title="backLabel" :aria-label="backLabel" @click="goBack">
+            <ArrowBackOutline aria-hidden="true"/>
+          </button>
         </div>
         <div class="header-right">
           <ProfileMenu @logout="logout"/>
@@ -155,7 +187,9 @@ function logout() {
       <NLayoutContent class="content recruiting-content" :class="{'analysis-content':route.name==='analysis'}" content-style="height:100%;">
         <RouterView v-slot="{ Component }">
           <Transition name="fade-slide" mode="out-in">
-            <component :is="Component" />
+            <KeepAlive include="JobsView">
+              <component :is="Component" />
+            </KeepAlive>
           </Transition>
         </RouterView>
       </NLayoutContent>
@@ -340,6 +374,24 @@ function logout() {
   background: var(--rs-primary);
   box-shadow: 0 0 0 4px var(--rs-primary-soft);
 }
+.header-back {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  padding: 0;
+  border: 1px solid rgba(215, 225, 229, .9);
+  border-radius: 50%;
+  background: #fff;
+  color: #3f5a68;
+  cursor: pointer;
+  transition: background-color var(--rs-motion-fast), border-color var(--rs-motion-fast), color var(--rs-motion-fast);
+}
+.header-back svg { width: 15px; height: 15px; }
+.header-back:hover { color: var(--rs-primary); border-color: var(--rs-primary); background: var(--rs-primary-soft); }
+.header-back:focus-visible { outline: 2px solid var(--rs-primary); outline-offset: 2px; }
 .header-right {
   display: flex;
   align-items: center;

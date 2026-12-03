@@ -13,7 +13,7 @@ const router = createRouter({
           meta: { title:'用户管理', role:'super_admin' } },
         { path: 'jobs', name: 'jobs', component: () => import('@/views/JobsView.vue'), meta: { title: '岗位管理' } },
         { path: 'jobs/:jobId(\\d+)/candidates', name:'job-candidates', component: () => import('@/views/JobCandidatesView.vue'),
-          meta: { title:'岗位候选人' } },
+          meta: { title:'岗位候选人', back: true } },
         { path: 'applications', name: 'applications', component: () => import('@/views/ApplicationsView.vue'),
           meta: { title:'简历管理' } },
         { path: 'talent', name: 'talent', component: () => import('@/views/TalentPoolView.vue'),

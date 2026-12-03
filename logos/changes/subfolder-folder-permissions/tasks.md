@@ -9,4 +9,5 @@
 
 ## [code] 代码实现
 
-（本段在 plan 段留空：本提案需要代码实现——admin.py 路径校验/同步、auth.py 会话 folder_prefixes、jobs.py 与 ftp_catalog.py 前缀可见性、UserManagementView.vue 层级选择器、clear 脚本补清——但 `[code]` 切片由 merge 后的 `slice-planner` 基于已合并规格和真实 UT/ST ID 统一规划。此处仅保留 `## [code]` 标题，勿提前填写切片项。）
+- [x] 单切片：实现子文件夹授权端到端闭环——迁移 055 落库；admin.py _resolve_folder_grants 放行任意层级路径（部门继承最近祖先）+ user_folder_perm 同步 + _folders_view 直读（遗留回退顶层映射）；auth.py 登录会话与 require_auth 携带 folder_prefixes；jobs.py 列表/单岗位前缀可见性分支；ftp_catalog.py list_folders 前缀可见集 + 祖先链；UserManagementView.vue 选择器层级化（全公司+顶层分组含子文件夹）与完整路径标签；clear 脚本补清 user_folder_perm。删后续自检：六维评分 7（跨前后端+DB 迁移+契约变更+9 用例），但授权链（表→会话→可见性→UI）互相咬死，任何横切都过不了删后续门，故单片。（覆盖 UT-S03-01..07、ST-S03-01..05）
+- [x] 接手续作修复（验证阶段发现的三个链路缺陷）：① remove_user 补 DELETE user_folder_perm（软删不触发 FK CASCADE，规格 UT-S03-06 要求级联清除）；② _folder_prefixes_of 改走 owner_engine（rs_app 自读 RLS 策略下未设 app.user_id 恒空，会话永远拿不到前缀）；③ create_session payload 漏带 folder_prefixes（写入侧/读取侧已加但存储层遗漏）；④ set_user_folders 路径集合变化（同部门换子文件夹）也递增 perm_version 失效旧会话；⑤ jobs.py 三处引用 ftp_catalog_folder 的 SQL 改为 owner 通道预计算 scoped/bound job_id 数组（该表对 rs_app 未授权，直接引用报权限拒绝 500）。测试补齐：tests/test_subfolder_permissions.py（12 用例）+ 旧测试 422→404 语义同步；全套 134 passed + vue-tsc 通过

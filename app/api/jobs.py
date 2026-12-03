@@ -6,7 +6,7 @@ from sqlalchemy import text
 
 from app.core.auth import AuthContext, require_auth, require_recruitment_access
 from app.core.cards import CardQuery, cards
-from app.core.db import rls_session
+from app.core.db import rls_session, owner_engine
 from app.core.screening import VISIBLE
 from app.core.vector_retrieval import JOB_CANDIDATE_SCOPE, retrieval
 from app.core.workflow import audit
@@ -24,6 +24,9 @@ REFERENCE_COLUMNS = """
 @router.get("")
 def list_jobs(auth: AuthContext = Depends(require_auth)):
     admin = auth.role == "super_admin"
+    # 子文件夹授权用户：绑定文件夹路径命中授权前缀才可见；未绑定文件夹的岗位按部门回退
+    folder_scoped = bool(auth.folder_prefixes) and "*" not in auth.folder_prefixes
+    prefix_params = {}
     if admin:
         counts = "SELECT job_id,application_count FROM admin_job_application_counts()"
         scope = ""
@@ -32,7 +35,19 @@ def list_jobs(auth: AuthContext = Depends(require_auth)):
             SELECT job_id,count(*) AS application_count FROM application
             WHERE deleted_at IS NULL AND handling_department_id=ANY(CAST(:deps AS bigint[])) GROUP BY job_id
         """
-        scope = """AND (j.department_id=ANY(CAST(:deps AS bigint[])) OR c.application_count>0)"""
+        if folder_scoped:
+            scoped_jobs, bound_jobs = _folder_bound_jobs(auth.folder_prefixes)
+            prefix_params = {"scoped_jobs": scoped_jobs, "bound_jobs": bound_jobs}
+            scope = """AND (c.application_count>0 OR j.id=ANY(CAST(:scoped_jobs AS bigint[]))
+                OR (NOT j.id=ANY(CAST(:bound_jobs AS bigint[]))
+                    AND j.department_id=ANY(CAST(:deps AS bigint[]))))"""
+        else:
+            scope = """AND (j.department_id=ANY(CAST(:deps AS bigint[])) OR c.application_count>0)"""
+    if folder_scoped:
+        manageable = """(CAST(:admin AS boolean) OR j.department_id=ANY(CAST(:deps AS bigint[]))
+            OR j.id=ANY(CAST(:scoped_jobs AS bigint[])))"""
+    else:
+        manageable = """(CAST(:admin AS boolean) OR j.department_id=ANY(CAST(:deps AS bigint[])))"""
     with rls_session(departments=None if admin else auth.departments, user_id=auth.user_id) as s:
         rows = s.execute(text(f"""
             WITH counts AS ({counts})
@@ -44,7 +59,7 @@ def list_jobs(auth: AuthContext = Depends(require_auth)):
                    coalesce(recruiter.id,CASE WHEN manager.total=1 THEN manager.only_id END) AS recruiter_user_id,
                    coalesce(recruiter.display_name,CASE WHEN manager.total=1 THEN manager.only_name END) AS department_recruiter_name,
                    coalesce(c.application_count,0) AS application_count,
-                   (CAST(:admin AS boolean) OR j.department_id=ANY(CAST(:deps AS bigint[]))) AS manageable,
+                   {manageable} AS manageable,
                    coalesce((SELECT jsonb_agg(jsonb_build_object('id',r.id,'name',r.name,'position',r.position)
                                               ORDER BY r.position)
                              FROM job_interview_round r WHERE r.job_id=j.id),'[]'::jsonb) AS rounds
@@ -60,7 +75,7 @@ def list_jobs(auth: AuthContext = Depends(require_auth)):
                 WHERE da.department_id=j.department_id
             ) manager ON true
             WHERE NOT j.hidden {scope} ORDER BY d.name,j.id
-        """), {"deps": auth.departments,"admin":admin}).mappings().all()
+        """), {"deps": auth.departments, "admin": admin, **prefix_params}).mappings().all()
         departments = s.execute(text("""
             SELECT d.id,d.name,d.company_id,c.name AS company_name,
                    coalesce((SELECT jsonb_agg(jsonb_build_object('id',u.id,'display_name',u.display_name)
@@ -83,7 +98,37 @@ def list_jobs(auth: AuthContext = Depends(require_auth)):
             "recruiters":recruiters}
 
 
+def _folder_bound_jobs(prefixes: list[str]) -> tuple[list[int], list[int]]:
+    """owner 通道预计算前缀可见岗位：返回 (命中前缀的岗位, 全部绑定文件夹的岗位)。
+
+    ftp_catalog_folder 对 rs_app 未授权（admin.py 设计决策：文件夹视图经 owner 通道计算），
+    RLS 查询内不能引用该表，故在此算成 job_id 集合后以数组传参。
+    """
+    with owner_engine.connect() as cn:
+        rows = cn.execute(text("""
+            SELECT job_id, (path=ANY(CAST(:prefixes AS text[]))
+                            OR path LIKE ANY(CAST(:patterns AS text[]))) AS hit
+            FROM ftp_catalog_folder WHERE present AND job_id IS NOT NULL
+        """), {"prefixes": prefixes,
+                "patterns": [p + "/%" for p in prefixes]}).all()
+    scoped = sorted({r[0] for r in rows if r[1]})
+    return scoped, sorted({r[0] for r in rows})
+
+
 def _visible_job(session, auth, job_id):
+    folder_scoped = bool(auth.folder_prefixes) and "*" not in auth.folder_prefixes
+    prefix_params: dict = {}
+    if folder_scoped:
+        scoped_jobs, bound_jobs = _folder_bound_jobs(auth.folder_prefixes)
+        prefix_params = {"scoped_jobs": scoped_jobs, "bound_jobs": bound_jobs}
+        # 子文件夹授权：绑定文件夹命中前缀 → 可见；未绑定文件夹的岗位按部门回退；
+        # 绑定了文件夹的岗位不再走部门规则（同部门兄弟子树隔离）
+        visible_clause = f"""j.id=ANY(CAST(:scoped_jobs AS bigint[])) OR (NOT j.id=ANY(CAST(:bound_jobs AS bigint[]))
+            AND j.department_id=ANY(CAST(:deps AS bigint[]))) OR EXISTS (
+            SELECT 1 FROM application a WHERE a.job_id=j.id AND {VISIBLE})"""
+    else:
+        visible_clause = f"""j.department_id=ANY(CAST(:deps AS bigint[])) OR EXISTS (
+            SELECT 1 FROM application a WHERE a.job_id=j.id AND {VISIBLE})"""
     job = session.execute(text(f"""
         SELECT j.id,j.title,j.status,j.department_id,j.jd,j.requirements,j.required_skills,j.experience_tags,
                j.recruitment_start,j.recruitment_end,j.target_date,d.name AS department_name,
@@ -91,9 +136,8 @@ def _visible_job(session, auth, job_id):
                {REFERENCE_COLUMNS}
         FROM job j JOIN department d ON d.id=j.department_id
         LEFT JOIN job_posting_reference ref ON ref.job_id=j.id
-        WHERE j.id=:id AND NOT j.hidden AND (j.department_id=ANY(CAST(:deps AS bigint[])) OR EXISTS (
-            SELECT 1 FROM application a WHERE a.job_id=j.id AND {VISIBLE}))
-    """), {"id":job_id,"deps":auth.departments}).mappings().one_or_none()
+        WHERE j.id=:id AND NOT j.hidden AND ({visible_clause})
+    """), {"id": job_id, "deps": auth.departments, **prefix_params}).mappings().one_or_none()
     if job is None:
         raise HTTPException(404,"岗位不存在或超出当前权限")
     return dict(job)

@@ -7,6 +7,7 @@ import pymupdf
 from app.parsing.ir import Page, ParsedDocument, Span
 from app.parsing.paragraphs import layout_break
 from app.parsing.reading_order import by_columns
+from app.parsing.watermark import is_platform_noise, is_watermark_text
 
 PARSER_VERSION = "pdf-text-v2"
 MIN_CHARS_PER_PAGE = 40  # 低于此值且含图 → 疑似扫描页
@@ -23,12 +24,22 @@ def parse_pdf(path: str) -> ParsedDocument:
         pd.pages.append(Page(pno, int(page.rect.width), int(page.rect.height)))
 
         text_dict = page.get_text("dict")
-        page_chars = sum(len(b.get("lines", [])) and sum(
-            len(l["spans"]) and sum(len(sp["text"]) for sp in l["spans"])
-            for l in b.get("lines", [])
-        ) or 0 for b in text_dict.get("blocks", []))
+        # 注意：必须先剔除水印再算正文长度。扫描版 PDF 的文本层往往只剩水印，
+        # 若按原始字符数判断，这些页会被误判为"有文本"，导致永远不走 OCR
+        # （真实库实测 2374 / 5040 就是这么漏掉的）。
+        body_chars = 0
+        for block in text_dict.get("blocks", []):
+            if block.get("type") != 0:
+                continue
+            for line in block.get("lines", []):
+                prev = ""
+                for sp in line.get("spans", []):
+                    sp_text = sp.get("text", "")
+                    if not is_watermark_text(sp_text) and not is_platform_noise(sp_text, prev):
+                        body_chars += len(sp_text.strip())
+                    prev = sp_text
 
-        if page_chars < MIN_CHARS_PER_PAGE and page.get_images():
+        if body_chars < MIN_CHARS_PER_PAGE and page.get_images():
             # 疑似扫描页：记录坐标框架，正文走 OCR（pipeline 阶段填充）
             pd.meta["ocr_pages"].append(pno)
             continue
@@ -38,6 +49,12 @@ def parse_pdf(path: str) -> ParsedDocument:
             x0, y0, x1, y1 = block["bbox"]
             lines = [("".join(sp["text"] for sp in line["spans"]).strip(), line["bbox"])
                      for line in block.get("lines", [])]
+            # FTP 导出的简历 PDF 内嵌水印指纹 + 平台编号噪声（见 app/parsing/watermark.py）
+            lines, wm_count, noise_count = _drop_noise_spans(block)
+            if wm_count:
+                pd.meta["watermark_spans"] = pd.meta.get("watermark_spans", 0) + wm_count
+            if noise_count:
+                pd.meta["platform_noise_spans"] = pd.meta.get("platform_noise_spans", 0) + noise_count
             lines = [(value, box) for value, box in lines if value]
             text = "\n".join(value for value, _ in lines)
             if not text:
@@ -77,6 +94,36 @@ def parse_pdf(path: str) -> ParsedDocument:
 def _compact_order(i: int, s: Span) -> Span:
     s.reading_order = i
     return s
+
+
+def _line_span_texts(block: dict) -> list[list[str]]:
+    """把文本块拆成「行 -> span 文本列表」，用于上下文判定。"""
+    return [
+        [sp.get("text", "") for sp in line.get("spans", [])]
+        for line in block.get("lines", [])
+    ]
+
+
+def _drop_noise_spans(block: dict) -> tuple[list[tuple[str, list[float]]], int, int]:
+    """剔除水印/平台噪声 span，返回 (行文本+bbox, 水印数, 噪声数)。"""
+    out: list[tuple[str, list[float]]] = []
+    wm = noise = 0
+    for line in block.get("lines", []):
+        kept: list[str] = []
+        prev = ""
+        for sp in line.get("spans", []):
+            text = sp.get("text", "")
+            if is_watermark_text(text):
+                wm += 1
+            elif is_platform_noise(text, prev):
+                noise += 1
+            else:
+                kept.append(text)
+            prev = text
+        value = "".join(kept).strip()
+        if value:
+            out.append((value, line["bbox"]))
+    return out, wm, noise
 
 
 def _looks_heading(block: dict, text: str) -> bool:

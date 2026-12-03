@@ -49,7 +49,7 @@ FOLDER_ALL = "*"
 
 
 def _resolve_folder_grants(connection, folder_paths: list[str] | None) -> set[int]:
-    """顶层文件夹 path 列表 → 部门 id 集合（翻译层，落库仍写 department_admin）。
+    """任意层级文件夹路径列表 → 部门 id 集合（翻译层，落库仍写 department_admin）。
 
     "*" 表示全公司 = 全部 active 部门；其余元素必须是 ftp_catalog_folder 中
     present、不含 "/" 且绑定了部门的顶层文件夹。
@@ -65,28 +65,54 @@ def _resolve_folder_grants(connection, folder_paths: list[str] | None) -> set[in
         raise HTTPException(422, "文件夹权限存在重复项")
     ids: set[int] = set()
     for path in folder_paths:
-        if "/" in path:
-            raise HTTPException(422, f"只能授予顶层文件夹：{path}")
-        row = connection.execute(text("""
-            SELECT department_id FROM ftp_catalog_folder
-            WHERE path=:p AND present AND strpos(path,'/')=0
-        """), {"p": path}).first()
+        row = connection.execute(text(
+            "SELECT department_id FROM ftp_catalog_folder WHERE path=:p AND present"),
+            {"p": path}).first()
         if row is None:
-            raise HTTPException(404, f"顶层文件夹不存在：{path}")
-        if row[0] is None:
-            raise HTTPException(422, f"顶层文件夹未绑定部门，无法授权：{path}")
-        ids.add(row[0])
+            raise HTTPException(404, f"文件夹不存在：{path}")
+        department = row[0]
+        if department is None:
+            # 继承最近祖先的部门（与 core/ftp_catalog named_department 语义一致）
+            parts = path.split("/")
+            for depth in range(len(parts) - 1, 0, -1):
+                ancestor = connection.execute(text(
+                    "SELECT department_id FROM ftp_catalog_folder WHERE path=:p AND present"),
+                    {"p": "/".join(parts[:depth])}).scalar_one_or_none()
+                if ancestor is not None:
+                    department = ancestor
+                    break
+        if department is None:
+            raise HTTPException(422, f"文件夹未绑定部门，无法授权：{path}")
+        ids.add(department)
     return ids
 
 
-def _folders_for_departments(connection, dept_ids: set[int], super_admin: bool) -> list[str]:
-    """部门授权集合 → 顶层文件夹视图；覆盖全部 active 部门或超管时为 ["*"]。"""
+def _store_folder_perm(connection, user_id: int, folder_paths: list[str] | None) -> None:
+    """全量重写授权路径事实源（owner 连接）。"""
+    connection.execute(text("DELETE FROM user_folder_perm WHERE user_id=:u"), {"u": user_id})
+    for path in (folder_paths or []):
+        connection.execute(text("""
+            INSERT INTO user_folder_perm(user_id,folder_path,granted_by)
+            VALUES(:u,:p,:g) ON CONFLICT DO NOTHING
+        """), {"u": user_id, "p": path, "g": None})
+
+
+def _folders_view(connection, user_id: int, dept_ids: set[int], super_admin: bool) -> list[str]:
+    """授权路径视图：user_folder_perm 忠实直读；'*'=全公司；仅遗留部门授权回退顶层映射。"""
+    if super_admin:
+        return [FOLDER_ALL]
+    paths = [row[0] for row in connection.execute(text(
+        "SELECT folder_path FROM user_folder_perm WHERE user_id=:u ORDER BY folder_path"),
+        {"u": user_id})]
+    if paths:
+        return paths
+    # 遗留回退：department_admin 有授权但无路径行 → 顶层文件夹映射
     active_count = connection.execute(
         text("SELECT count(*) FROM department WHERE status='active'")).scalar_one()
-    if super_admin or (dept_ids and len(dept_ids) >= active_count > 0):
-        return [FOLDER_ALL]
     if not dept_ids:
         return []
+    if len(dept_ids) >= active_count > 0:
+        return [FOLDER_ALL]
     rows = connection.execute(text("""
         SELECT path FROM ftp_catalog_folder
         WHERE present AND department_id=ANY(:ds) AND strpos(path,'/')=0
@@ -145,7 +171,9 @@ def create_user(body: CreateUserIn, auth: AuthContext = Depends(require_super_ad
         if folder_grants:
             audit(s, auth.user_id, "permission_grant", new_id,
                   {"folders": body.folder_paths or [], "departments": sorted(folder_grants)}, "user")
-        folders_view = _folders_for_departments(s, folder_grants, False)
+        if body.folder_paths:
+            _store_folder_perm(s, new_id, body.folder_paths)
+        folders_view = _folders_view(s, new_id, folder_grants, False)
     return {"user_id": new_id, "folders": folders_view}
 
 
@@ -200,6 +228,7 @@ def remove_user(user_id: int, auth: AuthContext = Depends(require_super_admin)):
     with owner_engine.begin() as cn:
         _lock_managed_account(cn, auth, user_id)
         cn.execute(text("DELETE FROM department_admin WHERE user_id=:id"), {"id": user_id})
+        cn.execute(text("DELETE FROM user_folder_perm WHERE user_id=:id"), {"id": user_id})
         cn.execute(text("DELETE FROM resume_original_grant WHERE user_id=:id"), {"id": user_id})
         cn.execute(text("DELETE FROM user_profile WHERE user_id=:id"), {"id": user_id})
         cn.execute(text("""
@@ -228,11 +257,15 @@ def set_user_folders(user_id: int, body: UserFoldersIn, auth: AuthContext = Depe
     """全量替换账号的文件夹权限（翻译为部门授权差量写入）。"""
     with owner_engine.begin() as s:
         _lock_managed_account(s, auth, user_id)
+        previous_paths = {row[0] for row in s.execute(
+            text("SELECT folder_path FROM user_folder_perm WHERE user_id=:u"), {"u": user_id})}
         current = {row[0] for row in s.execute(
             text("SELECT department_id FROM department_admin WHERE user_id=:u"), {"u": user_id})}
         desired = _resolve_folder_grants(s, body.folders)
         added, removed = desired - current, current - desired
-        if added or removed:
+        # 子文件夹授权（S03）：路径集合变化（即使部门不变，如同部门内换子文件夹）也须失效旧会话
+        desired_paths = set(body.folders) if any(body.folders) else set()
+        if added or removed or previous_paths != desired_paths:
             for department_id in sorted(added):
                 s.execute(text("""
                     INSERT INTO department_admin(department_id,user_id,granted_by)
@@ -250,7 +283,11 @@ def set_user_folders(user_id: int, body: UserFoldersIn, auth: AuthContext = Depe
             if removed:
                 audit(s, auth.user_id, "permission_revoke", user_id,
                       {"departments": sorted(removed)}, "user")
-        folders_view = _folders_for_departments(s, desired, False)
+            if not added and not removed:
+                audit(s, auth.user_id, "permission_grant", user_id,
+                      {"folders": [f for f in body.folders if f != FOLDER_ALL]}, "user")
+        _store_folder_perm(s, user_id, body.folders if any(body.folders) else None)
+        folders_view = _folders_view(s, user_id, desired, False)
     return {"ok": True, "folders": folders_view}
 
 
@@ -383,12 +420,12 @@ def settings(auth: AuthContext = Depends(require_super_admin)):
             "school_filters": "SELECT job_id,tag_code,reason FROM job_school_filter ORDER BY job_id,tag_code",
         }
         result = {key: [dict(row) for row in s.execute(text(query)).mappings()] for key, query in queries.items()}
-    # ftp_catalog_folder 对 rs_app 未授权，文件夹视图经 owner 通道计算
+    # ftp_catalog_folder / user_folder_perm 对 rs_app 未授权，文件夹视图经 owner 通道计算
     with owner_engine.connect() as owner:
         for row in result["users"]:
             dept_ids = set(row.pop("departments") or [])
             row["departments"] = sorted(dept_ids)
-            row["folders"] = _folders_for_departments(owner, dept_ids, row["super_admin"])
+            row["folders"] = _folders_view(owner, row["id"], dept_ids, row["super_admin"])
     return result
 
 
@@ -414,7 +451,7 @@ def organization(auth: AuthContext = Depends(require_super_admin)):
         for row in result["users"]:
             dept_ids = set(row.pop("departments") or [])
             row["departments"] = sorted(dept_ids)
-            row["folders"] = _folders_for_departments(s, dept_ids, row["super_admin"])
+            row["folders"] = _folders_view(s, row["id"], dept_ids, row["super_admin"])
         return result
 
 

@@ -24,6 +24,7 @@ import {
   ElInput,
   ElMessage,
   ElOption,
+  ElOptionGroup,
   ElSelect,
   ElTable,
   ElTableColumn,
@@ -94,10 +95,16 @@ const topFolders = computed(() =>
     .filter((item) => !item.path.includes("/") && item.department_id !== null)
     .map((item) => item.path),
 );
-const folderOptions = computed(() => [
-  { value: FOLDER_ALL, label: "全公司（全部文件夹）" },
-  ...topFolders.value.map((path) => ({ value: path, label: path })),
-]);
+// 层级选项：顶层分组（组头 = 顶层文件夹，须绑定部门方可授权）+ 其下全部子文件夹，
+// 子文件夹部门自动继承最近祖先（与后端 _resolve_folder_grants 语义一致）
+const folderGroups = computed(() =>
+  topFolders.value.map((top) => ({
+    top,
+    children: catalog.value.folders
+      .filter((item) => item.path.startsWith(top + "/"))
+      .map((item) => item.path),
+  })),
+);
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function folderTags(user: any): string[] {
   if (user.super_admin || user.folders.includes(FOLDER_ALL))
@@ -516,21 +523,39 @@ onBeforeUnmount(() => {
           :model-value="permValue"
           multiple
           filterable
-          aria-label="选择可访问的顶层文件夹"
+          aria-label="选择可访问的文件夹"
           placeholder="选择文件夹权限"
           @update:model-value="
             (value) => (permValue = syncFolderSelection(value as string[]))
           "
         >
-          <ElOption
-            v-for="option in folderOptions"
-            :key="option.value"
-            :value="option.value"
-            :label="option.label"
-          />
+          <ElOption :value="FOLDER_ALL" label="全公司（全部文件夹）" />
+          <ElOptionGroup
+            v-for="group in folderGroups"
+            :key="group.top"
+            :label="group.top"
+          >
+            <ElOption :value="group.top" :label="group.top">
+              <span class="folder-option-top"
+                >{{ group.top
+                }}<small>顶层，含全部子文件夹</small></span
+              >
+            </ElOption>
+            <ElOption
+              v-for="child in group.children"
+              :key="child"
+              :value="child"
+              :label="child"
+            >
+              <span class="folder-option-child">
+                <span aria-hidden="true">└</span
+                >{{ child.split("/").pop() }}<small>{{ child }}</small>
+              </span>
+            </ElOption>
+          </ElOptionGroup>
         </ElSelect>
         <p class="perm-hint">
-          勾选「全公司」将授予全部顶层文件夹；保存后该账号当前会话立即失效，需重新登录。
+          勾选「全公司」将授予全部文件夹；顶层与子文件夹可同时勾选（并集语义）。保存后该账号当前会话立即失效，需重新登录。
         </p>
         <p v-if="permError" class="hire-error" role="alert">{{ permError }}</p>
       </div>
@@ -612,7 +637,7 @@ onBeforeUnmount(() => {
               :model-value="account.folder_paths"
               multiple
               filterable
-              placeholder="选择可访问的顶层文件夹"
+              placeholder="选择可访问的文件夹"
               aria-label="新账号文件夹权限"
               @update:model-value="
                 (value) =>
@@ -621,12 +646,30 @@ onBeforeUnmount(() => {
                   ))
               "
             >
-              <ElOption
-                v-for="option in folderOptions"
-                :key="option.value"
-                :value="option.value"
-                :label="option.label"
-              />
+              <ElOption :value="FOLDER_ALL" label="全公司（全部文件夹）" />
+              <ElOptionGroup
+                v-for="group in folderGroups"
+                :key="group.top"
+                :label="group.top"
+              >
+                <ElOption :value="group.top" :label="group.top">
+                  <span class="folder-option-top"
+                    >{{ group.top
+                    }}<small>顶层，含全部子文件夹</small></span
+                  >
+                </ElOption>
+                <ElOption
+                  v-for="child in group.children"
+                  :key="child"
+                  :value="child"
+                  :label="child"
+                >
+                  <span class="folder-option-child">
+                    <span aria-hidden="true">└</span
+                    >{{ child.split("/").pop() }}<small>{{ child }}</small>
+                  </span>
+                </ElOption>
+              </ElOptionGroup>
             </ElSelect>
           </label>
           <label
@@ -944,6 +987,21 @@ onBeforeUnmount(() => {
   border-color: #c9e3dc;
   background: #e8f5f1;
   color: #116858;
+  font-weight: 600;
+}
+.folder-option-top,
+.folder-option-child {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.folder-option-top small,
+.folder-option-child small {
+  color: #9aa9b0;
+  font-size: 11.5px;
+}
+.folder-option-child > span:first-child {
+  color: #9aa9b0;
   font-weight: 600;
 }
 .perm-edit {

@@ -24,6 +24,9 @@ MIME = {
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
 }
+# 显式隔离 Markdown：FTP 上的 .md/.markdown 一律不读取——不进目录投影、不建简历、不解析，
+# 即使未来 MIME 放行也不生效（需求：所有 md 文档都不读取）。
+SKIPPED_SUFFIXES = {".md", ".markdown"}
 DOS_ENTRY = re.compile(r"^(\d{2}-\d{2}-\d{2,4})\s+(\d{1,2}:\d{2})\s*(AM|PM)\s+(<DIR>|\d+)\s+(.+)$", re.I)
 UNIX_ENTRY = re.compile(r"^([d-])[rwxstST-]{9}\s+\d+\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\S+\s+\S+\s+(.+)$")
 MODIFIED = re.compile(r"\d{14}(?:\.\d+)?")
@@ -84,7 +87,10 @@ def join(parent, name):
 
 
 def file_mime(name):
-    return MIME.get(PurePosixPath(name).suffix.lower())
+    suffix = PurePosixPath(name).suffix.lower()
+    if suffix in SKIPPED_SUFFIXES:
+        return None
+    return MIME.get(suffix)
 
 
 def check_root(entries):

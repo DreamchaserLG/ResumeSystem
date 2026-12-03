@@ -532,7 +532,8 @@ def transfer_options(application_id: int, auth: AuthContext = Depends(require_re
 
 
 @router.post("/applications/{application_id}/transfer")
-def transfer(application_id: int, body: Transfer, auth: AuthContext = Depends(require_recruitment_access)):
+def transfer(application_id: int, body: Transfer, background: BackgroundTasks,
+             auth: AuthContext = Depends(require_recruitment_access)):
     with owner_engine.begin() as cn:
         row = application_lock(cn, application_id, auth)
         expect_revision(row, body.workflow_version)
@@ -562,7 +563,12 @@ def transfer(application_id: int, body: Transfer, auth: AuthContext = Depends(re
             "to_stage": "review", "reason": reason,
         })
         bump_search(cn)
-    return {"job_id": body.job_id, "stage": stage("review"), "workflow_version": version, "remains_visible": target in auth.departments}
+    # 响应后异步重算目标岗位的匹配分（缓存键含 job_id，调剂后已失效）。
+    from worker.tasks.workspace_matches import queue_transfer_match
+
+    background.add_task(queue_transfer_match, auth, application_id, body.job_id)
+    return {"job_id": body.job_id, "stage": stage("review"), "workflow_version": version,
+            "remains_visible": target in auth.departments, "match_recompute": True}
 
 
 @router.post("/applications/{application_id}/purge")

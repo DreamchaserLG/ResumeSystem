@@ -14,7 +14,7 @@ from app.core.auth import (
     delete_session,
     require_auth,
 )
-from app.core.db import SessionLocal
+from app.core.db import SessionLocal, owner_engine
 from app.core.security import verify_password
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -74,6 +74,7 @@ def login(body: LoginIn):
         "display_name": row.display_name,
         "role": role,
         "departments": departments,
+        "folder_prefixes": _folder_prefixes_of(row.id) if role == "dept_hr" else [],
         "perm_version": int(row.perm_version),
     }
     token, payload, conflict = create_session(user, body.replace_login)
@@ -138,6 +139,22 @@ def _departments_of(user_id: int) -> list[int]:
         return [int(r[0]) for r in rows]
     finally:
         s.close()
+
+
+def _folder_prefixes_of(user_id: int) -> list[str]:
+    """user_folder_perm 授权路径（'*'=全公司）；遗留部门授权无路径行返回空。
+
+    经 owner 通道读：该表对 rs_app 是自读 RLS（未设 app.user_id 时不可见），
+    登录构建会话属鉴权面操作，与 admin.py:416 的设计注释一致。
+    """
+    with owner_engine.connect() as s:
+        return [
+            str(r[0])
+            for r in s.execute(
+                text("SELECT folder_path FROM user_folder_perm WHERE user_id = :i ORDER BY folder_path"),
+                {"i": user_id},
+            ).fetchall()
+        ]
 
 
 def _department_names(ids: list[int]) -> list[str]:

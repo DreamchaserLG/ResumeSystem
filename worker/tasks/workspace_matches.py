@@ -7,7 +7,7 @@ from redis.exceptions import RedisError
 
 from app.core.auth import AuthContext
 from app.core.cache import get_redis
-from app.core.cards import warm_workspace_matches
+from app.core.cards import warm_transfer_match, warm_workspace_matches
 from app.core.db import owner_engine, rls_session
 from app.core.screening import UNLOCK
 from app.core.workflow import fresh_departments
@@ -41,6 +41,31 @@ def queue_workspace_matches(auth):
     except Exception as error:
         logger.warning("简历匹配刷新任务暂时无法加入队列，异常类型：%s", type(error).__name__)
         _release(lock, token)
+
+
+def queue_transfer_match(auth, application_id, job_id):
+    """调剂成功后调度单条匹配重算：只需预热该（申请, 目标岗位）组合。"""
+    try:
+        refresh_transfer_match.apply_async(
+            args=[auth.user_id, auth.role, auth.perm_version, sorted(set(auth.departments)),
+                  application_id, job_id],
+            expires=120, retry=False,
+        )
+    except Exception as error:
+        logger.warning("调剂匹配重算任务暂时无法加入队列，异常类型：%s", type(error).__name__)
+
+
+@celery_app.task(name="worker.refresh_transfer_match", ignore_result=True,
+                 soft_time_limit=60, time_limit=70)
+def refresh_transfer_match(user_id, role, perm_version, expected_departments, application_id, job_id):
+    try:
+        auth = AuthContext(user_id, "", "", role, perm_version, expected_departments)
+        with owner_engine.begin() as connection:
+            departments = fresh_departments(connection, auth)
+        with rls_session(departments=departments, user_id=user_id, repeatable_read=True) as session:
+            warm_transfer_match(session, departments, application_id, job_id)
+    except HTTPException:
+        return
 
 
 @celery_app.task(name="worker.refresh_workspace_matches", ignore_result=True,

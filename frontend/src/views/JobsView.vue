@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, inject, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { BriefcaseOutline, FolderOpenOutline, SearchOutline, AddOutline, SyncOutline, EllipsisHorizontal, ArrowUpOutline } from '@vicons/ionicons5'
+import { BriefcaseOutline, FolderOpenOutline, SearchOutline, AddOutline, SyncOutline, EllipsisHorizontal } from '@vicons/ionicons5'
 import { ElButton, ElDialog, ElDrawer, ElDropdown, ElDropdownMenu, ElDropdownItem, ElInput, ElSelect, ElOption, ElTable, ElTableColumn, ElTag, ElPagination, ElMessage } from 'element-plus'
 import { api } from '@/api/client'
 import { dateLabel, jobStatusLabel, jobStatusOptions, type Job } from '@/api/hr'
@@ -24,7 +24,7 @@ const syncing = ref(false)
 let syncTimer: ReturnType<typeof setTimeout> | undefined
 let refreshTimer: ReturnType<typeof setInterval> | undefined
 let mounted = true
-onBeforeUnmount(()=>{ mounted=false; clearTimeout(syncTimer); clearInterval(refreshTimer) })
+onBeforeUnmount(()=>{ mounted=false; clearTimeout(syncTimer); clearInterval(refreshTimer); if(pageBack) pageBack.visible=false })
 const auth = useAuthStore()
 const route = useRoute()
 const directory = ref<JobDirectory>({items:[],departments:[],companies:[],recruiters:[]})
@@ -128,6 +128,17 @@ function goUp() {
   }
   if (current.value) openFolder(current.value.parent)
 }
+/* 头部统一小返回接管「返回上一级」：显隐跟随目录层级/选中态，离开页面时释放。 */
+const pageBack = inject<{ visible:boolean; label:string; run:()=>void }>('pageBack')
+function syncPageBack() {
+  if (pageBack) pageBack.visible = Boolean(current.value) || selectedJob.value!==undefined
+}
+if (pageBack) {
+  pageBack.run = goUp
+  pageBack.label = '返回上一级'
+  watch([location,()=>selectedJob.value], syncPageBack)
+  syncPageBack()
+}
 const counts = computed(()=>[
   { title:'全部岗位', value:directory.value.items.length, filter:'' },
   { title:'进行中', value:directory.value.items.filter(job=>job.status==='open').length, filter:'open' },
@@ -163,8 +174,9 @@ async function load() {
   catch(error){loadError.value=(error as Error).message}
   finally{loading.value=false}
 }
-onMounted(()=>{
-  void load()
+/* KeepAlive 缓存本页：离开时停目录轮询，回来时恢复，避免后台空跑。 */
+function startRefresh(){
+  clearInterval(refreshTimer)
   refreshTimer=setInterval(async()=>{
     if (document.hidden || !catalog.value.enabled || loading.value || syncing.value) return
     try {
@@ -174,7 +186,13 @@ onMounted(()=>{
       // 页面操作和手动同步会显示请求错误。
     }
   },30000)
+}
+onMounted(()=>{
+  void load()
+  startRefresh()
 })
+onActivated(()=>{ if(!refreshTimer) startRefresh(); syncPageBack() })
+onDeactivated(()=>{ clearInterval(refreshTimer); refreshTimer=undefined; if(pageBack) pageBack.visible=false })
 function openJob(mode:typeof drawerMode.value,job:Job) {
   drawerMode.value=mode
   active.value=job
@@ -305,7 +323,8 @@ function dateText(value:string) {
 
 <template>
   <main class="hire-page jobs-page">
-    <header class="hire-heading">
+    <!-- 大标题与统计卡片只在目录首页显示；点进部门/文件夹后聚焦该层级内容。 -->
+    <header v-if="!current" class="hire-heading">
       <div><h1>岗位管理</h1><p>管理招聘岗位、所属组织与招聘计划</p></div>
       <div class="hire-toolbar">
         <ElButton v-if="auth.isSuperAdmin" type="primary" :icon="SyncOutline" :loading="syncing"
@@ -313,7 +332,7 @@ function dateText(value:string) {
       </div>
     </header>
 
-    <div class="job-metrics hire-surface" aria-label="按招聘状态查看岗位">
+    <div v-if="!current" class="job-metrics hire-surface" aria-label="按招聘状态查看岗位">
       <button v-for="metric in counts" :key="metric.filter" type="button" :aria-pressed="status===metric.filter"
         @click="status=metric.filter">
         <span>{{ metric.title }}</span><strong>{{ metric.value }}</strong>
@@ -323,8 +342,6 @@ function dateText(value:string) {
     <p v-if="loadError" class="hire-error" role="alert">{{ loadError }} <button class="hire-inline-button" @click="load">重试</button></p>
     <section class="hire-surface job-board" aria-label="招聘岗位">
       <div class="job-location">
-        <ElButton v-if="current || selectedJob!==undefined" class="job-back" :icon="ArrowUpOutline"
-          @click="goUp">返回上一级</ElButton>
         <nav aria-label="岗位目录">
           <button type="button" class="hire-inline-button" @click="openFolder('')">岗位目录</button>
           <template v-for="folder in breadcrumbs" :key="folder.key">
@@ -631,7 +648,6 @@ function dateText(value:string) {
 .round-edit {margin-top:8px;display:flex;align-items:center;gap:8px;font-size:13px}
 .round-edit button {flex:none}
 .job-location {display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid var(--hire-line)}
-.job-back {flex:none}
 .job-location nav {display:flex;align-items:center;gap:8px;flex:1;flex-wrap:wrap}
 .job-location nav span {color:var(--hire-muted)}
 .job-create-actions {display:flex;align-items:center;gap:8px;margin-inline-start:auto;flex:none}

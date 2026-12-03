@@ -116,8 +116,9 @@ def test_UT_S01_03_invalid_folders_rejected_without_change():
             path = f"/api/v1/admin/users/{user['user_id']}/folders"
             missing = client.put(path, json={"folders": ["不存在的目录-x"]}, headers=headers)
             assert missing.status_code == 404
+            # 子文件夹权限（S03）后：不存在的任意层级路径 → 404（不再限制只能授予顶层）
             nested = client.put(path, json={"folders": [context["folder_a"] + "/子目录"]}, headers=headers)
-            assert nested.status_code == 422
+            assert nested.status_code == 404
             unbound = client.put(path, json={"folders": [context["folder_free"]]}, headers=headers)
             assert unbound.status_code == 422
             mixed = client.put(path, json={"folders": ["*", context["folder_a"]]}, headers=headers)
@@ -313,16 +314,21 @@ def test_ST_S01_03_all_company_grant_sees_every_folder_and_job():
 
 def test_ST_S01_04_clear_grants_script_is_idempotent():
     snapshot = None
+    perm_snapshot = None
     try:
         with owner_engine.begin() as db:
             snapshot = db.execute(text(
                 "SELECT department_id,user_id,granted_by FROM department_admin")).all()
+            # 脚本同时清零 user_folder_perm（S03 起），一并快照以便恢复
+            perm_snapshot = db.execute(text(
+                "SELECT user_id,folder_path,granted_by FROM user_folder_perm")).all()
         script = Path("scripts/clear_department_grants.sql").read_text(encoding="utf-8")
         for _ in range(2):
             with owner_engine.begin() as db:
                 db.execute(text(script))
         with owner_engine.connect() as db:
             assert db.execute(text("SELECT count(*) FROM department_admin")).scalar_one() == 0
+            assert db.execute(text("SELECT count(*) FROM user_folder_perm")).scalar_one() == 0
     finally:
         if snapshot is not None:
             with owner_engine.begin() as db:
@@ -331,6 +337,11 @@ def test_ST_S01_04_clear_grants_script_is_idempotent():
                         INSERT INTO department_admin(department_id,user_id,granted_by)
                         VALUES(:d,:u,:g) ON CONFLICT DO NOTHING
                     """), {"d": row[0], "u": row[1], "g": row[2]})
+                for row in perm_snapshot or []:
+                    db.execute(text("""
+                        INSERT INTO user_folder_perm(user_id,folder_path,granted_by)
+                        VALUES(:u,:p,:g) ON CONFLICT DO NOTHING
+                    """), {"u": row[0], "p": row[1], "g": row[2]})
 
 
 def test_ST_S01_05_legacy_department_endpoints_stay_compatible():

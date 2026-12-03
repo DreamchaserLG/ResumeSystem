@@ -52,6 +52,15 @@ class MemorySource:
         self.versions[ftp.join(folder, name)] = "20260822000000"
 
 
+def test_file_mime_skips_markdown():
+    # 所有 Markdown 文档一律不读取：不进目录投影、不建简历、不解析。
+    assert ftp.file_mime("岗位说明.md") is None
+    assert ftp.file_mime("README.MARKDOWN") is None
+    assert ftp.file_mime("简历.PDF") == "application/pdf"
+    assert ftp.file_mime("简历.docx") == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    assert ftp.file_mime("说明.txt") is None
+
+
 def test_windows_listing_fallback_and_filename_rules():
     class IIS:
         def mlsd(self, path, facts):

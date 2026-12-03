@@ -241,6 +241,26 @@ def warm_workspace_matches(session, departments):
         workspace_matches(session, departments, applications[offset:offset + 256], policy, allowed, month)
 
 
+def warm_transfer_match(session, departments, application_id, job_id) -> bool:
+    """调剂后预热单个申请在目标岗位的匹配分缓存。
+
+    workspace_matches 的缓存键含 job_id，调剂后自然失效；worker 精准重算该
+    （申请, 岗位）组合并写回缓存，避免简历管理页展示「匹配度更新中」。若申请
+    已不在该岗位（例如又被调剂走）则跳过，返回是否成功产出匹配分。
+    """
+    session.execute(text("SET LOCAL jit=off"))
+    policy, allowed = card_policy(session)
+    row = session.execute(text(f"""
+        SELECT {SCORE_INDEX_COLUMNS}
+        FROM application a {SCORE_INDEX_JOINS}
+        WHERE {VISIBLE} AND a.id=:application AND a.job_id=:job AND a.status<>'closed'
+    """), {**SCORE_INDEX_PARAMS, "policy": policy, "deps": departments,
+           "application": application_id, "job": job_id}).first()
+    if row is None:
+        return False
+    return workspace_matches(session, departments, [row], policy, allowed, end_month()).get(application_id) is not None
+
+
 def cards(session, auth, request, *, show_match=False, card_matches=False, talent_pool=False, talent_status=None,
           talent_entered_month=None, talent_onboarded_month=None, talent_id=None,
           ranked_ids=None, unassigned_only=False, compact=False, defer_matches=None):

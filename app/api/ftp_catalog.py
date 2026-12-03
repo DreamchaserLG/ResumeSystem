@@ -59,7 +59,19 @@ def list_folders(auth: AuthContext = Depends(require_auth)):
             """)).mappings()
         }
     visible = set(folders) if admin else set()
-    if not admin:
+    prefixes = auth.folder_prefixes
+    if admin or "*" in prefixes:
+        visible = set(folders)
+    elif prefixes:
+        # 子文件夹授权：可见集 = 命中前缀的目录（含授权目录自身）+ 祖先链
+        for path in folders:
+            if path in prefixes or any(path.startswith(p + "/") for p in prefixes):
+                visible.add(path)
+                parent = path.rpartition("/")[0]
+                while parent and parent not in visible:
+                    visible.add(parent)
+                    parent = parent.rpartition("/")[0]
+    else:
         for path, folder in folders.items():
             if folder["department_id"] in scope:
                 while path and path not in visible:

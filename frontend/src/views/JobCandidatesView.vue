@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ArrowBackOutline, DocumentTextOutline } from '@vicons/ionicons5'
-import { ElButton, ElDialog, ElPagination, ElSelect, ElOption, ElTag, ElTooltip } from 'element-plus'
+import { DocumentTextOutline } from '@vicons/ionicons5'
+import { ElButton, ElDialog, ElInput, ElMessage, ElOptionGroup, ElPagination, ElSelect, ElOption, ElTag, ElTooltip } from 'element-plus'
 import { api } from '@/api/client'
 import { jobStatusLabel, label, locationText, schoolTagLabels, targetRoleLabel, type JobCandidatePage,
-  type JobEvidenceReport, type JobEvidenceSource, type ResumeCard } from '@/api/hr'
+  type JobEvidenceReport, type JobEvidenceSource, type ResumeCard, type TransferJob } from '@/api/hr'
 import JobMatchDetails from '@/components/JobMatchDetails.vue'
 import JobPostingDetails from '@/components/JobPostingDetails.vue'
 import ResumeBook from '@/components/ResumeBook.vue'
@@ -44,6 +44,8 @@ async function load() {
     data.value=result
     selectedId.value=undefined; releaseAvatars()
     void loadAvatars(result.items,seq)
+    /* 调剂目标列表进页直显：首个候选人可作 options 查询键（同页候选人同岗位，排除项一致）。 */
+    if(!transferLoaded.value && !transferLoading.value && result.items.length) void ensureTransferJobs(result.items[0].id)
   } catch (cause) {
     if(seq===requestSequence) {error.value=(cause as Error).message;data.value=undefined;releaseAvatars()}
   }
@@ -86,6 +88,114 @@ function changePool(value:'linked'|'unassigned') {
   selectedId.value=undefined
   reportVisible.value=false
 }
+
+/* —— 调剂：候选人拖拽或行内「调整到」转移到其他岗位，成功后异步重算匹配度 —— */
+const transferJobs=ref<TransferJob[]>([])
+const transferLoaded=ref(false)
+const transferLoading=ref(false)
+const transferDialog=ref(false)
+const transferApp=ref<CandidateRow>()
+const transferJobId=ref<number|''>('')
+const transferReason=ref('')
+const transferBusy=ref(false)
+const transferError=ref('')
+const dropJobId=ref<number>()
+const dragScale=ref(new Map<number,number>())
+let dragging:CandidateRow|undefined
+let scaleRaf=0
+function resetDragScale() {
+  if(scaleRaf) {cancelAnimationFrame(scaleRaf);scaleRaf=0}
+  dragScale.value=new Map()
+}
+function onSideDragOver(event:DragEvent) {
+  /* 磁性放大：按光标到各岗位卡片中心的距离衰减缩放（近大远小），
+     最近项同时作为投放目标高亮；rAF 节流避免 dragover 高频重算。 */
+  if(!dragging) return
+  if(scaleRaf) return
+  const x=event.clientX, y=event.clientY
+  scaleRaf=requestAnimationFrame(()=>{
+    scaleRaf=0
+    const items=Array.from(document.querySelectorAll<HTMLElement>('.transfer-target[data-job-id]'))
+    let nearest={id:-1, dist:Number.POSITIVE_INFINITY}
+    const next=new Map<number,number>()
+    for(const el of items){
+      const id=Number(el.dataset.jobId)
+      const rect=el.getBoundingClientRect()
+      const dist=Math.hypot(x-(rect.left+rect.width/2), y-(rect.top+rect.height/2))
+      const scale=1+0.09*Math.max(0,1-dist/150)
+      if(scale>1.001) next.set(id,scale)
+      if(dist<nearest.dist) nearest={id,dist}
+    }
+    dragScale.value=next
+    if(nearest.id>0) dropJobId.value=nearest.id
+  })
+}
+async function ensureTransferJobs(applicationId:number) {
+  /* 同页候选人同属一个岗位，options 排除项一致，首次交互加载一次全页共享。 */
+  if(transferLoaded.value || transferLoading.value) return
+  transferLoading.value=true
+  try {
+    transferJobs.value=(await api.get<{items:TransferJob[]}>('/hr/applications/'+applicationId+'/transfer-options')).items
+    transferLoaded.value=true
+  } catch(cause) { transferError.value=(cause as Error).message }
+  finally { transferLoading.value=false }
+}
+function openTransfer(row:CandidateRow, presetJob?:number) {
+  transferApp.value=row
+  transferJobId.value=presetJob ?? ''
+  transferReason.value=''
+  transferError.value=''
+  transferDialog.value=true
+  void ensureTransferJobs(row.id)
+}
+async function confirmTransfer() {
+  const application=transferApp.value
+  if(!application || !transferJobId.value) return
+  transferBusy.value=true; transferError.value=''
+  try {
+    const result=await api.post<{job_id:number; remains_visible:boolean}>(
+      '/hr/applications/'+application.id+'/transfer',
+      {job_id:transferJobId.value, reason:transferReason.value, workflow_version:application.workflow_version})
+    const target=transferJobs.value.find(job=>job.id===result.job_id)
+    ElMessage.success('已调整至「'+(target?.title||'目标岗位')+'」，匹配度正在重新计算')
+    transferDialog.value=false
+    transferLoaded.value=false
+    void load()
+  } catch(cause) { transferError.value=(cause as Error).message }
+  finally { transferBusy.value=false }
+}
+function onDragStart(event:DragEvent,row:CandidateRow) {
+  dragging=row
+  resetDragScale()
+  event.dataTransfer?.setData('text/plain',String(row.id))
+  if(event.dataTransfer) event.dataTransfer.effectAllowed='move'
+}
+function onDragEnd() {
+  dragging=undefined; dropJobId.value=undefined; resetDragScale()
+}
+function onDrop(job:TransferJob) {
+  const row=dragging
+  dragging=undefined; dropJobId.value=undefined; resetDragScale()
+  if(row) openTransfer(row,job.id)
+}
+function onDropZone() {
+  /* 光标落在卡片间隙时：按磁性最近项预选目标岗位。 */
+  const row=dragging
+  const preset=dropJobId.value ?? undefined
+  dragging=undefined; dropJobId.value=undefined; resetDragScale()
+  if(row) openTransfer(row,preset)
+}
+/* 目标岗位按部门分级：保持后端排序（当前部门在前），分组供列表与下拉共用。 */
+const transferGroups=computed(()=>{
+  const groups:{name:string; jobs:TransferJob[]}[]=[]
+  const index=new Map<string,{name:string; jobs:TransferJob[]}>()
+  for(const job of transferJobs.value){
+    let group=index.get(job.department_name)
+    if(!group){ group={name:job.department_name,jobs:[]}; index.set(job.department_name,group); groups.push(group) }
+    group.jobs.push(job)
+  }
+  return groups
+})
 
 const profileName=computed(()=>selected.value?.name || '申请 #'+(selected.value?.id ?? '—'))
 const report=ref<JobEvidenceReport>()
@@ -159,25 +269,50 @@ onBeforeUnmount(()=>{requestSequence++;reportSequence++;releaseAvatars()})
 <template>
   <main class="hire-page job-candidates-page">
     <header class="hire-heading job-candidates-heading">
-      <div><h1>{{ data?.job.title || '岗位候选人' }}</h1><p v-if="data">{{ data.job.department_name }} · {{ data.job.category || '关联候选人' }}</p></div>
+      <div>
+        <h1>{{ data?.job.title || '岗位候选人' }}</h1>
+        <p v-if="data">{{ data.job.department_name }} · {{ data.job.category || '关联候选人' }}</p>
+      </div>
       <div class="job-heading-actions">
         <ElTag v-if="data" :type="data.job.status==='open'?'success':data.job.status==='paused'?'warning':'info'" effect="light">{{ jobStatusLabel(data.job.status) }}</ElTag>
-        <ElTooltip content="返回岗位管理" placement="bottom"><ElButton circle aria-label="返回岗位管理" @click="router.push({name:'jobs'})"><ArrowBackOutline aria-hidden="true"/></ElButton></ElTooltip>
       </div>
     </header>
     <p v-if="error" class="hire-error" role="alert">{{ error }} <ElButton text type="primary" @click="load">重试</ElButton></p>
     <p v-else-if="!data" class="hire-muted" role="status">正在加载候选人…</p>
     <template v-if="data">
-      <section class="hire-surface candidate-job-summary" aria-label="岗位要求概览">
-        <div><span>{{ data.job.recruitment_window_is_reference ? '招聘期限 · 参考排期' : '招聘期限' }}</span><strong>{{ data.job.recruitment_start || '未设置' }} 至 {{ data.job.recruitment_end || '未设置' }}</strong></div>
-        <div><span>必备技能</span><div class="job-tags"><ElTag v-for="tag in data.job.required_skills" :key="tag" effect="plain" size="small">{{ tag }}</ElTag><strong v-if="!data.job.required_skills.length">未设置</strong></div></div>
-        <div><span>工作经验要求</span><div class="job-tags"><ElTag v-for="tag in data.job.experience_tags" :key="tag" effect="plain" size="small">{{ tag }}</ElTag><strong v-if="!data.job.experience_tags.length">未设置</strong></div></div>
-      </section>
-      <details v-if="data.job.jd || data.job.requirements" class="hire-surface candidate-posting">
-        <summary>岗位职责、任职要求与来源</summary>
-        <JobPostingDetails :job="data.job"/>
-      </details>
       <section class="candidate-workbench" :class="{ 'report-collapsed':!reportVisible }" :aria-busy="loading">
+        <aside class="hire-surface job-side-panel" aria-label="岗位信息与调整目标">
+          <div class="side-field"><span>{{ data.job.recruitment_window_is_reference ? '招聘期限 · 参考排期' : '招聘期限' }}</span><strong>{{ data.job.recruitment_start || '未设置' }} 至 {{ data.job.recruitment_end || '未设置' }}</strong></div>
+          <div class="side-field"><span>必备技能</span><div class="job-tags"><ElTag v-for="tag in data.job.required_skills" :key="tag" effect="plain" size="small">{{ tag }}</ElTag><strong v-if="!data.job.required_skills.length">未设置</strong></div></div>
+          <div class="side-field"><span>工作经验要求</span><div class="job-tags"><ElTag v-for="tag in data.job.experience_tags" :key="tag" effect="plain" size="small">{{ tag }}</ElTag><strong v-if="!data.job.experience_tags.length">未设置</strong></div></div>
+          <details v-if="data.job.jd || data.job.requirements" class="side-posting">
+            <summary>岗位职责、任职要求与来源</summary>
+            <JobPostingDetails :job="data.job"/>
+          </details>
+          <section class="transfer-targets" aria-label="调整到其他岗位" @dragover.prevent="onSideDragOver" @drop.prevent="onDropZone">
+            <header class="transfer-targets-title">
+              <h3>调整到其他岗位</h3>
+              <p>把右侧候选人拖到目标岗位，或用其「调整到」按钮。</p>
+            </header>
+            <p v-if="transferLoading" class="hire-muted" role="status">正在加载可选岗位…</p>
+            <p v-else-if="transferLoaded && !transferJobs.length" class="hire-muted">暂无其他开放岗位。</p>
+            <p v-else-if="!transferLoaded" class="hire-muted">候选人加载后此处显示可选岗位。</p>
+            <ul v-else class="transfer-target-list">
+              <li v-for="group in transferGroups" :key="group.name" class="transfer-group">
+                <span class="transfer-group-name">{{ group.name }}</span>
+                <ul class="transfer-group-jobs">
+                  <li v-for="job in group.jobs" :key="job.id" class="transfer-target"
+                      :data-job-id="job.id"
+                      :class="{ 'drop-active':dropJobId===job.id }"
+                      :style="{ transform:`scale(${dragScale.get(job.id) ?? 1})` }"
+                      @drop.prevent="onDrop(job)">
+                    <strong>{{ job.title }}</strong>
+                  </li>
+                </ul>
+              </li>
+            </ul>
+          </section>
+        </aside>
         <section class="hire-surface candidate-job-list">
           <header class="candidates-title">
             <div>
@@ -204,7 +339,7 @@ onBeforeUnmount(()=>{requestSequence++;reportSequence++;releaseAvatars()})
           </nav>
           <div class="candidate-grid-head" aria-hidden="true"><span>候选人</span><span>岗位匹配度</span></div>
           <div v-if="data.items.length" class="candidate-rows" role="list" aria-label="关联候选人列表">
-            <article v-for="row in data.items" :key="row.id" class="candidate-row" :class="{selected:row.id===selected?.id}" role="listitem" tabindex="0" @click="selectCandidate(row)" @keydown.enter="selectCandidate(row)">
+            <article v-for="row in data.items" :key="row.id" class="candidate-row" :class="{selected:row.id===selected?.id,'drag-enabled':pool==='linked'}" role="listitem" tabindex="0" :draggable="pool==='linked'" @dragstart="onDragStart($event,row)" @dragend="onDragEnd" @click="selectCandidate(row)" @keydown.enter="selectCandidate(row)">
               <div class="candidate-person">
                 <span class="candidate-avatar" aria-hidden="true"><img v-if="avatars.get(row.id)" :src="avatars.get(row.id)" alt=""><i v-else>{{ (row.name || '申').slice(0,2) }}</i></span>
                 <div class="candidate-person-info">
@@ -222,6 +357,7 @@ onBeforeUnmount(()=>{requestSequence++;reportSequence++;releaseAvatars()})
                 </template>
                 <span v-else-if="row.retrieval_status">{{ retrievalLabels[row.retrieval_status] }}</span>
                 <span v-else class="progress-empty">待评分</span>
+                <button v-if="pool==='linked'" type="button" class="candidate-transfer" :aria-label="'调整 '+(row.name||'申请 #'+row.id)+' 到其他岗位'" @click.stop="openTransfer(row)">调整到…</button>
               </div>
             </article>
           </div>
@@ -274,6 +410,22 @@ onBeforeUnmount(()=>{requestSequence++;reportSequence++;releaseAvatars()})
       <ElDialog v-model="previewVisible" title="简历原文" width="min(840px, 96vw)" destroy-on-close>
         <ResumeBook v-if="selected && previewVisible" class="evidence-preview" :resume="selected" :initial-page="previewPage" embedded/>
       </ElDialog>
+      <ElDialog v-model="transferDialog" title="调整候选人到其他岗位" width="min(460px, 94vw)" destroy-on-close>
+        <div v-if="transferApp" class="transfer-form">
+          <p class="transfer-context">将 <strong>{{ transferApp.name || '申请 #'+transferApp.id }}</strong> 从「{{ data?.job.title }}」调整到：</p>
+          <ElSelect v-model="transferJobId" filterable placeholder="选择目标岗位" aria-label="目标岗位" style="width:100%">
+            <ElOptionGroup v-for="group in transferGroups" :key="group.name" :label="group.name">
+              <ElOption v-for="job in group.jobs" :key="job.id" :value="job.id" :label="job.title"/>
+            </ElOptionGroup>
+          </ElSelect>
+          <ElInput v-model="transferReason" type="textarea" :rows="2" maxlength="300" show-word-limit placeholder="调剂原因（必填）" aria-label="调剂原因"/>
+          <p v-if="transferError" class="hire-error" role="alert">{{ transferError }}</p>
+        </div>
+        <template #footer>
+          <ElButton @click="transferDialog=false">取消</ElButton>
+          <ElButton type="primary" :loading="transferBusy" :disabled="!transferJobId || !transferReason.trim()" @click="confirmTransfer">确认调整</ElButton>
+        </template>
+      </ElDialog>
     </template>
   </main>
 </template>
@@ -281,20 +433,35 @@ onBeforeUnmount(()=>{requestSequence++;reportSequence++;releaseAvatars()})
 <style scoped>
 .job-candidates-heading { margin-bottom:9px; }
 .job-heading-actions,.candidate-list-actions { display:flex;align-items:center;gap:8px; }
-.job-heading-actions :deep(.el-button),.candidate-list-actions :deep(.el-button),.report-toggle { width:31px;height:31px;padding:0; }
-.job-heading-actions :deep(svg),.candidate-list-actions :deep(svg) { width:16px;height:16px; }
+.candidate-list-actions :deep(.el-button),.report-toggle { width:31px;height:31px;padding:0; }
+.candidate-list-actions :deep(svg) { width:16px;height:16px; }
 .report-toggle { display:grid;place-items:center;border:1px solid var(--hire-line);border-radius:50%;background:var(--hire-paper);color:#54707f;cursor:pointer; }
 .report-toggle:hover,.report-toggle[aria-pressed=true] { border-color:var(--hire-accent);background:var(--hire-soft);color:var(--hire-accent-dark); }
-.candidate-job-summary { display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:15px;padding:15px 17px;margin-bottom:12px; }
-.candidate-job-summary>div { display:grid;gap:6px;align-content:start; }
-.candidate-job-summary span { color:var(--hire-muted);font-size:12px; }
-.candidate-job-summary strong { font-size:13px; }
+.candidate-workbench { display:grid;grid-template-columns:clamp(290px,23vw,360px) minmax(0,1fr) clamp(370px,35vw,500px);gap:16px;align-items:start; }
+.candidate-workbench.report-collapsed { grid-template-columns:clamp(290px,23vw,360px) minmax(0,1fr); }
+.job-side-panel { position:sticky;top:12px;display:grid;gap:13px;align-content:start;padding:15px 16px;max-height:calc(100dvh - var(--rs-header-height) - 24px);overflow:auto; }
+.side-field { display:grid;gap:6px;align-content:start; }
+.side-field span { color:var(--hire-muted);font-size:12px; }
+.side-field strong { font-size:13px;font-weight:650; }
 .job-tags { display:flex;gap:5px;flex-wrap:wrap; }
-.candidate-posting { margin-bottom:14px;padding:12px 16px; }
-.candidate-posting>summary { cursor:pointer;color:var(--hire-accent-dark);font-weight:650; }
-.candidate-posting[open]>summary { margin-bottom:12px; }
-.candidate-workbench { display:grid;grid-template-columns:minmax(0,1fr) clamp(370px,35vw,500px);gap:16px;align-items:start; }
-.candidate-workbench.report-collapsed { grid-template-columns:minmax(0,1fr); }
+.side-posting { border-top:1px solid var(--hire-line);padding-top:11px; }
+.side-posting>summary { cursor:pointer;color:var(--hire-accent-dark);font-weight:650; }
+.side-posting[open]>summary { margin-bottom:12px; }
+.transfer-targets { border-top:1px solid var(--hire-line);padding-top:13px;display:grid;gap:9px; }
+.transfer-targets-title h3 { font-size:14px; }
+.transfer-targets-title p { margin-top:3px;color:var(--hire-muted);font-size:12px; }
+.transfer-target-list { display:grid;gap:11px;margin:0;padding:0;list-style:none; }
+.transfer-group { display:grid;gap:6px; }
+.transfer-group-name { color:var(--hire-muted);font-size:11px;font-weight:650;letter-spacing:.4px; }
+.transfer-group-jobs { display:grid;gap:6px;margin:0;padding:0;list-style:none; }
+.transfer-target { display:block;padding:7px 10px;border:1px solid var(--hire-line);border-radius:8px;background:white;color:var(--hire-ink);font-size:13px;font-weight:520;cursor:copy;transform-origin:center;will-change:transform;transition:transform .15s ease,border-color .15s,background .15s,box-shadow .15s; }
+.transfer-target:hover,.transfer-target.drop-active { border-color:var(--hire-accent);background:var(--hire-soft); }
+.transfer-target.drop-active { box-shadow:inset 0 0 0 1px var(--hire-accent); }
+.candidate-transfer { display:block;margin-top:5px;border:0;padding:0;background:none;color:var(--hire-accent-dark);font-size:11px;cursor:pointer;text-align:left; }
+.candidate-transfer:hover { text-decoration:underline; }
+.transfer-form { display:grid;gap:12px; }
+.transfer-context { margin:0;font-size:13px;color:var(--hire-muted); }
+.transfer-context strong { color:var(--hire-ink); }
 .candidate-job-list { overflow:hidden; }
 .candidates-title { display:flex;justify-content:space-between;align-items:center;gap:14px;padding:14px 17px;border-bottom:1px solid var(--hire-line); }
 .candidates-title h2 { font-size:16px; }
@@ -341,10 +508,9 @@ onBeforeUnmount(()=>{requestSequence++;reportSequence++;releaseAvatars()})
 .evidence-preview:not(.resume-fullscreen) { height:min(66vh,700px); }
 @media(max-width:930px) {
   .candidate-workbench,.candidate-workbench.report-collapsed { grid-template-columns:1fr; }
-  .explain-report { position:static;max-height:none; }
+  .explain-report,.job-side-panel { position:static;max-height:none; }
 }
 @media(max-width:560px) {
-  .candidate-job-summary { grid-template-columns:1fr;gap:11px; }
   .candidate-job-pagination { justify-content:flex-start;flex-wrap:wrap; }
 }
 </style>

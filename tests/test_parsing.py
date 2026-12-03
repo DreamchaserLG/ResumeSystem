@@ -191,3 +191,65 @@ def test_embedded_avatar_crops_from_detected_face():
     assert embedded_avatar([(blob, face, (200, 200))], False) is None
     assert embedded_avatar([(blob, (0, 0, 10, 10), (200, 200))], True) is None
     assert embedded_avatar([(blob, (0, 0, 190, 190), (200, 200))], True) is None
+
+
+def _make_background_pdf(path):
+    """整页背景装饰图 + 右上角头像 + 中文矢量文字的背景图简历样本。"""
+    import pymupdf
+
+    bg = Image.new("RGB", (1190, 1684), (245, 247, 250))
+    draw = ImageDraw.Draw(bg)
+    draw.rectangle([0, 0, 1190, 260], fill=(31, 84, 110))
+    buffer = io.BytesIO()
+    bg.save(buffer, format="JPEG", quality=90)
+    avatar = Image.new("RGB", (200, 260), (233, 226, 216))
+    ImageDraw.Draw(avatar).rectangle([0, 190, 200, 260], fill=(48, 60, 76))
+    buffer2 = io.BytesIO()
+    avatar.save(buffer2, format="JPEG", quality=92)
+    pdf = pymupdf.open()
+    page = pdf.new_page(width=595, height=842)
+    page.insert_image(pymupdf.Rect(0, 0, 595, 842), stream=buffer.getvalue())
+    page.insert_image(pymupdf.Rect(447, 30, 547, 160), stream=buffer2.getvalue())
+    page.insert_text((60, 90), "张三丰", fontname="china-s", fontsize=22)
+    page.insert_text((60, 200), "工作经历", fontname="china-s", fontsize=14)
+    pdf.save(str(path))
+    pdf.close()
+    return path
+
+
+def test_full_page_background_image_is_never_a_photo(monkeypatch, tmp_path):
+    """背景图简历：整页装饰图不能因页面上恰有头像被判为照片，否则脱敏预览整页变灰。
+
+    真实人脸头像存在时 YuNet 在整页背景图上必然检出头像位置的人脸，
+    候选框必须先按页面占比过滤（真实头像不会超过页面四分之一）。
+    """
+    from PIL import Image as PILImage
+    from app.parsing import pipeline, photo_detect
+
+    path = _make_background_pdf(tmp_path / "bg-avatar.pdf")
+    rendered_avatar = (894.0, 60.0, 1094.0, 320.0)  # 头像 zoom=2 渲染坐标
+
+    def fake_face_boxes(img, bbox):
+        x0, y0, x1, y1 = bbox
+        if (x0 <= rendered_avatar[0] and y0 <= rendered_avatar[1]
+                and x1 >= rendered_avatar[2] and y1 >= rendered_avatar[3]):
+            return [list(rendered_avatar)]
+        return []
+
+    monkeypatch.setattr(photo_detect, "_face_boxes", fake_face_boxes)
+    spans = pipeline.detect_photo_on_pdf_page(str(path), 1)
+    area = 1190 * 1684
+    photos = [span.locator["bbox"] for span in spans if span.span_kind == "photo"]
+    assert photos, "头像应被检出"
+    for x0, y0, x1, y1 in photos:
+        assert (x1 - x0) * (y1 - y0) <= area * .5, "整页背景图不得被判为照片"
+
+    pd = pipeline.parse_document(str(path), "application/pdf")
+    pd.spans.extend(spans)
+    pd.finalize()
+    from app.parsing.preview import render_preview
+    pages, avatar = render_preview(str(path), "application/pdf", pd, True)
+    assert avatar, "头像应可裁剪"
+    content = PILImage.open(io.BytesIO(pages[0][1]))
+    # 整页遮灰的底色是 #edf1f5（237,241,245）；背景区应保留原始渐变色
+    assert content.getpixel((300, 900)) != (237, 241, 245)

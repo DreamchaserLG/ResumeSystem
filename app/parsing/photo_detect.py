@@ -64,6 +64,12 @@ def detect_photo_regions(
         w, h = x1 - x0, y1 - y0
         if w <= 0 or h <= 0:
             continue
+        if w * h > W * H * .5:
+            # 整页/半页背景图不是照片（背景图简历的整页装饰图）：真实头像不会超过
+            # 页面四分之一，大框命中人脸只是因为页面上恰好有头像——YuNet 在整页上
+            # 必然检出，放行会让脱敏预览整页变灰。头像若是烙进背景图的一部分，
+            # 由 _header_portraits 兜底在上部区域直接检脸。
+            continue
         if text_lines and _text_overlap_ratio((x0, y0, x1, y1), text_lines) > 0.15:
             continue  # 区域内有 OCR 文本 → 文本块，不是照片
         kind = _classify_figure(img, (x0, y0, x1, y1))

@@ -18,6 +18,14 @@ docker exec resume_lan-api-1 python -c 'import json; from urllib.request import 
 printf '待消费解析任务 '
 docker exec resume_lan-redis-1 redis-cli -n 1 LLEN celery
 docker exec -i resume_lan-ftp-worker-1 python - < scripts/ftp_parse_batch.py
+tree_file=$(mktemp ../monitor/.ftp-tree.XXXXXX)
+if docker exec -i resume_lan-ftp-worker-1 python - < scripts/ftp_tree_snapshot.py > "$tree_file"; then
+  mv -- "$tree_file" ../monitor/ftp-tree.json
+else
+  rm -f -- "$tree_file"
+  logger -t resume-ftp-monitor 'FTP 目录快照刷新失败'
+  unhealthy=true
+fi
 df -h /opt/resume-lan | tail -1
 if [[ ${unhealthy:-false} == true ]]; then
   logger -t resume-ftp-monitor '检测到简历服务容器异常'

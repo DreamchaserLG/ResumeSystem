@@ -107,9 +107,11 @@ def test_portable_job_under_named_department_resolves_local_id():
     jobs = [folder for folder in catalog.snapshot(source, {17: "新百总部"}, {}) if folder.job]
     assert [(folder.path, folder.department) for folder in jobs] == [("新百总部/CTO／CIO", 17)]
     assert ftp.windows_name("CTO/CIO") == "CTO／CIO"
-    source.mkdir("新百总部/CTO／CIO/误建分类")
-    with pytest.raises(ftp.CatalogError, match="叶子节点"):
-        catalog.snapshot(source, {17: "新百总部"}, {})
+    source.mkdir("新百总部/CTO／CIO/下级分类")
+    folders = catalog.snapshot(source, {17: "新百总部"}, {})
+    nested, = [folder for folder in folders if folder.path.endswith("/下级分类")]
+    assert nested.department == 17 and not nested.job
+    assert [folder.path for folder in folders if folder.job] == ["新百总部/CTO／CIO"]
 
 
 def test_sync_request_threads_use_the_configured_celery_app(monkeypatch):
@@ -270,6 +272,34 @@ def test_catalog_api_and_incremental_database(monkeypatch, tmp_path):
             del source.folders[role_path]["开发岗位"]
             catalog.synchronize()
             assert connection.execute(text("SELECT hidden FROM job WHERE id=:id"), {"id": job}).scalar_one()
+        transaction.rollback()
+
+
+def test_sync_discovers_ftp_departments_and_nested_jobs(monkeypatch, tmp_path):
+    source = MemorySource()
+    root = "新归档部门-" + uuid4().hex
+    category = root + "/招聘项目"
+    job = category + "/测试岗位"
+    empty = root + "/空分类"
+    for path in (root, category, job, empty):
+        source.mkdir(path)
+    source.upload(job, "样本.pdf", b"%PDF-sample")
+    monkeypatch.setattr("app.core.storage.get_settings", lambda: SimpleNamespace(storage_root=str(tmp_path)))
+    with owner_engine.connect() as connection, connection.begin() as transaction:
+        outcome = catalog._apply(connection, source, None, [], verify_content=True)
+        assert outcome["added"] == 1 and outcome["unassigned"] == 0
+        rows = connection.execute(text("""
+            SELECT f.path,f.parent_path,f.depth,f.kind,d.name AS department
+            FROM ftp_catalog_folder f JOIN department d ON d.id=f.department_id
+            WHERE f.path = ANY(:paths) ORDER BY f.depth,f.path
+        """), {"paths": [root, category, job, empty]}).mappings().all()
+        found = {row["path"]: (row["parent_path"], row["depth"], row["kind"], row["department"]) for row in rows}
+        assert found == {root: (None, 1, "department", root), category: (root, 2, "folder", root),
+                         empty: (root, 2, "folder", root), job: (category, 3, "job", root)}
+        assert connection.execute(text("""
+            SELECT count(*) FROM department_admin da JOIN department d ON d.id=da.department_id WHERE d.name=:name
+        """), {"name": root}).scalar_one() == 0
+        assert catalog._apply(connection, source, None, [], verify_content=True)["unchanged"] == 1
         transaction.rollback()
 
 

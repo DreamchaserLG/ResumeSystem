@@ -53,7 +53,7 @@ def list_folders(auth: AuthContext = Depends(require_auth)):
         timestamp = connection.execute(text("SELECT synced_at FROM ftp_catalog_state")).scalar_one_or_none()
         folders = {
             row["path"]: dict(row) for row in connection.execute(text("""
-                SELECT f.path,f.department_id,f.job_id
+                SELECT f.path,f.parent_path,f.depth,f.kind,f.department_id,f.job_id
                 FROM ftp_catalog_folder f LEFT JOIN job j ON j.id=f.job_id
                 WHERE f.present AND (j.id IS NULL OR NOT j.hidden) ORDER BY f.path
             """)).mappings()

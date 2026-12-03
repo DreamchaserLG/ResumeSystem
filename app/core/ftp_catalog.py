@@ -1,6 +1,7 @@
 """FTP 目录投影、增量简历入库与目录创建。"""
 import hashlib
 import re
+from collections import defaultdict
 from contextlib import suppress
 from dataclasses import dataclass
 from ftplib import Error
@@ -29,6 +30,7 @@ class Folder:
     department: int | None
     job: bool
     files: list[ftp.Entry]
+    explicit_job: bool = False
 
 
 def lock_catalog(connection):
@@ -47,7 +49,7 @@ def department_names(active):
     return names
 
 
-def snapshot(source, active, previous):
+def snapshot(source, active, previous, *, keep_unassigned=False):
     names = department_names(active)
     folders = []
 
@@ -64,17 +66,21 @@ def snapshot(source, active, previous):
                    for entry in entries if entry.name.lower().startswith(ftp.JOB_MARKER)]
         portable = next((entry for entry in entries if entry.name.casefold() == ftp.PORTABLE_JOB_MARKER), None)
         if portable is not None or markers:
-            if depth < 2 or children or (markers and (len(markers) != 1 or not markers[0])):
-                raise ftp.CatalogError("带部门标记的岗位必须是子目录中的叶子节点")
+            if depth < 2 or (markers and (len(markers) != 1 or not markers[0])):
+                raise ftp.CatalogError("带部门标记的岗位必须位于子目录中")
             if portable is not None:
-                if portable.directory or not named_department(path.rpartition("/")[0], inherited, active):
+                if portable.directory or (inherited is not None and not named_department(path.rpartition("/")[0], inherited, active)):
+                    raise ftp.CatalogError("岗位必须位于已识别的部门名称目录下")
+                if inherited is None and not keep_unassigned:
                     raise ftp.CatalogError("岗位必须位于已识别的部门名称目录下")
                 department = inherited
             else:
                 department = int(markers[0][1])
                 if department not in active or inherited not in {None, department}:
                     raise ftp.CatalogError("FTP 岗位的部门标记无效或与上级部门不符")
-            folders.append(Folder(path, department, True, files))
+            folders.append(Folder(path, department, department is not None, files, explicit_job=True))
+            for name in children:
+                scan(ftp.join(path, name), department, depth + 1)
             return
         if path:
             name = path.rsplit("/", 1)[-1]
@@ -82,14 +88,39 @@ def snapshot(source, active, previous):
             old_dept = old["department_id"] if old and old["job_id"] and old["department_id"] in active else None
             department = inherited or names.get(name.casefold())
             candidate = inherited or old_dept
-            is_job = bool(depth >= 2 and not children and candidate and (files or old_dept))
-            folders.append(Folder(path, candidate if is_job else department, is_job, files if is_job else []))
+            is_job = bool(depth >= 2 and candidate and (files or old_dept))
+            folders.append(Folder(path, candidate if is_job else department, is_job,
+                                  files if is_job or keep_unassigned else []))
             inherited = department
         for name in children:
             scan(ftp.join(path, name), inherited, depth + 1)
 
     scan("", None, 0)
     return folders
+
+
+def _register_source_departments(connection, folders, actor_id):
+    branches = defaultdict(list)
+    for folder in folders:
+        branches[folder.path.split("/", 1)[0]].append(folder)
+    for name, branch in branches.items():
+        if len(name) > 80 or any(folder.department is not None for folder in branch):
+            continue
+        jobs = [folder for folder in branch if "/" in folder.path and (folder.files or folder.explicit_job)]
+        if not jobs:
+            continue
+        if connection.execute(text("SELECT 1 FROM department WHERE lower(name)=lower(:name)"), {"name": name}).first():
+            continue
+        department = connection.execute(text("""
+            INSERT INTO department(name) VALUES (:name) ON CONFLICT DO NOTHING RETURNING id
+        """), {"name": name}).scalar_one_or_none()
+        if department is None:
+            raise ftp.CatalogError("FTP 目录归属发生并发变化，请重新同步")
+        job_paths = {folder.path for folder in jobs}
+        for folder in branch:
+            folder.department = department
+            folder.job = folder.path in job_paths
+        audit(connection, actor_id, "department_create", department, {"ftp_path": name}, target_type="department")
 
 
 def named_department(parent, department, active):
@@ -284,8 +315,9 @@ def finish_removed_file(connection, source, row, entry):
 def _apply(connection, source, actor_id, created_objects, *, verify_content=False):
     old_folders = {row["path"]: row for row in connection.execute(text("SELECT * FROM ftp_catalog_folder")).mappings()}
     old_files = {row["path"]: row for row in connection.execute(text("SELECT * FROM ftp_catalog_file")).mappings()}
-    folders = snapshot(source, departments(connection), old_folders)
-    result = dict(folders=0, added=0, updated=0, deleted=0, skipped=0, unchanged=0)
+    folders = snapshot(source, departments(connection), old_folders, keep_unassigned=True)
+    _register_source_departments(connection, folders, actor_id)
+    result = dict(folders=0, added=0, updated=0, deleted=0, skipped=0, unchanged=0, unassigned=0)
     if verify_content:
         result.update(repaired=0, pending_removal=0)
     seen_folders, seen_files, stale_ids = set(), set(), set()
@@ -293,6 +325,9 @@ def _apply(connection, source, actor_id, created_objects, *, verify_content=Fals
         seen_folders.add(folder.path)
         job_id, changed = _write_folder(connection, folder, old_folders.get(folder.path))
         result["folders"] += int(changed)
+        if not folder.job:
+            result["unassigned"] += len(folder.files)
+            continue
         for entry in folder.files:
             path = ftp.join(folder.path, entry.name)
             previous = old_files.get(path)

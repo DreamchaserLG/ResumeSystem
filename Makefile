@@ -20,8 +20,8 @@ seed: migrate ## 通过迁移写入种子数据
 api: ## 本地开发：直接运行 API（需先 up + 本地 venv）
 	uvicorn app.main:app --reload --port 8001
 
-worker: ## 本地开发：运行 Celery worker（含 FTP 目录专用队列）
-	celery -A worker.celery_app worker -l info --concurrency 2 -Q celery,ftp_catalog
+worker: ## 本地开发：运行含全部导入队列的 Celery worker
+	celery -A worker.celery_app worker -l info --concurrency 2 --prefetch-multiplier=1 -Q celery,resume_user,resume_bulk,ftp_catalog,ftp_uploads
 
 frontend-install: ## 安装前端依赖
 	cd frontend && pnpm install

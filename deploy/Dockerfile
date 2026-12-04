@@ -30,4 +30,4 @@ ENV PYTHONPATH=/opt/resume-cv
 COPY app/ app/
 COPY worker/ worker/
 USER resume
-CMD ["celery","-A","worker.celery_app","worker","-l","info","--concurrency","1"]
+CMD ["celery","-A","worker.celery_app","worker","-Q","celery,resume_user,resume_bulk","-l","info","--concurrency","1","--prefetch-multiplier=1"]

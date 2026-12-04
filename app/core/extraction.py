@@ -8,7 +8,7 @@ import unicodedata
 
 from app.parsing.paragraphs import LIST_ITEM, SUBHEADING
 
-RULE_VERSION = "rules-v9"
+RULE_VERSION = "rules-v10"
 PRIVATE_LABEL = (
     r"身份证(?:号|号码)?|证件号码|婚姻状况|婚育(?:情况|状况)?|生育情况|性别|民族|户籍|出生日期|"
     r"联系电话|联系地址|详细地址|家庭住址|通讯地址|住址|地址|电话|手机|邮箱|"
@@ -449,7 +449,8 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
         # Some PDF templates place one glyph per visual line in a single name heading.
         # Keep the whole source range as evidence and normalize only the stored name.
         heading_text = safe.strip()
-        if (span.span_kind == "heading" and current is profile and "profile.name" not in profile.fields
+        if (span.span_kind == "heading" and span.extraction_method != "ocr"
+                and current is profile and "profile.name" not in profile.fields
                 and "\n" in heading_text and span.locator.get("page", 1) == 1
                 and "".join(heading_text.split()) not in UNKNOWN_NAMES
                 and STACKED_NAME.fullmatch(heading_text)):
@@ -672,7 +673,8 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
                 current.add(NARRATIVE_FIELDS[current.kind], text, line)
             elif key and key in LABELS.values() and key not in {"skill.name", "period"}:
                 current.add(key, value, source)
-            elif (not pair and span.span_kind == "heading" and current is profile and not profile.fields.get("profile.name")
+            elif (not pair and span.span_kind == "heading" and span.extraction_method != "ocr"
+                  and current is profile and not profile.fields.get("profile.name")
                   and norm(value) not in UNKNOWN_NAMES and "".join(value.split()) not in UNKNOWN_NAMES
                   and (HAN_NAME.fullmatch(value) or LATIN_NAME.fullmatch(value))):
                 profile.add("profile.name", "".join(value.split()) if HAN_NAME.fullmatch(value) else value, source)

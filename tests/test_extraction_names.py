@@ -45,6 +45,24 @@ def test_compressed_spacing_labels_are_recognized():
     assert "profile.name" not in profile.issues
 
 
+def test_UT_S04_11_unlabelled_ocr_heading_needs_name_corroboration():
+    for text, filename, expected in (
+        ("信息员", "周宁_123.pdf", None),
+        ("周宁", "upload.pdf", None),
+        ("周宁", "周宁_123.pdf", "周宁"),
+        ("姓名：周宁", "upload.pdf", "周宁"),
+    ):
+        document = ParsedDocument(
+            spans=[Span("heading", text, {"page": 1}, "ocr", ocr_confidence=.99)],
+            meta={"original_filename": filename},
+        ).finalize()
+        profile = extract_document(document, {}, {}, {})[0]
+        assert profile.fields.get("profile.name") == expected
+        if expected:
+            evidence, = profile.sources["profile.name"]
+            assert text[evidence.start:evidence.end] == expected
+
+
 def test_compressed_spacing_section_heading_switches_section():
     doc = ParsedDocument(spans=[
         Span("heading", "工 作 经 历", {"page": 1}, "pdf_text", reading_order=1),

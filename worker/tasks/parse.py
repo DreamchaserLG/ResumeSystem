@@ -218,6 +218,9 @@ def _process_resume(version_id: int):
                 return {"ok": True, "already_processed": True}
             pipeline.emit_spans(pd, version_id, cn)
             write_extraction(cn, version_id, records)
+            from app.core.authority import merge_authority_fields
+
+            merge_authority_fields(cn, version_id, doc["original_filename"])
             replay_reviews(cn, version_id)
             page_rows = []
             for index, content, photo in pages:

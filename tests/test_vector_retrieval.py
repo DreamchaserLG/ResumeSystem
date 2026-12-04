@@ -58,6 +58,27 @@ def test_long_work_source_keeps_tail_and_only_forced_windows_overlap():
     assert sum(part.span_no == 9 for chunk in chunks for part in chunk.fragments) == 1
 
 
+def test_UT_S04_03_ability_chunk_rechecks_actual_token_budget():
+    from scripts.backfill_retrieval import split_ability_text
+
+    class BoundaryTokenizer(CharacterTokenizer):
+        def __call__(self, value, *, add_special_tokens=True, return_offsets_mapping=False, **kwargs):
+            result = super().__call__(value, add_special_tokens=add_special_tokens,
+                                      return_offsets_mapping=return_offsets_mapping, **kwargs)
+            if add_special_tokens and value.endswith("结"):
+                result["input_ids"] = range(len(result["input_ids"]) + 1)
+            return result
+
+    tokenizer = BoundaryTokenizer()
+    original = "始" + "结" * 509 + "识" * 401 + "尾"
+    chunks = split_ability_text(tokenizer, original)
+    assert len(chunks) == 2
+    assert all(len(tokenizer(part)["input_ids"]) <= MAX_TOKENS for part in chunks)
+    assert chunks[0][-OVERLAP_TOKENS:] == chunks[1][:OVERLAP_TOKENS]
+    assert chunks[0] + chunks[1][OVERLAP_TOKENS:] == original
+    assert split_ability_text(tokenizer, "短文本") == ["短文本"]
+
+
 def test_rrf_uses_ranks_and_preserves_ties_between_equal_evidence():
     vector = rank_lane({(1, 1): {"relevance": 0.8}, (2, 1): {"relevance": 0.8},
                         (3, 1): {"relevance": 0.7}}, {1: 1})

@@ -13,7 +13,7 @@ from psycopg.types.json import Jsonb
 from app.core.extraction import norm
 from app.core.query_embedding import encode_queries
 from app.core.vector_index import (
-    DEFINITION_VERSION, DEGREES, EVIDENCE_KINDS, FIELD_LABELS, Fragment, MAX_TOKENS, MODEL_VERSION,
+    DEFINITION_VERSION, DEGREES, EVIDENCE_KINDS, FIELD_LABELS, Fragment, MAX_TOKENS, MODEL_VERSION, OVERLAP_TOKENS,
     SLICE_VERSION, _split_long, clean_source, digest, job_requirements, make_chunks,
 )
 from migrations.migrate import get_dsn
@@ -266,6 +266,19 @@ def apply_approvals(connection, path):
         """, (job["job_id"], Jsonb(job["snapshot"]), Jsonb(rules)))
 
 
+def split_ability_text(tokenizer, value):
+    """复核独立切片的实际 token 数，切分边界变化时缩小窗口。"""
+    fragment = Fragment(0, 0, "", 0, value)
+    budget = MAX_TOKENS - 2
+    while budget > OVERLAP_TOKENS:
+        pieces = [piece.value for piece in _split_long(tokenizer, fragment, budget)]
+        largest = max((len(tokenizer(piece, verbose=False)["input_ids"]) for piece in pieces), default=0)
+        if largest <= MAX_TOKENS:
+            return pieces
+        budget -= largest - MAX_TOKENS
+    raise ValueError("补充能力原文的切片无法满足模型 token 上限")
+
+
 def backfill_ability(connection, policy, get_encoder, commit_size, should_replan):
     pending = connection.execute("""
         SELECT s.version_id,s.extra_text,s.source_hash
@@ -279,9 +292,7 @@ def backfill_ability(connection, policy, get_encoder, commit_size, should_replan
     for offset in range(0, len(pending), commit_size):
         batch = pending[offset:offset + commit_size]
         tokenizer = get_encoder().tokenizer
-        pieces = {row["version_id"]: [
-            piece.value for piece in _split_long(tokenizer, Fragment(0,0,"",0,row["extra_text"]), MAX_TOKENS-2)
-        ] for row in batch}
+        pieces = {row["version_id"]: split_ability_text(tokenizer, row["extra_text"]) for row in batch}
         vectors = get_encoder().encode([part for parts in pieces.values() for part in parts])
         with connection.transaction(), connection.cursor() as cursor:
             for row in batch:

@@ -22,7 +22,7 @@ from app.core.resume_pipeline import bump_search, insert
 from app.core.screening import VISIBLE, SearchInput, read_evidence, search
 from app.core.semantic_search import CAPABILITY_THRESHOLD, match_capabilities
 from app.core.storage import open_file
-from app.parsing.watermark import numeric_pdf_display, strip_export_text
+from app.parsing.watermark import export_lines_at, legacy_pdf_export_lines, numeric_pdf_display, strip_export_text
 from app.core.workflow import (application_lock, audit, cleanup_files, corrected_version,
                                fresh_departments, new_version, purge_application, schedule_parse)
 
@@ -258,11 +258,22 @@ def detail(application_id: int, include_evidence: bool = True, include_card: boo
         app = _get(s, auth, application_id)
         version = app["active_version_id"]
         policy = s.execute(text("SELECT policy_version FROM search_state")).scalar_one()
-        fields = read_evidence(s, version, policy, display=True) if version and include_evidence else []
+        document = s.execute(text("""
+            SELECT v.preview_key IS NOT NULL AS has_preview,v.parser_version,d.mime_type,d.object_key
+            FROM resume_version v JOIN resume_document d ON d.id=v.document_id WHERE v.id=:v
+        """), {"v": version}).mappings().one_or_none()
+        exports = {}
+        if (include_evidence and document and document["mime_type"] == "application/pdf"
+                and not document["parser_version"].startswith("pdf-text-v5")):
+            try:
+                exports = legacy_pdf_export_lines(open_file(document["object_key"]))
+            except (OSError, ValueError, RuntimeError):
+                pass
+        fields = read_evidence(s, version, policy, display=True, legacy_exports=exports) if version and include_evidence else []
         issues = _issues(s, version, policy) if include_evidence else []
         for issue in issues:
             if issue["evidence"]:
-                issue["evidence"] = strip_export_text(issue["evidence"])
+                issue["evidence"] = strip_export_text(issue["evidence"], marked_lines=export_lines_at(exports, issue.get("locator")))
         reviewed_extensions = [dict(row) for row in s.execute(text("""
             SELECT x.record_no,x.raw_label,coalesce(x.payload->>'corrected',x.payload->>'raw') AS value
             FROM resume_extra_value x JOIN resume_source_span s USING(version_id,span_no)
@@ -276,10 +287,6 @@ def detail(application_id: int, include_evidence: bool = True, include_card: boo
         education = education_summary(s, version, policy)
         rounds = rounds_for(s, app["job_id"]) if app["job_id"] is not None else []
         current = stage(app["recruitment_stage"], app["interview_round_id"], app["interview_round_name"])
-        document = s.execute(text("""
-            SELECT v.preview_key IS NOT NULL AS has_preview, d.mime_type
-            FROM resume_version v JOIN resume_document d ON d.id=v.document_id WHERE v.id=:v
-        """), {"v": version}).mappings().one_or_none()
         extra = {}
         if include_card and auth.role == "super_admin" and version and not (app["name"] or "").strip():
             extra["name_record_no"] = s.execute(text("""
@@ -292,6 +299,11 @@ def detail(application_id: int, include_evidence: bool = True, include_card: boo
                 extra["card_profile"] = {field: row[field] for field in (
                     "city", "gender", "address", "phone", "salary_midpoint", "recent_company", "current_company", "tags",
                 )}
+                if exports:
+                    sourced_companies = {norm(field["text"]) for field in fields if field["field_key"] == "work.company"}
+                    for key in ("recent_company", "current_company"):
+                        if row[key] and norm(row[key]) not in sourced_companies:
+                            extra["card_profile"][key] = None
         audit(s, auth.user_id, "view_resume_detail", application_id, {"version_id": version})
     return {**app, **extra, "evidence": fields, "issues": issues, "reviewed_extensions":reviewed_extensions,
             "education": education, "stage": current, "rounds": rounds,

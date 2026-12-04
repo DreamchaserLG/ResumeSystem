@@ -54,9 +54,28 @@ const experienceFields = {
   project: {name:'project.project_name', details:['project.role', 'project.period']},
 } as const
 
+const comparable = (value:string) => value.normalize('NFKC').replace(/\s+/gu, '')
+
+function workDescription(entries:readonly Evidence[]) {
+  const seen = new Set<string>()
+  const unique = [...entries].sort(bySource).filter(entry => {
+    const key = comparable(entry.text)
+    if (key.length < 6) return true
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+  const text = formatResumeText(unique)
+  const middle = Math.floor(text.length/2)
+  const first = text.slice(0,middle).trim()
+  const second = text.slice(middle).trim()
+  return first.length >= 6 && comparable(first) === comparable(second) ? first : text
+}
+
 export function resumeExperiences(entries: readonly Evidence[], kind: keyof typeof experienceFields) {
   const fields = experienceFields[kind]
   const groups = new Map<number, Evidence[]>()
+  const sectionBoundaries = entries.filter(entry => /^(?:project|education)\./u.test(entry.field_key))
   const descriptionKey = `${kind}.description`
   for (const entry of [...entries].sort((a,b) => a.record_no - b.record_no || bySource(a,b))) {
     if (!entry.field_key.startsWith(`${kind}.`)) continue
@@ -70,9 +89,26 @@ export function resumeExperiences(entries: readonly Evidence[], kind: keyof type
     const details = [...new Set(group.filter(entry => fields.details.some(key => key === entry.field_key))
       .map(entry => entry.text.trim()).filter(Boolean))]
     const description = group.filter(entry => entry.field_key === descriptionKey)
-    if (name || details.length || description.length) records.push({id,name,details,description})
+    const previous = records.at(-1)
+    const last = previous?.description.at(-1)
+    if (kind==='work' && !name && !details.length && description.length && previous
+        && (previous.name || previous.details.length)
+        && (!last || bySource(description[0], last) >= 0)
+        && !sectionBoundaries.some(entry => entry.record_no > previous.id && entry.record_no < id)) {
+      previous.description.push(...description)
+    } else if (name || details.length || description.length) records.push({id,name,details,description})
   }
-  return records.map(record => ({...record, description:formatResumeText(record.description)}))
+  const seen = new Set<string>()
+  return records.map(record => ({
+    ...record, description:kind==='work' ? workDescription(record.description) : formatResumeText(record.description),
+  })).filter(record => {
+    if (!record.name && !record.details.length && !record.description) return false
+    if (kind!=='work') return true
+    const key=JSON.stringify([comparable(record.name),record.details.map(comparable).sort(),comparable(record.description)])
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
 }
 
 export function resumeFieldGroups(evidence:readonly Evidence[]) {

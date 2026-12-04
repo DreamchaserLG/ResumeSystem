@@ -39,3 +39,23 @@ test('保持项目中的真正分段，跨页续句仍连贯', () => {
   ]
   assert.equal(resumeExperiences(rows,'project')[0].description,'进行了核心平台交付；并支持全量迁移。\n保留了另一个段落。')
 })
+
+test('工作经历去除重复正文，保留真实分段和同一公司不同任职时间', () => {
+  const evidence=[
+    part(1, '示例任职公司', 1, 'work.company'),
+    part(2, '2022.01–2023.12', 1, 'work.period'),
+    part(3, '负责维护库存报表。', 1, 'work.description'),
+    part(4, '负责维护库存报表。', 1, 'work.description'),
+    {...part(5, '每月核验系统记录。', 1, 'work.description'),locator:{page:2,paragraph_starts:[0]}},
+    part(6, '示例任职公司', 2, 'work.company'),
+    part(7, '2022.01–2023.12', 2, 'work.period'),
+    {...part(8, '负责维护库存报表。\n\n每月核验系统记录。', 2, 'work.description'),locator:{page:2}},
+    part(9, '示例任职公司', 3, 'work.company'),
+    part(10, '2024.01–2025.12', 3, 'work.period'),
+    part(11, '负责维护库存报表。负责维护库存报表。', 3, 'work.description'),
+  ]
+  const records=resumeExperiences(evidence,'work')
+  assert.equal(records.length,2)
+  assert.equal(records[0].description,'负责维护库存报表。\n每月核验系统记录。')
+  assert.equal(records[1].description,'负责维护库存报表。')
+})

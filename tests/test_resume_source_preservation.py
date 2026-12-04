@@ -50,6 +50,21 @@ def test_ocr_paragraphs_keep_soft_wrap_and_real_break():
                             for s in work.sources["work.description"]) == "负责库存核对。月底交接。\n逐项登记本期报表。"
 
 
+def test_UT_S04_06_repeated_work_heading_and_duplicate_description():
+    first = ["工作经历", "公司：示例科技有限公司", "时间：2022.01–2024.12", "负责库存核"]
+    second = ["工作经历", "对，保障流程正常运行。", "每月独立核对采购与工单。", "每月独立核对采购与工单。",
+              "公司：另一家公司", "时间：2020.01–2021.12", "负责设备维护。"]
+    doc = ParsedDocument(spans=[
+        Span("text", line, {"page": page}, "pdf_text", reading_order=order)
+        for page, lines in enumerate((first, second), 1) for order, line in enumerate(lines, 1)
+    ]).finalize()
+    work = [record for record in extract_document(doc, {}, {}, {}) if record.kind == "work"]
+    assert [record.fields["work.company"] for record in work] == ["示例科技有限公司", "另一家公司"]
+    assert join_resume_text(src.value for src in work[0].sources["work.description"]) == (
+        "负责库存核对，保障流程正常运行。每月独立核对采购与工单。"
+    )
+
+
 def test_pdf_region_keeps_page_coordinates_and_native_layer(tmp_path, monkeypatch):
     image = tmp_path / "scan.png"
     scan = Image.new("RGB", (300, 220), "white")

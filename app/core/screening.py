@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from redis.exceptions import RedisError
 from sqlalchemy import text
 
-from app.parsing.watermark import strip_export_text
+from app.parsing.watermark import export_lines_at, strip_export_text
 from app.core.cache import get_redis
 from app.core.extraction import NARRATIVE_FIELDS, norm
 
@@ -239,7 +239,7 @@ def _rank(session, auth, inputs, policy, groups):
     return [list(row[:3]) for row in rows], rows[0][3] if rows else 0
 
 
-def read_evidence(session, version, policy, record=None, *, display=False):
+def read_evidence(session, version, policy, record=None, *, display=False, legacy_exports=None):
     prose = "ARRAY['profile.summary','work.description','project.description','skill.description','source.unassigned']"
     ranges = ""
     start = "coalesce(source.start_offset,e.start_offset)" if display else "e.start_offset"
@@ -270,7 +270,8 @@ def read_evidence(session, version, policy, record=None, *, display=False):
     """), {"p": policy, "v": version, "r": record}).mappings()
     result = []
     for row in rows:
-        source = strip_export_text(row["source_text"] or "", preserve_offsets=True)
+        lines = export_lines_at(legacy_exports, row["locator"]) if row["extraction_method"] == "pdf_text" else ()
+        source = strip_export_text(row["source_text"] or "", preserve_offsets=True, marked_lines=lines)
         value = source[row["start_offset"]:row["end_offset"]]
         if value.strip() and ("█" not in value or display and row["field_key"] in NARRATIVE_FIELDS.values()):
             entry = dict(row)

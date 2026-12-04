@@ -15,7 +15,7 @@ from app.parsing.docx_parser import parse_docx
 from app.parsing.ir import ParsedDocument, Span
 from app.parsing.pdf_parser import parse_pdf
 from app.parsing.preview import render_full_page
-from app.parsing.watermark import NUMERIC_ID, numeric_pdf_display, strip_export_text
+from app.parsing.watermark import NUMERIC_ID, export_lines_at, legacy_pdf_export_lines, numeric_pdf_display, strip_export_text
 from conftest import sign_in
 from worker.tasks.parse import process_resume
 
@@ -89,6 +89,24 @@ def test_UT_S04_03_name_evidence_requires_original_text():
     doc.meta["original_filename"] = "虚构名_1245.pdf"
     profile = extract_document(doc, {}, {}, {})[0]
     assert "profile.name" not in profile.fields
+
+
+def test_UT_S04_05_same_company_in_body_is_preserved(tmp_path):
+    source = tmp_path / "same-company.pdf"
+    company = "示例百货商店股份有限公司"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((52, 64), company, fontname="china-s", fontsize=12)
+        point = pymupdf.Point(55, 190)
+        page.insert_text(point, company, fontname="china-s", fontsize=12, fill_opacity=.0392,
+                         morph=(point, pymupdf.Matrix(20)))
+        pdf.save(source)
+    marks = legacy_pdf_export_lines(str(source))
+    with pymupdf.open(source) as pdf:
+        blocks = pdf[0].get_text("dict", flags=pymupdf.TEXTFLAGS_TEXT)["blocks"]
+    body, tiled = ({"page": 1, "bbox": [round(v, 1) for v in block["bbox"]]} for block in blocks)
+    assert strip_export_text(company, marked_lines=export_lines_at(marks, body)) == company
+    assert strip_export_text(company, marked_lines=export_lines_at(marks, tiled), preserve_offsets=True) == " " * len(company)
 
 
 def login(client, email, password):
@@ -171,3 +189,30 @@ def test_ST_S04_02_missing_name_filter_admin_correction_and_reparse(monkeypatch)
         assert detail["name"] == "合成姓名"
         assert any(item["field_key"] == "profile.name" and item["extraction_method"] == "manual"
                    for item in detail["evidence"])
+
+
+def test_ST_S04_03_legacy_work_heading_uses_original_block_location(monkeypatch):
+    monkeypatch.setattr(uploads, "schedule_parse", lambda version: process_resume.run(version))
+    stamp = "示例平台导出公司有限公司"
+    with pymupdf.open(stream=synthetic_pdf(), filetype="pdf") as pdf:
+        point = pymupdf.Point(65, 630)
+        pdf[0].insert_text(point, stamp, fontname="china-s", fontsize=12, fill_opacity=.0392,
+                           morph=(point, pymupdf.Matrix(20)))
+        data = pdf.tobytes()
+    with TestClient(app) as client:
+        hr = login(client, "hr.tech@company.internal", "hr123456")
+        uploaded = client.post("/api/v1/applications?job_id=1", headers=hr,
+                               files={"file": ("legacy-work.pdf", data, "application/pdf")})
+        assert uploaded.status_code == 202, uploaded.text
+        ids = uploaded.json()
+        with owner_engine.begin() as cn:
+            cn.execute(text("UPDATE resume_version SET parser_version='pdf-text-v4' WHERE id=:v"),
+                       {"v": ids["version_id"]})
+            assert cn.execute(text("""
+                SELECT count(*) FROM resume_source_span WHERE version_id=:v AND raw_text LIKE :stamp
+            """), {"v": ids["version_id"], "stamp": "%" + stamp + "%"}).scalar_one()
+        detail = client.get(f"/api/v1/hr/applications/{ids['application_id']}?include_card=true", headers=hr)
+        assert detail.status_code == 200, detail.text
+        assert stamp not in detail.text
+        assert any(field["field_key"] == "work.company" and field["text"] == "示例科技有限公司"
+                   for field in detail.json()["evidence"])

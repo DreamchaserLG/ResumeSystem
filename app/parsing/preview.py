@@ -202,8 +202,52 @@ def _pdf(path, doc, avatar_allowed, full_pages=None):
                      and (span.extraction_method == "ocr" or span.span_kind == "photo")]
             content, photo, photo_page = _masked_pdf_page(page, image, zoom, spans, avatar_allowed)
             pages.append((index, content, photo_page))
+            if avatar_allowed and avatar is None and photo is None:
+                photo = _isolated_pdf_portrait(page, spans)
             avatar = avatar or photo
     return pages, avatar
+
+
+def _isolated_pdf_portrait(page, spans):
+    """页面照片框碰到隐私框时，检查原件是否含独立的单人人像图片。"""
+    import pymupdf
+    from PIL import Image, ImageOps
+
+    from app.parsing.photo_detect import _face_boxes
+
+    portraits, _ = _span_boxes(spans, lambda s: 72/s.locator["ocr_dpi"] if s.locator.get("ocr_dpi") else .5)
+    if not portraits:
+        return None
+    portrait_rects = [pymupdf.Rect(box) for box in portraits]
+    for item in page.get_image_info(xrefs=True):
+        rect = pymupdf.Rect(item["bbox"]) * page.rotation_matrix
+        area = rect.get_area()
+        if not item["xref"] or not area or area > page.rect.get_area() * .25:
+            continue
+        if not any((rect & box).get_area() >= max(.6 * area, .65 * box.get_area()) for box in portrait_rects):
+            continue
+        try:
+            embedded = page.parent.extract_image(item["xref"])
+            if not embedded:
+                continue
+            with Image.open(io.BytesIO(embedded["image"])) as original:
+                image = original.convert("RGB")
+        except (OSError, ValueError, RuntimeError):
+            continue
+        image.thumbnail((600, 600))
+        faces = _face_boxes(image, (0, 0, image.width, image.height))
+        if len(faces) != 1:
+            continue
+        left, top, right, bottom = faces[0]
+        side = max(right-left, bottom-top)
+        crop = (max(0, int(left-.33*side)), max(0, int(top-.45*side)),
+                min(image.width, int(right+.33*side)), min(image.height, int(bottom+.39*side)))
+        if min(crop[2]-crop[0], crop[3]-crop[1]) < 30:
+            continue
+        thumb = ImageOps.fit(image.crop(crop), (320, 320))
+        if len(_face_boxes(thumb, (0, 0, 320, 320))) == 1:
+            return _encoded(thumb)
+    return None
 
 
 def _masked_pdf_page(page, image, zoom, spans, avatar_allowed):

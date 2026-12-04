@@ -72,6 +72,27 @@ def test_pdf_redacts_contact_glyphs_and_can_show_photo(tmp_path):
     assert render_full_page(str(path), "application/pdf", 2) is None
 
 
+def test_UT_S04_04_embedded_portrait_survives_overlapping_contact_mask(tmp_path, monkeypatch):
+    path = tmp_path / "portrait.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=400, height=300)
+        photo = BytesIO()
+        Image.new("RGB", (96, 96), "cornflowerblue").save(photo, format="PNG")
+        page.insert_image(pymupdf.Rect(250, 50, 346, 146), stream=photo.getvalue())
+        pdf.save(path)
+    parsed = ParsedDocument(spans=[
+        Span("photo", None, {"page": 1, "bbox": [500, 100, 692, 292]}, "layout_detection"),
+        Span("text", "13800000001", {"page": 1, "bbox": [480, 106, 575, 130]}, "ocr", is_sensitive=True),
+    ])
+    monkeypatch.setattr("app.parsing.photo_detect._face_boxes", lambda image, _: [
+        [image.width*.25, image.height*.25, image.width*.75, image.height*.75],
+    ])
+    [(_, masked, photo_page)], avatar = render_preview(str(path), "application/pdf", parsed, True)
+    [(_, hidden, no_photo)], no_avatar = render_preview(str(path), "application/pdf", parsed, False)
+    assert masked == hidden and avatar and not photo_page and not no_photo and not no_avatar
+    assert Image.open(BytesIO(avatar)).convert("RGB").getpixel((160, 160)) == (100, 149, 237)
+
+
 def test_image_keeps_non_sensitive_lines_and_removes_sensitive_pixels(tmp_path):
     path = tmp_path / "fixture.png"
     Image.new("RGB",(400,300),"white").save(path)

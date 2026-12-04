@@ -245,9 +245,14 @@ _TILED_BLOCK = re.compile(
 )
 
 
-def strip_export_text(value: str, *, preserve_offsets: bool = False) -> str:
+def strip_export_text(value: str, *, preserve_offsets: bool = False, marked_lines=()) -> str:
     def replacement(match):
         return " " * len(match.group()) if preserve_offsets else ""
+    if marked_lines:
+        value = "\n".join(
+            (" " * len(line) if preserve_offsets else "") if line.strip() in marked_lines else line
+            for line in value.split("\n")
+        )
     for pattern in (_EXPORT_NOTICE, _EXPORT_FIELDS, _PRINT_STAMP, NUMERIC_ID):
         value = pattern.sub(replacement, value)
     return value
@@ -267,6 +272,35 @@ def _tile_shape(matrix: bytes) -> bool:
 
 def _tile_trace(span) -> bool:
     return abs(span["dir"][0] - .93969) < .001 and abs(span["dir"][1] + .34202) < .001 and abs(span["opacity"] - .0392) < .0001
+
+
+def legacy_pdf_export_lines(path):
+    """用旧版落库的页码和块坐标定位叠印内容，保留同名的正文公司。"""
+    found = {}
+    with pymupdf.open(path) as pdf:
+        flags = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+        for page in pdf:
+            for block in page.get_text("dict", flags=flags)["blocks"]:
+                stamps, body = set(), set()
+                for line in block.get("lines", ()):
+                    spans = line["spans"]
+                    raw = "".join(part["text"] for part in spans).strip()
+                    tiled = (abs(line["dir"][1] + .34202) < .001 and spans
+                             and all(8 <= part.get("alpha", 255) <= 11 for part in spans))
+                    banner = bool(_EXPORT_NOTICE.fullmatch(raw)) or (
+                        line["bbox"][0] >= page.rect.width * .52 and line["bbox"][1] <= page.rect.height * .17
+                        and bool(_EXPORT_FIELDS.fullmatch(raw))
+                    )
+                    (stamps if tiled or banner else body).add(raw)
+                if stamps - body:
+                    found[(page.number+1, tuple(round(v, 1) for v in block["bbox"]))] = stamps - body
+    return found
+
+
+def export_lines_at(blocks, locator):
+    if not blocks or not locator:
+        return ()
+    return blocks.get((locator.get("page"), tuple(locator.get("bbox", ()))), ())
 
 
 def _body_trace(page):

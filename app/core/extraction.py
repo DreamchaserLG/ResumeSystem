@@ -426,6 +426,9 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
                 current.add("project.description", text, line)
                 continue
             if heading:
+                if heading == section and heading in {"work", "internship"} and current.kind == "work":
+                    # 跨页重复的工作经历标题继续同一段，新公司或新起止时间仍触发分段。
+                    continue
                 section = heading
                 current = profile if section == "profile" else Record("work" if section == "internship" else section)
                 if current is not profile:
@@ -634,6 +637,16 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
                         seen_skills[identity] = record
     for record in records:
         if record.kind == "work":
+            seen = set()
+            retained = []
+            for evidence in record.sources.get("work.description", ()):
+                key = "".join(norm(evidence.value).split())
+                if len(key) >= 6 and key in seen:
+                    continue
+                seen.add(key)
+                retained.append(evidence)
+            if retained:
+                record.sources["work.description"] = retained
             _validate_work_title(record)
         if "education.school_raw" in record.fields:
             matches = schools.get(norm(record.fields["education.school_raw"]), ())

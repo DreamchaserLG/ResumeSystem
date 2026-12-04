@@ -8,7 +8,7 @@ import unicodedata
 
 from app.parsing.paragraphs import LIST_ITEM, SUBHEADING
 
-RULE_VERSION = "rules-v8"
+RULE_VERSION = "rules-v9"
 PRIVATE_LABEL = (
     r"身份证(?:号|号码)?|证件号码|婚姻状况|婚育(?:情况|状况)?|生育情况|性别|民族|户籍|出生日期|"
     r"联系电话|联系地址|详细地址|家庭住址|通讯地址|住址|地址|电话|手机|邮箱|"
@@ -102,6 +102,7 @@ ORG = re.compile(r"有限公司|集团|研究院|\b(?:inc\.?|corp\.?|ltd\.?)\b",
 ORG_END = re.compile(r"(?:公司|集团(?:总部)?|研究院|研究所|事务所|银行|医院|中心|"
                      r"\b(?:inc\.?|corp\.?|ltd\.?|llc|limited|group|gmbh|plc))$", re.I)
 ROLE_SPLIT = re.compile(r"\s+[·•|–—]\s+|\s{2,}|\t+")
+WORK_HEADER_LINE = re.compile(r"[\u3400-\u9fffA-Za-z0-9（）()·&＆ .-]{2,40}")
 PROSE_START = re.compile(
     r"^(?:全面|主要|独立|长期|先后|曾在|参与|负责|协助|主导|带领|担任|对接|推动|"
     r"规划|通过|根据|作为|管理|推进|组织|执行|跟进|以及|及其|并|与)"
@@ -333,6 +334,22 @@ def _work_header(value, *, dated=False):
     return (0, len(company)), (value.rfind(role), len(value)) if role else None
 
 
+def _stacked_work_period(lines):
+    if not 2 <= len(lines) <= 4:
+        return None
+    company = lines[0].value
+    if len(company) < 5 or not re.search(r"[\u3400-\u9fff]", company):
+        return None
+    date_line = TITLE_TENURE.sub("", norm(lines[-1].value))
+    if PERIOD.fullmatch(date_line) and all(
+        WORK_HEADER_LINE.fullmatch(line.value) and not PROSE_START.match(line.value)
+        and not LIST_ITEM.match(line.value) and not SUBHEADING.match(line.value)
+        for line in lines[:-1]
+    ):
+        return parse_period(date_line)
+    return None
+
+
 def _add_work_header(record, span, start, header):
     for key, part in zip(("work.company", "work.title"), header):
         if part is not None:
@@ -457,7 +474,7 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
                 if role_lines:
                     current.add("project.role", role_lines[0].value, role_lines[0])
                 continue
-        for line in block_lines:
+        for line_index, line in enumerate(block_lines):
             text = line.value
             normalized_heading = norm(text.rstrip("：:"))
             if normalized_heading in RESUME_TITLES or normalized_heading.replace(" ", "") in RESUME_TITLES:
@@ -506,7 +523,7 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
             work_hit = PERIOD.search(value) if current.kind == "work" and not pair else None
             if work_hit:
                 before = value[:work_hit.start()].strip(" –—-|·")
-                after = value[work_hit.end():].strip(" –—-|·")
+                after = TITLE_TENURE.sub("", value[work_hit.end():]).strip(" –—-|·")
                 header_text = before or after
                 work_header = _work_header(header_text, dated=True) if not (before and after) else None
                 if before and after and (company := _work_header(before, dated=True)) and company[1] is None:
@@ -549,6 +566,17 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
                         current = Record("work")
                         records.append(current)
                     _add_work_header(current, span, line.start, header)
+                    continue
+                previous_period = current.fields.get("work.period")
+                previous_company = current.fields.get("work.company")
+                if (not current.sources or line_index == 0 and (previous_period or previous_company)) and (
+                    header_period := _stacked_work_period(block_lines[line_index:])
+                ):
+                    if ((previous_period and previous_period != header_period)
+                            or (previous_company and previous_company != value)):
+                        current = Record("work")
+                        records.append(current)
+                    current.add("work.company", value, source)
                     continue
             if key is None and not pair and section == "project" and not current.fields and not period:
                 key = "project.project_name"

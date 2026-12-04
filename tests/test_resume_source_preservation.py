@@ -142,3 +142,26 @@ def test_UT_S04_09_repeat_appointment_keeps_roles_and_cross_page_evidence():
             for source in sources:
                 span = document.spans[source.span - 1]
                 assert span.raw_text[source.start:source.end] == source.value
+
+
+def test_UT_S04_10_dated_work_block_captures_company_without_org_suffix():
+    for method, confidence in (("pdf_text", None), ("ocr", .99)):
+        for block, expected in (
+            ("示例云计算事业部\n信息技术\n系统工程师\n2022.01–2024.12（3年）", "示例云计算事业部"),
+            ("采购管理数据组\n负责每日核查\n2022.01–2024.12（3年）", None),
+        ):
+            previous = "旧工作单位有限公司 2019.03–2021.12 工程师"
+            document = ParsedDocument(spans=[
+                Span("text", "工作经历", {"page": 1}, method, ocr_confidence=confidence, reading_order=1),
+                Span("text", previous, {"page": 1}, method, ocr_confidence=confidence, reading_order=2),
+                Span("text", block, {"page": 1}, method, ocr_confidence=confidence, reading_order=3),
+            ]).finalize()
+            work = [record for record in extract_document(document, {}, {}, {}) if record.kind == "work"]
+            assert [record.fields.get("work.company") for record in work] == ["旧工作单位有限公司", expected]
+            if expected:
+                company, = work[1].sources["work.company"]
+                period, = work[1].sources["work.period"]
+                assert block[company.start:company.end] == expected
+                assert block[period.start:period.end] == "2022.01–2024.12"
+            else:
+                assert "负责每日核查" in work[0].fields["work.description"]

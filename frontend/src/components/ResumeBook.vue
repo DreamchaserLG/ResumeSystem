@@ -105,7 +105,7 @@ async function getPage(page: number, epoch: number) {
   images.set(page, url)
   return url
 }
-watch(() => [props.resume.id, props.resume.version_id, count.value, props.initialPage], async () => {
+watch([() => props.resume.id, () => props.resume.version_id, () => count.value > 0, () => props.initialPage], async () => {
   clear()
   const page = Math.min(Math.max(props.initialPage ?? 1, 1), count.value || 1)
   current.value = page; target.value = page
@@ -113,7 +113,10 @@ watch(() => [props.resume.id, props.resume.version_id, count.value, props.initia
   if (!count.value || !props.resume.version_id) return
   const epoch = generation
   loading.value = true
-  try { active.value = await getPage(page, epoch) }
+  try {
+    const url = await getPage(page, epoch)
+    if (epoch === generation) active.value = url
+  }
   catch (e) { if (epoch === generation) error.value = (e as Error).message }
   finally { if (epoch === generation) loading.value = false }
 }, { immediate: true })
@@ -160,7 +163,7 @@ function turnPage() { return flip(current.value < count.value ? current.value + 
       <div v-if="embedded && !fullscreen" class="reader-identity"><h2>简历原文</h2></div>
       <div v-else class="reader-identity">
         <img v-if="avatarUrl" class="reader-avatar" :src="avatarUrl" alt="">
-        <div><span class="reader-kicker">简历预览</span><h2>{{ resume.name || '申请 #' + resume.id }}</h2></div>
+        <div><span class="reader-kicker">简历预览</span><h2 v-if="resume.name?.trim()">{{ resume.name }}</h2></div>
       </div>
       <div class="reader-actions"><RouterLink v-if="!embedded" :to="'/applications/' + resume.id">申请详情</RouterLink>
         <button v-if="pdfOriginal" type="button" class="reader-fit" :disabled="pdfLoading" :aria-pressed="pdfMode"

@@ -2,6 +2,7 @@
 from datetime import date, datetime, timezone
 from typing import Literal
 from unicodedata import normalize
+from urllib.parse import quote
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
@@ -21,6 +22,7 @@ from app.core.resume_pipeline import bump_search, insert
 from app.core.screening import VISIBLE, SearchInput, read_evidence, search
 from app.core.semantic_search import CAPABILITY_THRESHOLD, match_capabilities
 from app.core.storage import open_file
+from app.parsing.watermark import numeric_pdf_display, strip_export_text
 from app.core.workflow import (application_lock, audit, cleanup_files, corrected_version,
                                fresh_departments, new_version, purge_application, schedule_parse)
 
@@ -258,12 +260,19 @@ def detail(application_id: int, include_evidence: bool = True, include_card: boo
         policy = s.execute(text("SELECT policy_version FROM search_state")).scalar_one()
         fields = read_evidence(s, version, policy, display=True) if version and include_evidence else []
         issues = _issues(s, version, policy) if include_evidence else []
+        for issue in issues:
+            if issue["evidence"]:
+                issue["evidence"] = strip_export_text(issue["evidence"])
         reviewed_extensions = [dict(row) for row in s.execute(text("""
             SELECT x.record_no,x.raw_label,coalesce(x.payload->>'corrected',x.payload->>'raw') AS value
             FROM resume_extra_value x JOIN resume_source_span s USING(version_id,span_no)
             WHERE x.version_id=:v AND x.reviewed AND x.field_key IS NULL AND NOT s.is_sensitive
             ORDER BY x.record_no
         """), {"v":version}).mappings()] if version and include_evidence else []
+        for extension in reviewed_extensions:
+            if extension["value"]:
+                extension["value"] = strip_export_text(extension["value"])
+            extension["raw_label"] = strip_export_text(extension["raw_label"] or "")
         education = education_summary(s, version, policy)
         rounds = rounds_for(s, app["job_id"]) if app["job_id"] is not None else []
         current = stage(app["recruitment_stage"], app["interview_round_id"], app["interview_round_name"])
@@ -272,6 +281,10 @@ def detail(application_id: int, include_evidence: bool = True, include_card: boo
             FROM resume_version v JOIN resume_document d ON d.id=v.document_id WHERE v.id=:v
         """), {"v": version}).mappings().one_or_none()
         extra = {}
+        if include_card and auth.role == "super_admin" and version and not (app["name"] or "").strip():
+            extra["name_record_no"] = s.execute(text("""
+                SELECT record_no FROM resume_record WHERE version_id=:v AND kind='profile'
+            """), {"v": version}).scalar_one_or_none()
         if include_card:
             rows = cards(s, auth, CardQuery(application_id=application_id, size=1))["items"]
             if rows and rows[0]["version_id"] == version:
@@ -346,6 +359,31 @@ def _full_resume_page(session, version, page):
     return Response(content, media_type="image/png", headers=SAFE_HEADERS)
 
 
+def _clean_masked_pdf_page(session, version, page, avatar_allowed):
+    from app.parsing.ir import Span
+    from app.parsing.preview import render_clean_masked_pdf_page
+
+    key = session.execute(text("""
+        SELECT d.object_key FROM resume_version v JOIN resume_document d ON d.id=v.document_id
+        WHERE v.id=:v AND d.mime_type='application/pdf'
+    """), {"v": version}).scalar_one_or_none()
+    if not key:
+        return None
+    try:
+        path = open_file(key)
+    except FileNotFoundError:
+        return None
+    spans = [Span(**row) for row in session.execute(text("""
+        SELECT span_kind,raw_text,locator,extraction_method,is_sensitive
+        FROM resume_source_span WHERE version_id=:v AND locator->>'page'=:page
+        AND (span_kind='photo' OR extraction_method='ocr')
+    """), {"v": version, "page": str(page)}).mappings()]
+    try:
+        return render_clean_masked_pdf_page(path, page, spans, avatar_allowed)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise HTTPException(422, "无法安全生成去水印预览，请核对文件") from exc
+
+
 @router.get("/applications/{application_id}/preview")
 def preview(application_id: int, page: int = Query(1, ge=1, le=40), version: int | None = Query(None, gt=0),
             layout: Literal["masked", "original"] = "masked",
@@ -360,17 +398,22 @@ def preview(application_id: int, page: int = Query(1, ge=1, le=40), version: int
                 audit(s, auth.user_id, "view_resume_preview", application_id,
                       {"version_id": current, "layout": layout})
             return result
-        key = s.execute(text("""
-            SELECT coalesce((SELECT CASE WHEN pp.photo_object_key IS NOT NULL AND EXISTS (
+        row = s.execute(text("""
+            WITH photo_policy AS (
+                SELECT EXISTS (
                     SELECT 1 FROM field_usage_policy p JOIN search_state st USING(policy_version)
                     JOIN field_definition f USING(field_key)
                     WHERE p.field_key='profile.avatar' AND p.purpose='preview' AND p.allowed AND f.status='active'
-                ) THEN pp.photo_object_key ELSE pp.object_key END
+                ) AS allowed
+            )
+            SELECT coalesce((SELECT CASE WHEN pp.photo_object_key IS NOT NULL AND photo_policy.allowed
+                 THEN pp.photo_object_key ELSE pp.object_key END
                 FROM resume_preview_page pp WHERE pp.version_id=:v AND pp.page_no=:page),
-                            CASE WHEN :page=1 THEN v.preview_key END)
-            FROM resume_version v WHERE v.id=:v
-        """), {"v": current, "page": page}).scalar_one_or_none()
-        result = _rendered_image(s, key)
+                            CASE WHEN :page=1 THEN v.preview_key END) AS key, photo_policy.allowed
+            FROM resume_version v CROSS JOIN photo_policy WHERE v.id=:v
+        """), {"v": current, "page": page}).one_or_none()
+        content = _clean_masked_pdf_page(s, current, page, row.allowed) if row else None
+        result = Response(content, media_type="image/png", headers=SAFE_HEADERS) if content else _rendered_image(s, row.key if row else None)
         if page == 1:
             audit(s, auth.user_id, "view_resume_preview", application_id, {"version_id": current})
     return result
@@ -431,16 +474,24 @@ def original(application_id: int, inline: bool = False, version: int | None = Qu
             path = open_file(document["object_key"])
         except FileNotFoundError as exc:
             raise HTTPException(404, "原件不可用") from exc
+        clean_pdf = None
+        if document["mime_type"] == "application/pdf":
+            try:
+                clean_pdf = numeric_pdf_display(path)
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise HTTPException(422, "无法安全生成去水印 PDF，请核对文件") from exc
         if uses_grant:
             connection.execute(text("DELETE FROM resume_original_grant WHERE application_id=:a AND user_id=:u"), params)
         action = "view_original_pdf" if inline else "download_original"
         audit(connection, auth.user_id, action, application_id, {"version_id": document["active_version_id"]})
-    if inline:
-        return FileResponse(path, media_type="application/pdf", filename=document["original_filename"] or f"resume-{application_id}.pdf",
-                            content_disposition_type="inline", headers=SAFE_HEADERS)
     filename = document["original_filename"] or f"resume-{application_id}." + path.rsplit(".", 1)[-1]
-    return FileResponse(path, media_type="application/octet-stream", filename=filename,
-                        headers=SAFE_HEADERS)
+    disposition = "inline" if inline else "attachment"
+    media_type = "application/pdf" if inline or clean_pdf is not None else "application/octet-stream"
+    if clean_pdf is not None:
+        headers = {**SAFE_HEADERS, "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(filename, safe='')}"}
+        return Response(clean_pdf, media_type=media_type, headers=headers)
+    return FileResponse(path, media_type=media_type, filename=filename,
+                        content_disposition_type=disposition, headers=SAFE_HEADERS)
 
 
 @router.get("/review")
@@ -462,6 +513,12 @@ def review_queue(offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=1
 
 @router.post("/applications/{application_id}/corrections")
 def correct(application_id: int, body: Correction, auth: AuthContext = Depends(require_recruitment_access)):
+    if body.field_key == "profile.name":
+        if auth.role != "super_admin":
+            raise HTTPException(403, "只有超级管理员可以更正姓名")
+        if body.action == "correct" and (not body.value or len(body.value.strip()) > 80
+                                         or any(char in body.value for char in ("\n", "\r", "\x00"))):
+            raise HTTPException(422, "请输入一行姓名，最多 80 字")
     with owner_engine.begin() as cn:
         row = application_lock(cn, application_id, auth)
         permitted = cn.execute(text("""

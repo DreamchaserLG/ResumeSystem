@@ -12,6 +12,7 @@ from docx.text.paragraph import Paragraph
 
 from app.core.extraction import LABELS, norm
 from app.parsing.ir import Page, ParsedDocument, Span
+from app.parsing.watermark import strip_export_text
 
 PARSER_VERSION = "docx-v3"
 
@@ -39,7 +40,7 @@ def _xml_text(element) -> str:
             return "\n" + content + "\n"
         return content
 
-    return visible(element).strip()
+    return strip_export_text(visible(element)).strip()
 
 
 def _paragraph_text(paragraph: Paragraph) -> str:

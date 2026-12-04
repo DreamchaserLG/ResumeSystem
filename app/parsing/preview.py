@@ -9,6 +9,8 @@ from tempfile import TemporaryDirectory
 
 from app.core.extraction import PRIVATE_LABELS, SENSITIVE, masked, norm, sensitive_regions
 
+from app.parsing.watermark import clean_numeric_pdf_page
+
 MAX_PAGES = 40
 MAX_SIDE = 1800
 PRIVATE_MASK = "#edf1f5"
@@ -146,6 +148,21 @@ def _pdf_image(page, *, annotations=False):
     return Image.frombytes("RGB", (pix.width, pix.height), pix.samples), zoom
 
 
+def render_clean_masked_pdf_page(path, page_no, spans, avatar_allowed):
+    """历史预览如果含有水印，按原有照片和敏感字段规则重新生成。"""
+    import pymupdf
+
+    with pymupdf.open(path) as pdf:
+        if not 1 <= page_no <= len(pdf):
+            return None
+        page = pdf[page_no - 1]
+        if not clean_numeric_pdf_page(page):
+            return None
+        image, zoom = _pdf_image(page)
+        content, _, visible_photo = _masked_pdf_page(page, image, zoom, spans, avatar_allowed)
+        return visible_photo or content
+
+
 def render_full_page(path, mime, page_no):
     """Render one page from the stored original for the authorized HR viewer."""
     import pymupdf
@@ -155,7 +172,9 @@ def render_full_page(path, mime, page_no):
         with pymupdf.open(path) as pdf:
             if page_no > len(pdf):
                 return None
-            return _encoded(_pdf_image(pdf[page_no - 1], annotations=True)[0])
+            page = pdf[page_no - 1]
+            clean_numeric_pdf_page(page)
+            return _encoded(_pdf_image(page, annotations=True)[0])
     if mime.startswith("image/") and page_no == 1:
         with Image.open(path) as original:
             image = ImageOps.exif_transpose(original).convert("RGB")
@@ -175,19 +194,26 @@ def _pdf(path, doc, avatar_allowed, full_pages=None):
                 break
             if not page.rect.width or not page.rect.height:
                 continue
+            clean_numeric_pdf_page(page)
             image, zoom = _pdf_image(page)
             if full_pages is not None:
                 full_pages[index] = _encoded(image)
             spans = [span for span in doc.spans if span.locator.get("page") == index
                      and (span.extraction_method == "ocr" or span.span_kind == "photo")]
-            photos, boxes = _span_boxes(spans, lambda s: 72*zoom/s.locator["ocr_dpi"] if s.locator.get("ocr_dpi") else zoom/2)
-            def scale(rect):
-                return [x*zoom for x in (pymupdf.Rect(rect) * page.rotation_matrix)]
-            boxes.extend(_pdf_text_boxes(page, scale))
-            content, photo, photo_page = _page_art(image, photos, boxes, avatar_allowed)
+            content, photo, photo_page = _masked_pdf_page(page, image, zoom, spans, avatar_allowed)
             pages.append((index, content, photo_page))
             avatar = avatar or photo
     return pages, avatar
+
+
+def _masked_pdf_page(page, image, zoom, spans, avatar_allowed):
+    import pymupdf
+
+    photos, boxes = _span_boxes(spans, lambda s: 72*zoom/s.locator["ocr_dpi"] if s.locator.get("ocr_dpi") else zoom/2)
+    def scale(rect):
+        return [x*zoom for x in (pymupdf.Rect(rect) * page.rotation_matrix)]
+    boxes.extend(_pdf_text_boxes(page, scale))
+    return _page_art(image, photos, boxes, avatar_allowed)
 
 
 def _wrapped_lines(text, max_width, font_name, font_size):

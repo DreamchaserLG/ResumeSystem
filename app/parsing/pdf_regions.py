@@ -8,6 +8,7 @@ from PIL import Image, ImageDraw
 
 from app.parsing.ir import Span
 from app.parsing.ocr import ocr_page
+from app.parsing.watermark import clean_numeric_pdf_page, strip_export_text
 from app.parsing.reading_order import by_columns
 
 logger = logging.getLogger(__name__)
@@ -42,6 +43,9 @@ def _read_region(page, rect, masks, crop):
     offset = (rendered.x, rendered.y, rendered.x, rendered.y)
     result = ocr_page(str(crop))
     for line in result["lines"]:
+        value = strip_export_text(line["text"]).strip()
+        if not value:
+            continue
         pixels = [v + origin for v, origin in zip(line["bbox"], offset)]
         points = pymupdf.Rect([v / SCALE for v in pixels])
         if points.is_empty or any((points & mask).get_area() > .5 * points.get_area() for mask in masks):
@@ -49,7 +53,7 @@ def _read_region(page, rect, masks, crop):
         locator = {"page": page.number + 1, "bbox": pixels, "ocr_dpi": REGION_DPI}
         if result.get("engine"):
             locator["ocr_engine"] = result["engine"]
-        yield points, Span("text", line["text"], locator, "ocr", ocr_confidence=round(line["score"], 4))
+        yield points, Span("text", value, locator, "ocr", ocr_confidence=round(line["score"], 4))
 
 
 def enrich_pdf_regions(document, path):
@@ -65,6 +69,7 @@ def enrich_pdf_regions(document, path):
             regions = _image_regions(page)
             if not regions:
                 continue
+            clean_numeric_pdf_page(page)
             spans = [span for span in document.spans if span.locator.get("page") == number]
             native = [pymupdf.Rect(line["bbox"]) for block in page.get_text("dict", flags=pymupdf.TEXTFLAGS_TEXT)["blocks"]
                       for line in block.get("lines", [])]

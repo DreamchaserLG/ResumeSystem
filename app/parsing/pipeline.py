@@ -15,6 +15,7 @@ from app.parsing import photo_detect
 from app.parsing.docx_parser import parse_docx
 from app.parsing.ir import ParsedDocument, Span
 from app.parsing.pdf_parser import parse_pdf
+from app.parsing.watermark import clean_numeric_pdf_page, strip_export_text
 
 LOW_CONF_THRESHOLD = 0.75
 HIGH_CONF_THRESHOLD = 0.90
@@ -94,12 +95,15 @@ def _parse_image(path: str, mime: str) -> ParsedDocument:
         )]
     line_height = median([line["bbox"][3] - line["bbox"][1] for line in result["lines"]]) if result["lines"] else 0
     for order, line in enumerate(result["lines"], 1):
+        value = strip_export_text(line["text"]).strip()
+        if not value:
+            continue
         box = line["bbox"]
         prominent = box[1] < H * .22 and box[3] - box[1] > max(line_height * 1.25, 15)
         locator = {"page": 1, "bbox": line["bbox"]}
         if result.get("engine"):
             locator["ocr_engine"] = result["engine"]
-        pd.add_span(Span("heading" if prominent else "text", line["text"], locator, "ocr",
+        pd.add_span(Span("heading" if prominent else "text", value, locator, "ocr",
                          ocr_confidence=round(line["score"], 4), reading_order=order))
     for ps in photo_spans:
         pd.add_span(ps)
@@ -120,6 +124,7 @@ def detect_photo_on_pdf_page(pdf_path: str, page_no: int, zoom: float = 2.0) -> 
         rects = list(_image_rects(page))
         if not rects and page_no != 1:
             return []
+        clean_numeric_pdf_page(page)
         pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), annots=False)
         img = Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB")
         def scale(box):
@@ -160,6 +165,7 @@ def enrich_pdf_with_ocr(pd: ParsedDocument, pdf_path: str) -> ParsedDocument:
 
 
 def _ocr_pdf_page(page, image):
+    clean_numeric_pdf_page(page)
     # 长页的位图和 Paddle 张量都需要内存。限制初始位图像素，遇到内存异常时降分辨率重试。
     points = max(1, page.rect.width * page.rect.height)
     pixel_limit_dpi = max(1, int(72 * (10_000_000 / points) ** .5))

@@ -33,6 +33,7 @@ Moka 导出的 PDF 在**文本层**内嵌水印指纹，形如：
 from __future__ import annotations
 
 import re
+from collections import Counter
 
 import pymupdf
 
@@ -220,3 +221,161 @@ def read_pdf_text_without_watermark(path: str) -> tuple[str, int]:
                         else:
                             parts.append(text)
     return "".join(parts), wm
+
+
+NUMERIC_ID = re.compile(r"(?<![A-Za-z0-9_])(?ai:ID)[^\S\r\n]*[:：][^\S\r\n]*[0-9]+(?![A-Za-z0-9_])")
+# 旧解析结果可能将打印日期和斜排编号写成同一行。
+_PRINT_STAMP = re.compile(
+    rf"^[^\S\r\n]*{NUMERIC_ID.pattern}[^\S\r\n]+[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}[^\S\r\n]*$",
+    re.M | re.I,
+)
+_EXPORT_NOTICE = re.compile(r"^[^\S\r\n]*仅供招聘专用[，, ]*企业应尽保密义务[，, ]*禁止外传[。！!]?[ \t]*$", re.M)
+_EXPORT_FIELDS = re.compile(
+    r"^[^\S\r\n]*(?:应聘公司[ \t]*[:：][^\r\n]+|"
+    r"(?:应聘时间|活跃时间)[ \t]*[:：][ \t]*[0-9]{4}[.\-/][0-9]{1,2}[.\-/][0-9]{1,2}"
+    r"(?:[ \t]*[-－][ \t]*活跃时间[ \t]*[:：][ \t]*[0-9]{0,4}(?:[.\-/][0-9]{0,2}){0,2})?)[^\S\r\n]*$",
+    re.M,
+)
+_NUMBER = rb"[-+]?(?:\d+(?:\.\d*)?|\.\d+)"
+_TILED_BLOCK = re.compile(
+    rb"^q[ \t]*\r?\n(?P<matrix>" + rb"[ \t]+".join([_NUMBER] * 6)
+    + rb")[ \t]+cm[ \t]*\r?\n[^\r\n]*\brg[ \t]*\r?\n"
+    rb"/(?P<state>[\w.-]+)[ \t]+gs[ \t]*\r?\n(?P<body>BT\b.*?)^Q[ \t]*(?:\r?\n|$)",
+    re.M | re.S,
+)
+
+
+def strip_export_text(value: str, *, preserve_offsets: bool = False) -> str:
+    def replacement(match):
+        return " " * len(match.group()) if preserve_offsets else ""
+    for pattern in (_EXPORT_NOTICE, _EXPORT_FIELDS, _PRINT_STAMP, NUMERIC_ID):
+        value = pattern.sub(replacement, value)
+    return value
+
+
+def _pdf_lines(page):
+    for block in page.get_text("rawdict", flags=pymupdf.TEXTFLAGS_TEXT)["blocks"]:
+        for line in block.get("lines", []):
+            chars = [char for span in line["spans"] for char in span["chars"]]
+            yield line, chars, "".join(char["c"] for char in chars)
+
+
+def _tile_shape(matrix: bytes) -> bool:
+    a, b, c, d, *_ = map(float, matrix.split())
+    return a > 0 and abs(b / a + .36397) < .001 and abs(b + c) < .001 and abs(a - d) < .001
+
+
+def _tile_trace(span) -> bool:
+    return abs(span["dir"][0] - .93969) < .001 and abs(span["dir"][1] + .34202) < .001 and abs(span["opacity"] - .0392) < .0001
+
+
+def _body_trace(page):
+    return [(
+        span["font"], span["type"], span["opacity"], span["dir"], span["chars"],
+    ) for span in page.get_texttrace() if not _tile_trace(span)]
+
+
+def _remove_tiles(page) -> bool:
+    doc = page.parent
+    kind, value = doc.xref_get_key(page.xref, "Resources/ExtGState")
+    if kind == "xref":
+        value = doc.xref_object(int(value.split()[0]))
+    states = {
+        name for name, xref in _PROP_REF.findall(value.encode())
+        if doc.xref_get_key(int(xref), "ca")[0] in {"int", "float"}
+        and abs(float(doc.xref_get_key(int(xref), "ca")[1]) - .0392) < .0001
+    }
+    if not states:
+        return False
+    edits = {}
+    for xref in page.get_contents():
+        original = doc.xref_stream(xref)
+
+        def remove(match):
+            body = match.group("body")
+            if (match.group("state") in states and _tile_shape(match.group("matrix"))
+                    and re.search(rb"\bTj\b", body)
+                    and not re.search(rb"(?:^|\s)(?:q|gs|Do|BI|re|sh|f\*?|S)(?:\s|$)", body)):
+                return b"\n"
+            return match.group()
+
+        cleaned = _TILED_BLOCK.sub(remove, original)
+        if cleaned != original:
+            edits[xref] = (original, cleaned)
+    if not edits:
+        return False
+    before = _body_trace(page)
+    for xref, (_, cleaned) in edits.items():
+        doc.update_stream(xref, cleaned)
+    if _body_trace(page) == before and not any(_tile_trace(span) for span in page.get_texttrace()):
+        return True
+    for xref, (original, _) in edits.items():
+        doc.update_stream(xref, original)
+    return False
+
+
+def _glyph_key(char):
+    return char["c"], tuple(round(value, 1) for value in char["origin"])
+
+
+def _export_ranges(page, line, raw):
+    ranges = list(NUMERIC_ID.finditer(raw))
+    x, y, *_ = line["bbox"]
+    right_header = x >= page.rect.width * .52 and y <= page.rect.height * .17
+    if _EXPORT_NOTICE.fullmatch(raw) or right_header and _EXPORT_FIELDS.fullmatch(raw):
+        return [(0, len(raw))]
+    if _PRINT_STAMP.fullmatch(raw):
+        return [(0, len(raw))]
+    return [(match.start(), match.end()) for match in ranges]
+
+
+def clean_numeric_pdf_page(page) -> bool:
+    """原位清洗内存中的显示页，核对正文后才允许调用方导出。"""
+    # 某些裁切页只露出水印边角，仍能用模板的绘制状态识别。
+    changed = _remove_tiles(page)
+    matches = [(line, chars, _export_ranges(page, line, raw)) for line, chars, raw in _pdf_lines(page)]
+    if not any(found for _, _, found in matches):
+        return changed
+
+    glyphs = []
+    expected = []
+    for line, chars, found in matches:
+        if not found:
+            expected.extend(_glyph_key(char) for char in chars if not char["c"].isspace())
+            continue
+        if found == [(0, len(chars))] and abs(line["dir"][1]) < .001:
+            glyphs.append(pymupdf.Rect(line["bbox"]))
+            continue
+        targets = {index for start, end in found for index in range(start, end)}
+        for index, char in enumerate(chars):
+            if char["c"].isspace():
+                continue
+            if index not in targets:
+                expected.append(_glyph_key(char))
+                continue
+            rect = pymupdf.Rect(char["bbox"])
+            if rect.is_empty:
+                continue
+            x, y = (rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2
+            glyphs.append(pymupdf.Rect(x - .15, y - .15, x + .15, y + .15))
+    if not glyphs:
+        return changed
+
+    # 对普通编排使用单字符定位。透明擦除保留图形与图像，核对正文通过后才返回。
+    for rect in glyphs:
+        page.add_redact_annot(rect, fill=False, cross_out=False)
+    page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE)
+    after = Counter(_glyph_key(char) for _, chars, _ in _pdf_lines(page)
+                    for char in chars if not char["c"].isspace())
+    if after != Counter(expected):
+        raise ValueError("数字水印与正文位置重叠，无法安全生成 PDF 显示稿")
+    return True
+
+
+def numeric_pdf_display(path: str) -> bytes | None:
+    """返回系统展示或下载的副本，原件文件始终只读。"""
+    with pymupdf.open(path) as pdf:
+        changed = False
+        for page in pdf:
+            changed = clean_numeric_pdf_page(page) or changed
+        return pdf.tobytes(garbage=4, deflate=True) if changed else None

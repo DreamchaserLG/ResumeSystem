@@ -39,20 +39,29 @@ def parse_counts():
                 "last_sync": connection.execute(text("SELECT synced_at FROM ftp_catalog_state")).scalar_one_or_none()}
 
 
-def enqueue_reparse(limit, *, retry_failed=False):
-    marker = f"ftp-reparse-{RULE_VERSION}"
+def enqueue_reparse(limit, *, retry_failed=False, resume_baseline=False):
+    marker = "ftp-reparse-baseline-v5" if resume_baseline else f"ftp-reparse-{RULE_VERSION}"
+    from app.parsing.pdf_parser import PARSER_VERSION
+
     with owner_engine.begin() as connection:
         applications = connection.execute(text("""
             SELECT a.id, v.id AS version_id
             FROM application a JOIN resume_version v ON v.id=coalesce(a.pending_version_id,a.active_version_id,a.submitted_version_id)
+            JOIN resume_document d ON d.id=v.document_id
             WHERE a.deleted_at IS NULL AND EXISTS (
                 SELECT 1 FROM ftp_catalog_file f WHERE f.application_id=a.id AND f.present
-            ) AND v.extractor_version IS DISTINCT FROM :rules AND (
+            ) AND (
+              NOT :baseline AND v.extractor_version IS DISTINCT FROM :rules
+              OR :baseline AND d.mime_type='application/pdf' AND a.active_version_id=v.id
+                  AND v.parser_version NOT LIKE :parser
+              OR :baseline AND :retry AND v.parser_version=:marker
+            ) AND (
               (:retry AND v.status='failed' AND v.parser_version=:marker) OR
               (NOT :retry AND v.status IN ('published','failed') AND v.parser_version IS DISTINCT FROM :marker)
             )
             ORDER BY (v.status='failed') DESC, a.id LIMIT :limit FOR UPDATE OF a SKIP LOCKED
-        """), {"rules": RULE_VERSION, "marker": marker, "limit": limit, "retry": retry_failed}).mappings().all()
+        """), {"rules": RULE_VERSION, "marker": marker, "limit": limit, "retry": retry_failed,
+               "baseline": resume_baseline, "parser": PARSER_VERSION + "%"}).mappings().all()
         versions = []
         for application in applications:
             if retry_failed:
@@ -70,7 +79,7 @@ def enqueue_reparse(limit, *, retry_failed=False):
     queued, failed = 0, 0
     for version in versions:
         try:
-            schedule_parse(version)
+            schedule_parse(version, bulk=resume_baseline)
             queued += 1
         except Exception:
             failed += 1
@@ -83,7 +92,10 @@ def main():
     actions.add_argument("--verify-ftp", action="store_true", help="提交全量原件校验与增量入库")
     actions.add_argument("--enqueue", type=int, metavar="数量", help="为旧规则版本创建重解析任务")
     parser.add_argument("--retry-failed", action="store_true", help="配合 --enqueue 重试本规则失败的批次版本")
+    parser.add_argument("--resume-baseline", action="store_true", help="按新基准为已有 FTP PDF 生成清洗和姓名补录版本")
     args = parser.parse_args()
+    if args.resume_baseline and args.enqueue is None:
+        parser.error("--resume-baseline 要与 --enqueue 一起使用")
     if args.retry_failed and args.enqueue is None:
         parser.error("--retry-failed 要与 --enqueue 一起使用")
     if args.verify_ftp:
@@ -93,7 +105,7 @@ def main():
     elif args.enqueue is not None:
         if not 1 <= args.enqueue <= 1000:
             parser.error("每批必须为 1 至 1000 份")
-        result = enqueue_reparse(args.enqueue, retry_failed=args.retry_failed)
+        result = enqueue_reparse(args.enqueue, retry_failed=args.retry_failed, resume_baseline=args.resume_baseline)
     else:
         result = parse_counts()
     print(json.dumps(result, ensure_ascii=False, default=str))

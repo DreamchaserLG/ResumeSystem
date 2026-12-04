@@ -6,7 +6,7 @@ import type { Job } from '@/api/hr'
 import ResumeFilters, { filterSize, type FilterSelection } from './ResumeFilters.vue'
 
 const props = defineProps<{ title:string; selected:FilterSelection; available:string[]; jobs:Job[];
-  departments:{id:number;name:string}[]; requiresDepartment:boolean; searchQuery:string; showEnteredMonth?:boolean; showOnboardedMonth?:boolean }>()
+  departments:{id:number;name:string}[]; requiresDepartment:boolean; searchQuery:string; showEnteredMonth?:boolean; showOnboardedMonth?:boolean; showMissingName?:boolean }>()
 const emit = defineEmits<{ apply:[filters:FilterSelection]; search:[query:string] }>()
 const open = ref(false)
 const button = ref<InstanceType<typeof ElButton>>()
@@ -53,7 +53,8 @@ function apply(filters:FilterSelection) {
       </template>
       <ResumeFilters v-if="open" :title="title" :selected="selected" :available="available"
         :jobs="jobs" :departments="departments" :requires-department="requiresDepartment"
-        :show-entered-month="showEnteredMonth" :show-onboarded-month="showOnboardedMonth" @apply="apply" @close="close"/>
+        :show-entered-month="showEnteredMonth" :show-onboarded-month="showOnboardedMonth"
+        :show-missing-name="showMissingName" @apply="apply" @close="close"/>
     </ElPopover>
   </div>
 </template>

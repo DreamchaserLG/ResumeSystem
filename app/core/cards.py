@@ -54,6 +54,7 @@ class CardQuery(BaseModel):
     parse_status: Literal["failed","parsing"] | None = None
     stalled: bool = False
     stage_key: str | None = Field(default=None, pattern=r"^(review|progress|rejected|hired|interview:[1-9][0-9]{0,17})$")
+    missing_name: bool = False
     candidate_name: str = Field(default="", max_length=80, pattern=r"^[^\x00]*$")
     semantic_query: str = Field(default="", max_length=80, pattern=r"^[^\x00]*$")
     query: str = Field(default="", max_length=200)
@@ -426,6 +427,10 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
         raise HTTPException(422, "最多可输入 8 个关键词")
     _, groups = _terms(session, SearchInput(keywords=words)) if words else (0, [])
     where = []
+    if request.missing_name:
+        if not preview("profile.name"):
+            raise HTTPException(403, "姓名筛选未获授权")
+        where.append("q.version_id IS NOT NULL AND NULLIF(btrim(q.name),'') IS NULL")
     semantic_degraded = False
     candidate_name = request.candidate_name.strip()
     if candidate_name:

@@ -84,7 +84,7 @@ def _process_resume(version_id: int):
         with owner_engine.connect() as cn:
             doc = cn.execute(
                 text(
-                    "SELECT d.object_key, d.mime_type, v.status"
+                    "SELECT d.object_key, d.original_filename, d.mime_type, v.status"
                     " FROM resume_version v JOIN resume_document d ON d.id = v.document_id"
                     " WHERE v.id = :i"
                 ),
@@ -97,6 +97,7 @@ def _process_resume(version_id: int):
 
         # ① 解析（格式分派）
         pd: ParsedDocument = pipeline.parse_document(path, mime_type)
+        pd.meta["original_filename"] = doc["original_filename"]
         # ② 混合 PDF 扫描页 OCR
         pd = pipeline.enrich_pdf_with_ocr(pd, path)
         # ③ PDF 各页照片检测（扫描页已在 enrich 中处理）

@@ -52,7 +52,9 @@ def test_ocr_paragraphs_keep_soft_wrap_and_real_break():
 
 def test_pdf_region_keeps_page_coordinates_and_native_layer(tmp_path, monkeypatch):
     image = tmp_path / "scan.png"
-    Image.new("RGB", (300, 220), "white").save(image)
+    scan = Image.new("RGB", (300, 220), "white")
+    scan.putpixel((20, 20), (0, 0, 0))
+    scan.save(image)
     path = tmp_path / "combined.pdf"
     with pymupdf.open() as pdf:
         page = pdf.new_page(width=500, height=600)

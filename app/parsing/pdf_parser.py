@@ -7,9 +7,9 @@ import pymupdf
 from app.parsing.ir import Page, ParsedDocument, Span
 from app.parsing.paragraphs import layout_break
 from app.parsing.reading_order import by_columns
-from app.parsing.watermark import is_platform_noise, is_watermark_text
+from app.parsing.watermark import clean_numeric_pdf_page, is_platform_noise, is_watermark_text, strip_export_text
 
-PARSER_VERSION = "pdf-text-v4"
+PARSER_VERSION = "pdf-text-v5"
 MIN_CHARS_PER_PAGE = 40  # 低于此值且含图 → 疑似扫描页
 
 
@@ -20,6 +20,7 @@ def parse_pdf(path: str) -> ParsedDocument:
     )
     order = 0
     for page in doc:
+        clean_numeric_pdf_page(page)
         pno = page.number + 1
         pd.pages.append(Page(pno, int(page.rect.width), int(page.rect.height)))
 
@@ -49,8 +50,6 @@ def parse_pdf(path: str) -> ParsedDocument:
         text_blocks = [block for block in text_dict.get("blocks", []) if block.get("type") == 0]
         for block in by_columns(text_blocks, page.rect.width):
             x0, y0, x1, y1 = block["bbox"]
-            lines = [("".join(sp["text"] for sp in line["spans"]).strip(), line["bbox"])
-                     for line in block.get("lines", [])]
             # FTP 导出的简历 PDF 内嵌水印指纹 + 平台编号噪声（见 app/parsing/watermark.py）
             lines, wm_count, noise_count = _drop_noise_spans(block)
             if wm_count:
@@ -122,7 +121,7 @@ def _drop_noise_spans(block: dict) -> tuple[list[tuple[str, list[float]]], int, 
             else:
                 kept.append(text)
             prev = text
-        value = "".join(kept).strip()
+        value = strip_export_text("".join(kept)).strip()
         if value:
             out.append((value, line["bbox"]))
     return out, wm, noise

@@ -4,6 +4,7 @@ import { degreeCategory, degreeOptions, type Job } from '@/api/hr'
 type Facet = 'degree' | 'school' | 'domain' | 'gender'
 type Bounds = [number | null, number | null]
 export type FilterSelection = Partial<Record<Facet, string[]>> & {
+  missingName?: boolean
   department?: number
   jobs?: string[]
   experienceRange?: Bounds
@@ -12,7 +13,7 @@ export type FilterSelection = Partial<Record<Facet, string[]>> & {
   onboardedMonth?: string
 }
 export function filterSize(filters:FilterSelection) {
-  return (filters.jobs?.length ?? 0) + Number(Boolean(filters.department))
+  return (filters.jobs?.length ?? 0) + Number(Boolean(filters.department)) + Number(Boolean(filters.missingName))
     + Number(Boolean(filters.experienceRange)) + Number(Boolean(filters.enteredMonth))
     + Number(Boolean(filters.onboardedMonth))
     + (filters.degree?.length ?? 0) + (filters.school?.length ?? 0)
@@ -22,7 +23,7 @@ export function filterSize(filters:FilterSelection) {
 export function filterSearchBody(filters:FilterSelection) {
   const {department,jobs,experienceRange,abilityQuery,degree,school,domain,gender}=filters
   return {
-    department_id:department, job_ids:jobs?.map(Number) ?? [],
+    department_id:department, job_ids:jobs?.map(Number) ?? [], missing_name:filters.missingName,
     facets:{degree:degree && [...new Set(degree.flatMap(value=>value==='other' ? ['other','high_school'] : [value]))],
       school,domain,gender},
     ability_query:abilityQuery,
@@ -39,9 +40,10 @@ import { ChevronBackOutline } from '@vicons/ionicons5'
 import { api } from '@/api/client'
 
 const props = defineProps<{ title:string; selected:FilterSelection; available:string[]; departments:{id:number;name:string}[];
-  jobs:Job[]; requiresDepartment:boolean; showEnteredMonth?:boolean; showOnboardedMonth?:boolean }>()
+  jobs:Job[]; requiresDepartment:boolean; showEnteredMonth?:boolean; showOnboardedMonth?:boolean; showMissingName?:boolean }>()
 const emit = defineEmits<{ close:[]; apply:[filters:FilterSelection] }>()
 const panel = ref<HTMLElement>()
+const missingName = ref(Boolean(props.selected.missingName))
 const experienceMax = 360
 const experience = ref<[number, number]>([props.selected.experienceRange?.[0] ?? 0, props.selected.experienceRange?.[1] ?? experienceMax])
 const facets: Facet[] = ['degree', 'school', 'domain', 'gender']
@@ -120,6 +122,7 @@ function rangeText(range:[number,number], ceiling:number, format:(n:number)=>str
   return format(min) + ' – ' + format(max)
 }
 function clear() {
+  missingName.value=false
   abilityQuery.value=''
   enteredMonth.value=''
   onboardedMonth.value=''
@@ -135,6 +138,7 @@ function apply() {
     void api.post('/hr/ability-search/history',{query}).catch(()=>{})
   }
   if (props.available.includes('experience')) filters.experienceRange = bounds(experience.value, experienceMax)
+  if (props.showMissingName && missingName.value) filters.missingName=true
   if (props.showEnteredMonth && enteredMonth.value) filters.enteredMonth = enteredMonth.value
   if (props.showOnboardedMonth && onboardedMonth.value) filters.onboardedMonth = onboardedMonth.value
   if (props.departments.length && draftDepartment.value) filters.department=draftDepartment.value
@@ -167,6 +171,12 @@ onMounted(() => panel.value?.focus({ preventScroll:true }))
           <ElDatePicker v-model="onboardedMonth" class="filter-month" type="month" format="YYYY 年 MM 月" value-format="YYYY-MM"
             placeholder="选择入职月份" aria-label="入职月份" :editable="false" :append-to="panel"/>
         </ElConfigProvider>
+      </section>
+      <section v-if="showMissingName" class="filter-group" aria-labelledby="filter-name">
+        <header class="group-heading"><h3 id="filter-name">姓名</h3>
+          <button type="button" :aria-pressed="!missingName" @click="missingName=false">全部</button></header>
+        <div class="filter-choices"><button type="button" class="facet-choice"
+          :aria-pressed="missingName" @click="missingName=!missingName">未命名</button></div>
       </section>
       <section v-if="departments.length" class="filter-group" aria-labelledby="filter-department">
         <header class="group-heading"><h3 id="filter-department">部门</h3>

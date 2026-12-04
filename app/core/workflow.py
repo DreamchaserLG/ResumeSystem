@@ -54,13 +54,13 @@ def new_version(connection, source_id, status):
            "avatar": old["avatar_key"] if status == "parsed" else None}).scalar_one()
 
 
-def schedule_parse(version_id):
+def schedule_parse(version_id, *, bulk=False):
     from app.core.db import owner_engine
-    from worker.queues import USER_PARSE
+    from worker.queues import BULK_PARSE, USER_PARSE
     from worker.tasks.parse import process_resume
 
     try:
-        process_resume.apply_async(args=[version_id], queue=USER_PARSE, retry=False)
+        process_resume.apply_async(args=[version_id], queue=BULK_PARSE if bulk else USER_PARSE, retry=False)
     except Exception as error:
         with owner_engine.begin() as connection:
             connection.execute(text("""
@@ -81,7 +81,8 @@ def apply_correction(connection, version_id, record_no, key, value, action, *, r
     has_evidence = connection.execute(text("""
         SELECT min(span_no) FROM resume_evidence_link WHERE version_id=:v AND record_no=:r AND field_key=:key
     """), params).scalar_one()
-    if not replay and issue is None and has_evidence is None and not (kind == "extension" and key == "extension"):
+    blank_name = kind == "profile" and key == "profile.name" and action == "correct"
+    if not replay and issue is None and has_evidence is None and not (kind == "extension" and key == "extension" or blank_name):
         raise HTTPException(404, "复核事项不存在")
     if source_span_no is not None and connection.execute(text("""
         SELECT 1 FROM resume_evidence_link WHERE version_id=:v AND record_no=:r AND field_key=:key AND span_no=:span
@@ -267,7 +268,7 @@ def replay_reviews(connection, version):
         JOIN resume_record r USING(version_id,record_no)
         WHERE a.pending_version_id=:v AND s.extraction_method='manual' AND NOT EXISTS (
             SELECT 1 FROM application_field_review c WHERE c.application_id=a.id
-            AND c.field_key=e.field_key AND c.review_anchor=r.review_anchor
+            AND c.field_key=e.field_key AND (c.review_anchor=r.review_anchor OR e.field_key='profile.name')
         ) LIMIT 1
     """), {"v":version}).first()
     if legacy:
@@ -287,8 +288,11 @@ def replay_reviews(connection, version):
     """), {"v":version}).mappings().all()
     for entry in entries:
         candidates = connection.execute(text("""
-            SELECT record_no FROM resume_record WHERE version_id=:v AND review_anchor=:anchor LIMIT 2
-        """), {"v":version,"anchor":entry["review_anchor"]}).scalars().all()
+            SELECT record_no FROM resume_record WHERE version_id=:v
+              AND (CASE WHEN :profile_name THEN kind='profile' ELSE review_anchor=:anchor END)
+            LIMIT 2
+        """), {"v": version, "anchor": entry["review_anchor"],
+               "profile_name": entry["field_key"] == "profile.name"}).scalars().all()
         if len(candidates)!=1:
             raise ReviewReplayError()
         try:

@@ -59,6 +59,7 @@ export const schoolTagLabels: Record<string,string> = {
   is_985:'985', is_211:'211', is_double_first_class:'双一流', study_abroad:'留学', qs_top100:'QS 前 100',
 }
 export interface Detail extends Application {
+  name_record_no?: number | null
   original_mime_type?: string | null
   card_profile?: Pick<ResumeCard, 'city' | 'gender' | 'address' | 'phone' | 'salary_midpoint' |
     'recent_company' | 'current_company' | 'tags'>

@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from redis.exceptions import RedisError
 from sqlalchemy import text
 
+from app.parsing.watermark import strip_export_text
 from app.core.cache import get_redis
 from app.core.extraction import NARRATIVE_FIELDS, norm
 
@@ -252,7 +253,7 @@ def read_evidence(session, version, policy, record=None, *, display=False):
     rows = session.execute(text(f"""
         SELECT DISTINCT e.record_no,e.field_key,e.span_no,s.reading_order,{start} AS start_offset,
             s.locator,s.extraction_method,s.ocr_confidence,
-            substr(s.raw_text,{start}+1,{end}-{start}) AS text
+            s.raw_text AS source_text,{end} AS end_offset
         FROM resume_evidence_link e JOIN resume_source_span s USING(version_id,span_no)
         {ranges}
         JOIN field_usage_policy p ON p.field_key=e.field_key AND p.purpose='preview' AND p.policy_version=:p AND p.allowed
@@ -267,9 +268,15 @@ def read_evidence(session, version, policy, record=None, *, display=False):
           ))
         ORDER BY e.record_no,s.reading_order,e.span_no,start_offset,e.field_key
     """), {"p": policy, "v": version, "r": record}).mappings()
-    return [dict(row) for row in rows if row["text"] and (
-        "█" not in row["text"] or display and row["field_key"] in NARRATIVE_FIELDS.values()
-    )]
+    result = []
+    for row in rows:
+        source = strip_export_text(row["source_text"] or "", preserve_offsets=True)
+        value = source[row["start_offset"]:row["end_offset"]]
+        if value.strip() and ("█" not in value or display and row["field_key"] in NARRATIVE_FIELDS.values()):
+            entry = dict(row)
+            del entry["source_text"], entry["end_offset"]
+            result.append({**entry, "text": value})
+    return result
 
 
 def _cached_rank(key, compute):

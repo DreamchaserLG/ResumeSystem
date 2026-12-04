@@ -2,6 +2,7 @@
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from datetime import date
+from pathlib import PurePath
 import re
 import unicodedata
 
@@ -258,6 +259,32 @@ def _source(span, start, end):
     return Source(span.span_no, start, end, span.raw_text[start:end], span.ocr_confidence,
                   start in span.locator.get("paragraph_starts", ())
                   or start == 0 and "docx_para" in span.locator)
+
+
+def _name_evidence(document):
+    # 文件名仅用于定位原文。缺少正文证据时不把文件名写成姓名。
+    stem = PurePath(document.meta.get("original_filename") or "").stem
+    prefix = re.fullmatch(r"(.+?)_(?:[0-9]{8,14}(?:_[0-9]+)?|[0-9]{1,7})", stem)
+    name = prefix[1].strip() if prefix else ""
+    blocked = {"候选人", "未命名", "未知", "某某", "匿名", "简历", "应聘者", "待识别"}
+    han = bool(re.fullmatch(r"[㐀-鿿][㐀-鿿· \t]{0,6}[㐀-鿿]", name))
+    latin = re.fullmatch(r"[A-Za-z][A-Za-z.\x27-]+(?:[ \t]+[A-Za-z][A-Za-z.\x27-]+){1,3}", name)
+    if name in blocked or not (han or latin):
+        return None
+
+    normalized = "".join(name.split()) if han else " ".join(name.split())
+    parts = list(normalized) if han else normalized.split()
+    candidate = re.compile(r"[^\S\n]*".join(map(re.escape, parts)) if han
+                           else r"(?<![a-z])" + r"[^\S\n]+".join(map(re.escape, parts)) + r"(?![a-z])",
+                           re.I)
+    header = [span for span in document.spans if span.span_kind != "photo" and span.locator.get("page", 1) == 1]
+    for span in header[:16]:
+        if span.is_sensitive or not span.raw_text or span.ocr_confidence is not None and span.ocr_confidence < .75:
+            continue
+        if match := candidate.search(span.raw_text):
+            value = "".join(match[0].split()) if han else " ".join(match[0].split())
+            return value, _source(span, match.start(), match.end())
+    return None
 
 
 def _education_form_pair(span, value):
@@ -621,8 +648,16 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
                 for key in required:
                     if key not in record.fields and key not in record.issues:
                         record.issues[key] = ("not_found", None)
-    if "profile.name" not in profile.fields:
-        profile.issues.setdefault("profile.name", ("not_found", None))
+    key = "profile.name"
+    if key not in profile.fields or key in profile.heuristic:
+        evidence = _name_evidence(document)
+        if evidence is not None:
+            profile.fields.pop(key, None)
+            profile.sources.pop(key, None)
+            profile.issues.pop(key, None)
+            profile.add(key, *evidence)
+    if key not in profile.fields:
+        profile.issues.setdefault(key, ("not_found", None))
     return [record for record in records if record.fields or record.issues]
 
 

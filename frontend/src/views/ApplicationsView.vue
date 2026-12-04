@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { RefreshOutline, ChevronBackOutline, DocumentTextOutline, EllipsisHorizontal, GitNetworkOutline, CloudUploadOutline, FolderOpenOutline } from '@vicons/ionicons5'
-import { ElButton, ElDropdown, ElDropdownMenu, ElDropdownItem, ElPagination, ElTag, ElMessage } from 'element-plus'
+import { RefreshOutline, ChevronBackOutline, DocumentTextOutline, EllipsisHorizontal, GitNetworkOutline, CloudUploadOutline, FolderOpenOutline, PersonOutline } from '@vicons/ionicons5'
+import { ElButton, ElDialog, ElInput, ElDropdown, ElDropdownMenu, ElDropdownItem, ElPagination, ElTag, ElMessage } from 'element-plus'
 import { api } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
 import { readResumeView, saveResumeView } from '@/api/session'
@@ -56,6 +56,10 @@ const abilityDegraded=ref(false)
 const matchesPending=ref(false)
 const tab=ref<ResumeTab>('overview')
 const talentAdding=ref(false)
+const naming=ref<{id:number; version:number; record:number}>()
+const nameDraft=ref('')
+const nameError=ref('')
+const nameSaving=ref(false)
 const evidenceGroups=computed(()=>resumeFieldGroups(details.value?.evidence ?? []))
 const experienceSections=computed(()=>[
   {title:'工作经历', records:resumeExperiences(details.value?.evidence ?? [],'work')},
@@ -111,7 +115,7 @@ const menuFilters=computed(()=>{
   return { ...filters.value, jobs:[String(shortcut.id)],
     department:auth.isSuperAdmin ? filters.value.department ?? shortcut.department_id : undefined }
 })
-const displayName=(row:ResumeCard)=>row.name || '申请 #'+row.id
+const displayName=(row:ResumeCard)=>row.name?.trim() || ''
 const genderLabels:Record<string,string>={male:'男',female:'女',other:'非二元'}
 const matchedSkills=computed(()=>current.value?.match_skills?.filter(skill=>skill.matched).map(skill=>skill.name) ?? [])
 const visibleCandidates=computed(()=>{
@@ -265,7 +269,8 @@ onMounted(()=>{
   void load(incomingCandidate.value)
   jobDirectory().then(result=>{
     jobs.value=result.items
-    directoryDepartments.value=[...result.departments].sort((a,b)=>a.id-b.id)
+    const departments=new Map(result.items.map(job=>[job.department_id,{id:job.department_id,name:job.department_name}]))
+    directoryDepartments.value=[...departments.values()].sort((a,b)=>a.id-b.id)
   }).catch(cause=>{error.value=(cause as Error).message})
   talentStatusOptions().then(result=>{statuses.value=result}).catch(cause=>{error.value=(cause as Error).message})
   if(candidateWorkspace.value) {
@@ -347,6 +352,36 @@ async function command(action:string) {
     } else if(action==='download') await api.download('/hr/applications/'+id+'/original')
   } catch(cause){detailError.value=(cause as Error).message}
 }
+function openNameForm() {
+  const row=current.value
+  const record=details.value?.name_record_no
+  if(!auth.isSuperAdmin || !row?.version_id || !record) return
+  naming.value={id:row.id,version:row.version_id,record}
+  nameDraft.value=''
+  nameError.value=''
+}
+
+async function saveName() {
+  const row=naming.value
+  const value=nameDraft.value.trim()
+  if(!row || !value || nameSaving.value) return
+  nameSaving.value=true
+  nameError.value=''
+  try {
+    await api.post('/hr/applications/'+row.id+'/corrections',{
+      version_id:row.version,record_no:row.record,field_key:'profile.name',action:'correct',value,
+      reason:'管理员人工补录姓名',
+    })
+    naming.value=undefined
+    ElMessage.success('已补录姓名')
+    void load(row.id,true)
+  } catch(cause) {
+    nameError.value=(cause as Error).message
+  } finally {
+    nameSaving.value=false
+  }
+}
+
 function tagValue(tag:ResumeCard['tags'][number]) {
   if(tag.type==='school') return tag.value.startsWith('qs-')?'QS #'+tag.value.slice(3):schoolTagLabels[tag.value] || tag.value
   if(tag.type==='experience') {
@@ -386,7 +421,7 @@ function tagValue(tag:ResumeCard['tags'][number]) {
             <small class="candidate-order" aria-live="polite">{{ matchesPending ? '匹配度更新中' : '按岗位匹配度排序' }}</small>
           </div>
           <CandidateFilterMenu title="筛选简历" :selected="menuFilters" :available="available" :search-query="searchQuery"
-            :jobs="jobs" :requires-department="auth.isSuperAdmin"
+            :jobs="jobs" :requires-department="auth.isSuperAdmin" show-missing-name
             :departments="auth.isSuperAdmin ? directoryDepartments : []" @apply="applyFilters" @search="searchCandidates"/>
         </header>
           <div ref="candidateScroll" class="candidate-list" :aria-busy="listLoading">
@@ -408,9 +443,11 @@ function tagValue(tag:ResumeCard['tags'][number]) {
               <div class="candidate-context-top">
                 <header class="candidate-detail-header">
                   <button v-if="mobileDetails" type="button" class="aside-toggle mobile-back" aria-label="返回候选列表" @click="mobileDetails=false"><ChevronBackOutline/></button>
-                  <span class="candidate-avatar"><img v-if="avatar" :src="avatar" alt="候选人头像"><i v-else class="avatar-fallback" aria-hidden="true">{{ displayName(current).slice(0,2) }}</i></span>
-                  <div class="candidate-identity"><h2>{{ displayName(current) }}
+                  <span class="candidate-avatar"><img v-if="avatar" :src="avatar" alt="候选人头像"><PersonOutline v-else aria-hidden="true"/></span>
+                  <div class="candidate-identity"><h2 v-if="displayName(current) || current.in_talent">{{ displayName(current) }}
                     <span v-if="current.in_talent" class="talent-badge">已入人才库</span></h2>
+                    <ElButton v-if="auth.isSuperAdmin && !displayName(current) && details?.name_record_no"
+                      text type="primary" @click="openNameForm">补录姓名</ElButton>
                     <p>{{ current.job_title }} <span>· 申请 #{{ current.id }}</span></p></div>
                   <div class="hire-toolbar candidate-action">
                     <ElButton type="primary" :icon="GitNetworkOutline" :loading="talentAdding" :disabled="current.in_talent || !current.version_id" @click="putInTalent">
@@ -498,6 +535,18 @@ function tagValue(tag:ResumeCard['tags'][number]) {
       </section>
     </div>
 
+    <ElDialog :model-value="Boolean(naming)" title="补录姓名" width="min(400px, 94vw)"
+      :show-close="!nameSaving" :close-on-click-modal="false" :close-on-press-escape="!nameSaving"
+      @update:model-value="value=>{ if(!value && !nameSaving) naming=undefined }">
+      <form @submit.prevent="saveName">
+        <ElInput v-model="nameDraft" aria-label="候选人姓名" autocomplete="off" :maxlength="80" autofocus/>
+        <p v-if="nameError" class="candidate-error" role="alert">{{ nameError }}</p>
+        <div class="hire-toolbar name-form-actions">
+          <ElButton native-type="button" :disabled="nameSaving" @click="naming=undefined">取消</ElButton>
+          <ElButton native-type="submit" type="primary" :loading="nameSaving" :disabled="!nameDraft.trim()">保存</ElButton>
+        </div>
+      </form>
+    </ElDialog>
     <ResumeBatchImport v-model="singleImportOpen" mode="single" :jobs="jobs" :preferred-job="preferredImportJob"
       @select-resume="openImportedResume" @updated="load()"/>
     <ResumeBatchImport v-model="batchImportOpen" mode="batch" :jobs="jobs" :preferred-job="preferredImportJob"
@@ -509,6 +558,7 @@ function tagValue(tag:ResumeCard['tags'][number]) {
 .candidate-page {max-width:none;height:100%;display:grid;grid-template-rows:auto minmax(0,1fr);min-height:480px}
 .candidate-page:has(.candidate-error){grid-template-rows:auto auto minmax(0,1fr)}
 .import-actions {gap:8px}
+.name-form-actions {justify-content:flex-end;margin-top:16px}
 .import-actions :deep(.el-dropdown-menu__item) {max-width:min(380px,85vw);white-space:normal;overflow-wrap:anywhere}
 .import-actions :deep(.el-button+.el-button) {margin-left:0}
 .candidate-workspace {display:grid;grid-template-columns:minmax(0,var(--candidate-width)) 7px minmax(0,1fr);min-height:0;overflow:hidden}

@@ -5,7 +5,7 @@ import { label, targetRoleLabel, type ResumeCard } from '@/api/hr'
 const props = defineProps<{ row:ResumeCard; active:boolean; statusLabel:string; statusColor:string;
   appearance:'resume'|'talent' }>()
 const emit = defineEmits<{ select:[] }>()
-const name = computed(() => props.row.name || '申请 #'+props.row.id)
+const name = computed(() => props.row.name?.trim() || '')
 const initial = computed(() => props.row.name?.trim().slice(0, 2) || '简历')
 const position = computed(() => props.row.job_id ? props.row.job_title : targetRoleLabel(props.row.target_role) || '来自简历库')
 const tags = computed(() => props.row.tags.filter(tag=>['degree','capability','language'].includes(tag.type)).slice(0,3))

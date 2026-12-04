@@ -213,8 +213,8 @@ def _insert_work_rows(connection, version_id: int, missing: list[dict]) -> int:
         connection.execute(text(
             "INSERT INTO resume_work (version_id,record_no,company,title,start_date,end_date,"
             " start_period_raw,end_period_raw,is_current,description)"
-            " VALUES (:v,:no,:company,:title,:start,:end,:sraw,:eraw,:cur,:descr)"
-        ), {"v": version_id, "no": next_no, "cur": item["is_current"], **item})
+            " VALUES (:v,:no,:company,:title,:start_date,:end_date,:start_period_raw,:end_period_raw,:is_current,:description)"
+        ), {"v": version_id, "no": next_no, **item})
         inserted += 1
     return inserted
 
@@ -234,7 +234,7 @@ def _insert_education_rows(connection, version_id: int, missing: list[dict]) -> 
         connection.execute(text(
             "INSERT INTO resume_education (version_id,record_no,school_raw,school_id,degree_level,"
             " major,start_date,end_date,start_period_raw,end_period_raw)"
-            " VALUES (:v,:no,:school_raw,:school_id,:degree,:major,:start,:end,:sraw,:eraw)"
+            " VALUES (:v,:no,:school_raw,:school_id,:degree_level,:major,:start_date,:end_date,:start_period_raw,:end_period_raw)"
         ), {"v": version_id, "no": next_no, "school_id": school_id, **item})
         inserted += 1
     return inserted
@@ -242,6 +242,15 @@ def _insert_education_rows(connection, version_id: int, missing: list[dict]) -> 
 
 def merge_authority_fields(connection, version_id: int, original_filename: str | None) -> dict:
     """发布前补全源库权威姓名与缺失的经历结构；失败不影响解析主流程。"""
+    try:
+        return _merge(connection, version_id, original_filename)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("权威字段合并失败，继续按 PDF 抽取结果发布 version %s（%s: %s）",
+                       version_id, type(exc).__name__, exc)
+        return {}
+
+
+def _merge(connection, version_id: int, original_filename: str | None) -> dict:
     resume_id = resume_id_from_filename(original_filename)
     if resume_id is None:
         return {}

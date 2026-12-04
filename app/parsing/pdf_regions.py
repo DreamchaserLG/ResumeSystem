@@ -8,7 +8,7 @@ from PIL import Image, ImageDraw
 
 from app.parsing.ir import Span
 from app.parsing.ocr import ocr_page
-from app.parsing.watermark import clean_numeric_pdf_page, strip_export_text
+from app.parsing.watermark import clean_numeric_pdf_page, open_resume_pdf, strip_export_lines
 from app.parsing.reading_order import by_columns
 
 logger = logging.getLogger(__name__)
@@ -42,8 +42,9 @@ def _read_region(page, rect, masks, crop):
         image.save(crop)
     offset = (rendered.x, rendered.y, rendered.x, rendered.y)
     result = ocr_page(str(crop))
-    for line in result["lines"]:
-        value = strip_export_text(line["text"]).strip()
+    values = strip_export_lines(line["text"] for line in result["lines"])
+    for line, value in zip(result["lines"], values):
+        value = value.strip()
         if not value:
             continue
         pixels = [v + origin for v, origin in zip(line["bbox"], offset)]
@@ -57,12 +58,14 @@ def _read_region(page, rect, masks, crop):
 
 
 def enrich_pdf_regions(document, path, *, pages=None):
+    if document.meta.get("parse_path") == "fast":
+        return document
     native_pages = {s.locator.get("page") for s in document.spans if s.extraction_method == "pdf_text"}
     if pages is not None:
         native_pages.intersection_update(pages)
     if not native_pages:
         return document
-    with pymupdf.open(path) as pdf, TemporaryDirectory(prefix="resume-region-ocr-") as temp:
+    with open_resume_pdf(path) as (pdf, _), TemporaryDirectory(prefix="resume-region-ocr-") as temp:
         crop = Path(temp) / "region.png"
         for page in pdf:
             number = page.number + 1

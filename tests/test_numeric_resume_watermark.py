@@ -1,5 +1,6 @@
 """数字水印、正文和原件一致性验收。"""
 from hashlib import sha256
+import json
 
 import pymupdf
 from docx import Document
@@ -90,6 +91,13 @@ def test_UT_S04_03_name_evidence_requires_original_text():
     profile = extract_document(doc, {}, {}, {})[0]
     assert "profile.name" not in profile.fields
 
+    unnamed = ParsedDocument(spans=[
+        Span("heading", "个\n人\n简\n历", {"page": 1}, "pdf_text"),
+        Span("heading", "候选人", {"page": 1}, "pdf_text"),
+        Span("text", "姓名：未 命 名", {"page": 1}, "pdf_text"),
+    ]).finalize()
+    assert "profile.name" not in extract_document(unnamed, {}, {}, {})[0].fields
+
 
 def test_UT_S04_05_same_company_in_body_is_preserved(tmp_path):
     source = tmp_path / "same-company.pdf"
@@ -107,6 +115,9 @@ def test_UT_S04_05_same_company_in_body_is_preserved(tmp_path):
     body, tiled = ({"page": 1, "bbox": [round(v, 1) for v in block["bbox"]]} for block in blocks)
     assert strip_export_text(company, marked_lines=export_lines_at(marks, body)) == company
     assert strip_export_text(company, marked_lines=export_lines_at(marks, tiled), preserve_offsets=True) == " " * len(company)
+    parsed = parse_pdf(str(source))
+    assert parsed.meta["parse_path"] == "watermark"
+    assert [span.raw_text for span in parsed.spans] == [company]
 
 
 def login(client, email, password):
@@ -148,10 +159,12 @@ def test_ST_S04_01_pdf_api_grants_preservation_and_legacy_preview(monkeypatch):
         with pymupdf.open(stream=inline.content, filetype="pdf") as clean:
             assert not NUMERIC_ID.search(clean[0].get_text())
         with owner_engine.connect() as cn:
-            key, digest = cn.execute(text("""
-                SELECT d.object_key,d.sha256 FROM resume_version v JOIN resume_document d ON d.id=v.document_id
+            key, digest, parse_path, elapsed = cn.execute(text("""
+                SELECT d.object_key,d.sha256,v.parse_path,v.parse_duration_ms
+                FROM resume_version v JOIN resume_document d ON d.id=v.document_id
                 WHERE v.id=:v
             """), {"v": ids["version_id"]}).one()
+            assert parse_path == "watermark" and elapsed >= 0
             assert sha256(data).hexdigest() == digest
             assert read_file(key) == data
             assert not any(NUMERIC_ID.search(s) for s in cn.execute(text("""
@@ -198,6 +211,8 @@ def test_ST_S04_03_legacy_work_heading_uses_original_block_location(monkeypatch)
         point = pymupdf.Point(65, 630)
         pdf[0].insert_text(point, stamp, fontname="china-s", fontsize=12, fill_opacity=.0392,
                            morph=(point, pymupdf.Matrix(20)))
+        block = next(block for block in pdf[0].get_text("blocks") if block[4].strip() == stamp)
+        locator = json.dumps({"page": 1, "bbox": [round(value, 1) for value in block[:4]]})
         data = pdf.tobytes()
     with TestClient(app) as client:
         hr = login(client, "hr.tech@company.internal", "hr123456")
@@ -206,13 +221,102 @@ def test_ST_S04_03_legacy_work_heading_uses_original_block_location(monkeypatch)
         assert uploaded.status_code == 202, uploaded.text
         ids = uploaded.json()
         with owner_engine.begin() as cn:
-            cn.execute(text("UPDATE resume_version SET parser_version='pdf-text-v4' WHERE id=:v"),
-                       {"v": ids["version_id"]})
-            assert cn.execute(text("""
-                SELECT count(*) FROM resume_source_span WHERE version_id=:v AND raw_text LIKE :stamp
-            """), {"v": ids["version_id"], "stamp": "%" + stamp + "%"}).scalar_one()
+            params = {"v": ids["version_id"], "stamp": stamp, "locator": locator}
+            cn.execute(text("""
+                UPDATE resume_version SET parser_version='pdf-text-v4',parse_path=NULL,parse_duration_ms=NULL WHERE id=:v
+            """), params)
+            # 构造旧规则曾落库的叠印证据，使用原件的真实块坐标。
+            span_no = cn.execute(text("""
+                INSERT INTO resume_source_span(version_id,span_no,span_kind,raw_text,locator,extraction_method,reading_order)
+                SELECT :v,max(span_no)+1,'heading',:stamp,CAST(:locator AS jsonb),'pdf_text',max(reading_order)+1
+                FROM resume_source_span WHERE version_id=:v RETURNING span_no
+            """), params).scalar_one()
+            inserted = cn.execute(text("""
+                INSERT INTO resume_evidence_link(version_id,record_no,field_key,span_no,start_offset,end_offset)
+                SELECT version_id,record_no,'work.company',:span,0,:length
+                FROM resume_work WHERE version_id=:v AND company='示例科技有限公司'
+            """), {"v": ids["version_id"], "span": span_no, "length": len(stamp)})
+            assert inserted.rowcount == 1
         detail = client.get(f"/api/v1/hr/applications/{ids['application_id']}?include_card=true", headers=hr)
         assert detail.status_code == 200, detail.text
         assert stamp not in detail.text
         assert any(field["field_key"] == "work.company" and field["text"] == "示例科技有限公司"
                    for field in detail.json()["evidence"])
+
+
+def test_UT_S04_07_pdf_routes_without_changing_evidence(tmp_path, monkeypatch):
+    from PIL import Image
+    from app.parsing import pipeline
+
+    plain = tmp_path / "plain.pdf"
+    marked = tmp_path / "marked.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page()
+        for y, value in enumerate(("姓名：周宁", "教育经历", "南山大学 本科", "工作经历",
+                                   "示例科技有限公司 2022.01–至今 平台工程师"), 1):
+            page.insert_text((35, 30 * y), value, fontname="china-s")
+        pdf.save(plain)
+        hidden = pdf.add_ocg("zp_watermark")
+        page.insert_text((360, 30), "应聘公司：导出企业", fontname="china-s", oc=hidden)
+        page.insert_text((360, 60), "ID: 928641")
+        pdf.save(marked)
+    original_cleanup = pipeline.clean_numeric_pdf_page
+    calls = []
+
+    def record_cleanup(page):
+        calls.append(page.number)
+        return original_cleanup(page)
+
+    monkeypatch.setattr("app.parsing.pipeline.clean_numeric_pdf_page", record_cleanup)
+    fields = []
+    from worker.tasks.parse import parse_resume_source
+
+    for path, expected in ((plain, "fast"), (marked, "watermark")):
+        parsed, _ = parse_resume_source(str(path), "application/pdf")
+        assert parsed.meta["parse_path"] == expected
+        if expected == "fast":
+            assert not calls
+        assert not any("928641" in (s.raw_text or "") or "导出企业" in (s.raw_text or "") for s in parsed.spans)
+        records = extract_document(parsed, {}, {}, {})
+        fields.append([(record.kind, record.fields, record.sources) for record in records])
+    assert fields[0] == fields[1]
+    assert fields[0][0][1]["profile.name"] == "周宁"
+    assert any(record.get("work.company") == "示例科技有限公司" for _, record, _ in fields[0])
+
+    scan = tmp_path / "scan.png"
+    Image.new("RGB", (500, 600), "white").save(scan)
+    scanned = tmp_path / "scanned.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=500, height=600)
+        page.insert_image(page.rect, filename=str(scan))
+        pdf.save(scanned)
+    assert parse_pdf(str(scanned)).meta["ocr_pages"] == [1]
+
+
+def test_UT_S04_08_docx_detects_split_ids_and_export_notices(tmp_path):
+    path = tmp_path / "routes.docx"
+    doc = Document()
+    doc.add_paragraph("姓名：周宁")
+    doc.add_paragraph("工作经历")
+    doc.add_paragraph("公司：示例科技有限公司")
+    doc.save(path)
+    plain = parse_docx(str(path))
+    assert plain.meta["parse_path"] == "fast"
+
+    doc.sections[0].footer.paragraphs[0].text = "仅供招聘专用"
+    doc.add_paragraph("ID：")
+    doc.add_paragraph("246810")
+    table = doc.add_table(rows=1, cols=2)
+    table.rows[0].cells[0].text = "应聘公司：导出企业"
+    table.rows[0].cells[1].text = "负责平台维护。"
+    split = table.add_row()
+    split.cells[0].text = "ID："
+    split.cells[1].text = "864209"
+    doc.add_paragraph("应聘公司：导出企业 | 公司：示例科技有限公司")
+    doc.save(path)
+    marked = parse_docx(str(path))
+    assert marked.meta["parse_path"] == "watermark"
+    assert not any(any(needle in s.raw_text for needle in ("招聘专用", "ID", "246810", "864209", "导出企业"))
+                   for s in marked.spans)
+    assert any("负责平台维护" in s.raw_text for s in marked.spans)
+    assert any("公司：示例科技有限公司" in s.raw_text for s in marked.spans)

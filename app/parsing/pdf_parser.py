@@ -7,125 +7,110 @@ import pymupdf
 from app.parsing.ir import Page, ParsedDocument, Span
 from app.parsing.paragraphs import layout_break
 from app.parsing.reading_order import by_columns
-from app.parsing.watermark import clean_numeric_pdf_page, is_platform_noise, is_watermark_text, strip_export_text
+from app.parsing.watermark import (
+    clean_numeric_pdf_page, has_export_watermark, is_export_overlay, is_platform_noise, is_watermark_text,
+    open_resume_pdf, strip_export_lines,
+)
 
-PARSER_VERSION = "pdf-text-v5"
-BASELINE_REPARSE_MARKER = "ftp-reparse-baseline-v5"
+PARSER_VERSION = "pdf-text-v6"
+BASELINE_REPARSE_MARKER = "ftp-reparse-baseline-v6"
+TEXT_FLAGS = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
 MIN_CHARS_PER_PAGE = 40  # 低于此值且含图 → 疑似扫描页
 
 
 def parse_pdf(path: str) -> ParsedDocument:
-    doc = pymupdf.open(path)
-    pd = ParsedDocument(
-        meta={"mime_type": "application/pdf", "parser_version": PARSER_VERSION, "ocr_pages": []}
-    )
-    order = 0
-    for page in doc:
-        clean_numeric_pdf_page(page)
-        pno = page.number + 1
-        pd.pages.append(Page(pno, int(page.rect.width), int(page.rect.height)))
-
-        text_dict = page.get_text("dict", flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES)
-        # 注意：必须先剔除水印再算正文长度。扫描版 PDF 的文本层往往只剩水印，
-        # 若按原始字符数判断，这些页会被误判为"有文本"，导致永远不走 OCR
-        # （真实库实测 2374 / 5040 就是这么漏掉的）。
-        body_chars = broken_chars = 0
-        for block in text_dict.get("blocks", []):
-            if block.get("type") != 0:
+    with open_resume_pdf(path) as (doc, _):
+        pages = [page.get_text("dict", flags=TEXT_FLAGS)["blocks"] for page in doc]
+        detected = bool(doc.get_ocgs()) or any(_has_watermark(blocks) for blocks in pages)
+        image_bodies = [page.number + 1 for page in doc if _has_image_body(page)]
+        watermark = detected or bool(image_bodies) or any(
+            _needs_ocr(page, _native_lines(blocks)) for page, blocks in zip(doc, pages)
+        )
+        pd = ParsedDocument(meta={
+            "mime_type": "application/pdf", "parser_version": PARSER_VERSION,
+            "parse_path": "watermark" if watermark else "fast", "ocr_pages": [],
+            "image_body_pages": image_bodies,
+        })
+        for page, blocks in zip(doc, pages):
+            number = page.number + 1
+            pd.pages.append(Page(number, int(page.rect.width), int(page.rect.height)))
+            if watermark and clean_numeric_pdf_page(page):
+                blocks = page.get_text("dict", flags=TEXT_FLAGS)["blocks"]
+            ordered = by_columns([b for b in blocks if b.get("type") == 0], page.rect.width)
+            lines = (value for block in ordered for value in _native_lines([block]))
+            if watermark:
+                lines = strip_export_lines(_without_legacy_noise(line) for block in ordered for line in block["lines"])
+            extracted = [(block, _block_lines(block, lines)) for block in ordered]
+            if watermark and _needs_ocr(page, (line for _, lines in extracted for line, _ in lines)):
+                pd.meta["ocr_pages"].append(number)
                 continue
-            for line in block.get("lines", []):
-                prev = ""
-                for sp in line.get("spans", []):
-                    sp_text = sp.get("text", "")
-                    if not is_watermark_text(sp_text) and not is_platform_noise(sp_text, prev):
-                        body_chars += len(sp_text.strip())
-                        broken_chars += sum(ch in "\0\ufffd" or "\ue000" <= ch <= "\uf8ff" for ch in sp_text)
-                    prev = sp_text
-
-        unusable_text_layer = broken_chars >= 8 and broken_chars > body_chars * .35
-        if unusable_text_layer or (body_chars < MIN_CHARS_PER_PAGE and page.get_images()):
-            # 疑似扫描页：记录坐标框架，正文走 OCR（pipeline 阶段填充）
-            pd.meta["ocr_pages"].append(pno)
-            continue
-
-        text_blocks = [block for block in text_dict.get("blocks", []) if block.get("type") == 0]
-        for block in by_columns(text_blocks, page.rect.width):
-            x0, y0, x1, y1 = block["bbox"]
-            # FTP 导出的简历 PDF 内嵌水印指纹 + 平台编号噪声（见 app/parsing/watermark.py）
-            lines, wm_count, noise_count = _drop_noise_spans(block)
-            if wm_count:
-                pd.meta["watermark_spans"] = pd.meta.get("watermark_spans", 0) + wm_count
-            if noise_count:
-                pd.meta["platform_noise_spans"] = pd.meta.get("platform_noise_spans", 0) + noise_count
-            lines = [(value, box) for value, box in lines if value]
-            text = "\n".join(value for value, _ in lines)
-            if not text:
-                continue
-            starts = []
-            offset = 0
-            previous = None
-            for value, box in lines:
-                if previous is not None and layout_break(previous, box, x1):
-                    starts.append(offset)
-                previous = box
-                offset += len(value) + 1
-            locator = {"page": pno, "bbox": [round(v, 1) for v in (x0, y0, x1, y1)]}
-            if starts:
-                locator["paragraph_starts"] = starts
-            kind = "heading" if _looks_heading(block, text) else "text"
-            order += 1
-            pd.add_span(
-                Span(
-                    span_kind=kind,
-                    raw_text=text,
-                    locator=locator,
-                    extraction_method="pdf_text",
-                    reading_order=order,
-                )
-            )
-
-    pd.spans.sort(key=lambda s: s.reading_order)
-    pd.spans = [_compact_order(i, s) for i, s in enumerate(pd.spans, start=1)]
-    pd.meta["has_photo"] = bool(pd.meta.get("ocr_pages")) or any(
-        _page_has_image_objects(doc, p) for p in range(len(doc))
-    )
-    doc.close()
-    return pd
+            for block, lines in extracted:
+                if not lines:
+                    continue
+                value = "\n".join(line for line, _ in lines)
+                locator = {"page": number, "bbox": [round(v, 1) for v in block["bbox"]]}
+                starts = []
+                offset = 0
+                previous = None
+                for line, box in lines:
+                    if previous is not None and layout_break(previous, box, block["bbox"][2]):
+                        starts.append(offset)
+                    previous = box
+                    offset += len(line) + 1
+                if starts:
+                    locator["paragraph_starts"] = starts
+                pd.add_span(Span("heading" if _looks_heading(block, value) else "text", value, locator,
+                                 "pdf_text", reading_order=len(pd.spans) + 1))
+        pd.meta["has_photo"] = bool(pd.meta["ocr_pages"]) or any(page.get_images() for page in doc)
+    return pd.finalize()
 
 
-def _compact_order(i: int, s: Span) -> Span:
-    s.reading_order = i
-    return s
+def _native_lines(blocks):
+    for block in blocks:
+        for line in block.get("lines", ()):
+            yield "".join(span["text"] for span in line["spans"])
 
 
-def _line_span_texts(block: dict) -> list[list[str]]:
-    """把文本块拆成「行 -> span 文本列表」，用于上下文判定。"""
-    return [
-        [sp.get("text", "") for sp in line.get("spans", [])]
-        for line in block.get("lines", [])
-    ]
+def _has_watermark(blocks):
+    if any(is_export_overlay(line["dir"], span) or is_watermark_text(span["text"]) for block in blocks
+           for line in block.get("lines", ()) for span in line["spans"]):
+        return True
+    return has_export_watermark("\n".join(_native_lines(blocks)))
 
 
-def _drop_noise_spans(block: dict) -> tuple[list[tuple[str, list[float]]], int, int]:
-    """剔除水印/平台噪声 span，返回 (行文本+bbox, 水印数, 噪声数)。"""
-    out: list[tuple[str, list[float]]] = []
-    wm = noise = 0
-    for line in block.get("lines", []):
-        kept: list[str] = []
-        prev = ""
-        for sp in line.get("spans", []):
-            text = sp.get("text", "")
-            if is_watermark_text(text):
-                wm += 1
-            elif is_platform_noise(text, prev):
-                noise += 1
-            else:
-                kept.append(text)
-            prev = text
-        value = strip_export_text("".join(kept)).strip()
-        if value:
-            out.append((value, line["bbox"]))
-    return out, wm, noise
+def _needs_ocr(page, lines):
+    body_chars = broken_chars = 0
+    for line in lines:
+        body_chars += len(line.strip())
+        broken_chars += sum(ch in "\0\ufffd" or "\ue000" <= ch <= "\uf8ff" for ch in line)
+    return (broken_chars >= 8 and broken_chars > body_chars * .35
+            or body_chars < MIN_CHARS_PER_PAGE and bool(page.get_image_info()))
+
+
+def _has_image_body(page):
+    # 有整块栅格正文的混合页不能仅凭其余文字排除水印或缺字。
+    for image in page.get_image_info():
+        rect = pymupdf.Rect(image["bbox"]) & page.rect
+        if rect.width >= page.rect.width * .45 and rect.height >= page.rect.height * .24:
+            return True
+    return False
+
+
+def _block_lines(block, values):
+    return [(value.strip(), line["bbox"]) for line in block.get("lines", ())
+            if (value := next(values)).strip()]
+
+
+def _without_legacy_noise(line):
+    kept = []
+    previous = ""
+    for span in line["spans"]:
+        value = span["text"]
+        if not (is_export_overlay(line["dir"], span) or is_watermark_text(value)
+                or is_platform_noise(value, previous)):
+            kept.append(value)
+        previous = value
+    return "".join(kept)
 
 
 def _looks_heading(block: dict, text: str) -> bool:
@@ -136,10 +121,3 @@ def _looks_heading(block: dict, text: str) -> bool:
     avg = sum(sizes) / len(sizes)
     first_line = text.splitlines()[0]
     return avg >= 13 and len(first_line) <= 40 and not first_line.endswith(("。", ".", "；", ";", "，", ","))
-
-
-def _page_has_image_objects(doc, page_idx: int) -> bool:
-    try:
-        return bool(doc[page_idx].get_images())
-    except Exception:
-        return False

@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 
 from app.core.extraction import PRIVATE_LABELS, SENSITIVE, masked, norm, sensitive_regions
 
-from app.parsing.watermark import clean_numeric_pdf_page
+from app.parsing.watermark import clean_numeric_pdf_page, open_resume_pdf
 
 MAX_PAGES = 40
 MAX_SIDE = 1800
@@ -150,13 +150,11 @@ def _pdf_image(page, *, annotations=False):
 
 def render_clean_masked_pdf_page(path, page_no, spans, avatar_allowed):
     """历史预览如果含有水印，按原有照片和敏感字段规则重新生成。"""
-    import pymupdf
-
-    with pymupdf.open(path) as pdf:
+    with open_resume_pdf(path) as (pdf, layers_hidden):
         if not 1 <= page_no <= len(pdf):
             return None
         page = pdf[page_no - 1]
-        if not clean_numeric_pdf_page(page):
+        if not clean_numeric_pdf_page(page) and not layers_hidden:
             return None
         image, zoom = _pdf_image(page)
         content, _, visible_photo = _masked_pdf_page(page, image, zoom, spans, avatar_allowed)
@@ -165,11 +163,10 @@ def render_clean_masked_pdf_page(path, page_no, spans, avatar_allowed):
 
 def render_full_page(path, mime, page_no):
     """Render one page from the stored original for the authorized HR viewer."""
-    import pymupdf
     from PIL import Image, ImageOps
 
     if mime == "application/pdf":
-        with pymupdf.open(path) as pdf:
+        with open_resume_pdf(path) as (pdf, _):
             if page_no > len(pdf):
                 return None
             page = pdf[page_no - 1]
@@ -184,17 +181,17 @@ def render_full_page(path, mime, page_no):
 
 
 def _pdf(path, doc, avatar_allowed, full_pages=None):
-    import pymupdf
-
     pages = []
     avatar = None
-    with pymupdf.open(path) as pdf:
+    clean = doc.meta.get("parse_path") != "fast"
+    with open_resume_pdf(path, hide_watermark_layers=clean) as (pdf, _):
         for index, page in enumerate(pdf, 1):
             if index > MAX_PAGES:
                 break
             if not page.rect.width or not page.rect.height:
                 continue
-            clean_numeric_pdf_page(page)
+            if clean:
+                clean_numeric_pdf_page(page)
             image, zoom = _pdf_image(page)
             if full_pages is not None:
                 full_pages[index] = _encoded(image)
@@ -365,10 +362,15 @@ def render_preview(path, mime, document, avatar_allowed, *, full_word_pages=None
             subprocess.run([sys.executable, "-m", "app.parsing.doc_convert", path, directory, "pdf"],
                            timeout=90, check=True, capture_output=True)
             converted = str(Path(directory) / (Path(path).stem + ".pdf"))
-            mapped = pipeline.enrich_pdf_with_ocr(pipeline.parse_pdf(converted), converted)
+            mapped = pipeline.parse_pdf(converted)
+            clean = document.meta.get("parse_path") != "fast"
+            if not clean and mapped.meta["parse_path"] != "fast":
+                return _text_preview(document), None
+            if clean:
+                mapped = pipeline.enrich_pdf_with_ocr(mapped, converted)
             for page in mapped.pages[:MAX_PAGES]:
                 if page.page_no not in mapped.meta.get("ocr_pages", []):
-                    mapped.spans.extend(pipeline.detect_photo_on_pdf_page(converted, page.page_no))
+                    mapped.spans.extend(pipeline.detect_photo_on_pdf_page(converted, page.page_no, clean=clean))
             return _pdf(converted, mapped, avatar_allowed, full_word_pages)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             return _text_preview(document), None

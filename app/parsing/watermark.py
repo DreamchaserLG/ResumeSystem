@@ -33,6 +33,7 @@ Moka 导出的 PDF 在**文本层**内嵌水印指纹，形如：
 from __future__ import annotations
 
 import re
+from contextlib import contextmanager
 from collections import Counter
 
 import pymupdf
@@ -223,17 +224,18 @@ def read_pdf_text_without_watermark(path: str) -> tuple[str, int]:
     return "".join(parts), wm
 
 
-NUMERIC_ID = re.compile(r"(?<![A-Za-z0-9_])(?ai:ID)[^\S\r\n]*[:：][^\S\r\n]*[0-9]+(?![A-Za-z0-9_])")
+NUMERIC_ID = re.compile(r"(?<![A-Za-z0-9_])(?ai:ID)[^\S\r\n]*[:：]\s*[0-9]+(?![A-Za-z0-9_])")
+_EXPORT_MARKER = re.compile(r"仅供招聘专用|禁止外传|应聘公司[^\S\r\n]*[:：]")
 # 旧解析结果可能将打印日期和斜排编号写成同一行。
 _PRINT_STAMP = re.compile(
     rf"^[^\S\r\n]*{NUMERIC_ID.pattern}[^\S\r\n]+[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}[^\S\r\n]*$",
     re.M | re.I,
 )
-_EXPORT_NOTICE = re.compile(r"^[^\S\r\n]*仅供招聘专用[，, ]*企业应尽保密义务[，, ]*禁止外传[。！!]?[ \t]*$", re.M)
+_EXPORT_NOTICE = re.compile(r"仅供招聘专用(?:[，, \t]*企业应尽保密义务)?(?:[，, \t]*禁止外传)?[。！!]?|禁止外传[。！!]?")
 _EXPORT_FIELDS = re.compile(
-    r"^[^\S\r\n]*(?:应聘公司[ \t]*[:：][^\r\n]+|"
+    r"(?:应聘公司[ \t]*[:：][^|；;\r\n]*|^[^\S\r\n]*"
     r"(?:应聘时间|活跃时间)[ \t]*[:：][ \t]*[0-9]{4}[.\-/][0-9]{1,2}[.\-/][0-9]{1,2}"
-    r"(?:[ \t]*[-－][ \t]*活跃时间[ \t]*[:：][ \t]*[0-9]{0,4}(?:[.\-/][0-9]{0,2}){0,2})?)[^\S\r\n]*$",
+    r"(?:[ \t]*[-－][ \t]*活跃时间[ \t]*[:：][ \t]*[0-9]{0,4}(?:[.\-/][0-9]{0,2}){0,2})?)[^\S\r\n]*(?=$|[|；;])",
     re.M,
 )
 _NUMBER = rb"[-+]?(?:\d+(?:\.\d*)?|\.\d+)"
@@ -245,9 +247,14 @@ _TILED_BLOCK = re.compile(
 )
 
 
+def has_export_watermark(value: str) -> bool:
+    """探测导出声明、编号和旧平台指纹。"""
+    return bool(NUMERIC_ID.search(value) or _EXPORT_MARKER.search(value) or is_watermark_text(value))
+
+
 def strip_export_text(value: str, *, preserve_offsets: bool = False, marked_lines=()) -> str:
     def replacement(match):
-        return " " * len(match.group()) if preserve_offsets else ""
+        return re.sub(r"[^\r\n]", " ", match.group()) if preserve_offsets else ""
     if marked_lines:
         value = "\n".join(
             (" " * len(line) if preserve_offsets else "") if line.strip() in marked_lines else line
@@ -256,6 +263,34 @@ def strip_export_text(value: str, *, preserve_offsets: bool = False, marked_line
     for pattern in (_EXPORT_NOTICE, _EXPORT_FIELDS, _PRINT_STAMP, NUMERIC_ID):
         value = pattern.sub(replacement, value)
     return value
+
+
+def strip_export_lines(lines):
+    """清洗 OCR 或 PDF 的连续行，保留每行与坐标的对应关系。"""
+    lines = list(lines)
+    value = strip_export_text("\n".join(lines), preserve_offsets=True)
+    offset = 0
+    for line in lines:
+        cleaned = value[offset:offset + len(line)]
+        offset += len(line) + 1
+        yield "" if is_watermark_text(cleaned) else cleaned
+
+
+@contextmanager
+def open_resume_pdf(path, *, hide_watermark_layers=True):
+    """使用内存副本关闭已识别的水印图层，保留其余可选内容层。"""
+    with pymupdf.open(path) as document:
+        hidden = [xref for xref, group in document.get_ocgs().items()
+                  if re.search(r"water[\s_-]*mark|水印", group["name"], re.I)] if hide_watermark_layers else []
+        if not hidden:
+            yield document, False
+            return
+        layer = document.get_layer()
+        document.set_layer(-1, basestate=layer.get("basestate"),
+                           on=[xref for xref in layer.get("on", ()) if xref not in hidden],
+                           off=sorted(set(layer.get("off", ())) | set(hidden)), rbgroups=layer.get("rbgroups"))
+        with pymupdf.open(stream=document.tobytes(), filetype="pdf") as cleaned:
+            yield cleaned, True
 
 
 def _pdf_lines(page):
@@ -274,6 +309,11 @@ def _tile_trace(span) -> bool:
     return abs(span["dir"][0] - .93969) < .001 and abs(span["dir"][1] + .34202) < .001 and abs(span["opacity"] - .0392) < .0001
 
 
+def is_export_overlay(direction, span) -> bool:
+    """识别导出平台的斜排低不透明度叠印，即使裁切页不包含编号。"""
+    return abs(direction[1] + .34202) < .001 and 8 <= span.get("alpha", 255) <= 11
+
+
 def legacy_pdf_export_lines(path):
     """用旧版落库的页码和块坐标定位叠印内容，保留同名的正文公司。"""
     found = {}
@@ -285,8 +325,7 @@ def legacy_pdf_export_lines(path):
                 for line in block.get("lines", ()):
                     spans = line["spans"]
                     raw = "".join(part["text"] for part in spans).strip()
-                    tiled = (abs(line["dir"][1] + .34202) < .001 and spans
-                             and all(8 <= part.get("alpha", 255) <= 11 for part in spans))
+                    tiled = spans and all(is_export_overlay(line["dir"], part) for part in spans)
                     banner = bool(_EXPORT_NOTICE.fullmatch(raw)) or (
                         line["bbox"][0] >= page.rect.width * .52 and line["bbox"][1] <= page.rect.height * .17
                         and bool(_EXPORT_FIELDS.fullmatch(raw))
@@ -408,8 +447,7 @@ def clean_numeric_pdf_page(page) -> bool:
 
 def numeric_pdf_display(path: str) -> bytes | None:
     """返回系统展示或下载的副本，原件文件始终只读。"""
-    with pymupdf.open(path) as pdf:
-        changed = False
+    with open_resume_pdf(path) as (pdf, changed):
         for page in pdf:
             changed = clean_numeric_pdf_page(page) or changed
         return pdf.tobytes(garbage=4, deflate=True) if changed else None

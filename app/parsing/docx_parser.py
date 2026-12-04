@@ -12,9 +12,10 @@ from docx.text.paragraph import Paragraph
 
 from app.core.extraction import LABELS, norm
 from app.parsing.ir import Page, ParsedDocument, Span
-from app.parsing.watermark import strip_export_text
+from app.parsing.watermark import has_export_watermark, is_watermark_text, strip_export_lines, strip_export_text
 
-PARSER_VERSION = "docx-v3"
+PARSER_VERSION = "docx-v4"
+DOCX_OCR_TEXT_THRESHOLD = 120
 
 
 def _xml_text(element) -> str:
@@ -40,7 +41,7 @@ def _xml_text(element) -> str:
             return "\n" + content + "\n"
         return content
 
-    return strip_export_text(visible(element)).strip()
+    return visible(element).strip()
 
 
 def _paragraph_text(paragraph: Paragraph) -> str:
@@ -49,10 +50,39 @@ def _paragraph_text(paragraph: Paragraph) -> str:
 
 def parse_docx(path: str) -> ParsedDocument:
     d: DocxDocument = docx.Document(path)
+    related = [rel for rel in d.part.rels.values() if not rel.is_external]
+    body = _xml_text(d.element.body)
+    stories = [body, *(_xml_text(rel.target_part.element) for rel in related
+                       if rel.reltype.rsplit("/", 1)[-1] in {"header", "footer"})]
+    watermark = any(has_export_watermark(story) or any(is_watermark_text(line) for line in story.splitlines())
+                    for story in stories)
+    if not watermark and len(body.strip()) < DOCX_OCR_TEXT_THRESHOLD:
+        from io import BytesIO
+        from PIL import Image
+
+        for rel in related:
+            if not rel.reltype.endswith("/image"):
+                continue
+            try:
+                with Image.open(BytesIO(rel.target_part.blob)) as image:
+                    width, height = image.size
+            except (OSError, ValueError):
+                continue
+            if min(width, height) >= 400:
+                watermark = True
+                break
+
+    def extracted(value):
+        if not watermark:
+            return value
+        cleaned = strip_export_text(value)
+        return "\n".join(line for line in cleaned.split("\n") if not is_watermark_text(line)).strip()
+
     pd = ParsedDocument(
         pages=[Page(1, 0, 0)],
         meta={"mime_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-              "parser_version": PARSER_VERSION, "embedded_images": []},
+              "parser_version": PARSER_VERSION, "embedded_images": [],
+              "parse_path": "watermark" if watermark else "fast"},
     )
     order = 0
     para_idx = 0
@@ -64,7 +94,7 @@ def parse_docx(path: str) -> ParsedDocument:
     for section_idx, section in enumerate(d.sections):
         for area_name, area in (("header", section.header), ("footer", section.footer)):
             for area_para_idx, para in enumerate(area.paragraphs):
-                text = _paragraph_text(para)
+                text = extracted(_paragraph_text(para))
                 marker = (area_name, text)
                 if not text or marker in seen_header_footer:
                     continue
@@ -84,7 +114,7 @@ def parse_docx(path: str) -> ParsedDocument:
         tag = element.tag.split("}")[-1]
         if tag == "p":
             para = Paragraph(element, d)
-            text = _paragraph_text(para)
+            text = extracted(_paragraph_text(para))
             if not text:
                 para_idx += 1
                 continue
@@ -111,6 +141,8 @@ def parse_docx(path: str) -> ParsedDocument:
             headers = []
             for r, row in enumerate(table.rows):
                 cells = [_xml_text(cell._tc) for cell in row.cells]
+                if watermark:
+                    cells = [extracted(value) for value in strip_export_lines(cells)]
                 if not any(cells):
                     continue
                 order += 1
@@ -135,6 +167,16 @@ def parse_docx(path: str) -> ParsedDocument:
     for rel in d.part.rels.values():
         if "image" in rel.reltype and not rel.is_external:
             pd.meta["embedded_images"].append(str(rel.target_part.partname).lstrip("/"))
+
+    if watermark:
+        # 编号的标签和值可以分布在相邻 Word 段落中。
+        values = strip_export_lines(span.raw_text for span in pd.spans)
+        kept = []
+        for span, value in zip(pd.spans, values):
+            if value.strip():
+                span.raw_text = value
+                kept.append(span)
+        pd.spans = kept
 
     pd.finalize()
     return pd

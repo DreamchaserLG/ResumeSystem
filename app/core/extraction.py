@@ -8,7 +8,7 @@ import unicodedata
 
 from app.parsing.paragraphs import LIST_ITEM, SUBHEADING
 
-RULE_VERSION = "rules-v6"
+RULE_VERSION = "rules-v8"
 PRIVATE_LABEL = (
     r"身份证(?:号|号码)?|证件号码|婚姻状况|婚育(?:情况|状况)?|生育情况|性别|民族|户籍|出生日期|"
     r"联系电话|联系地址|详细地址|家庭住址|通讯地址|住址|地址|电话|手机|邮箱|"
@@ -111,6 +111,8 @@ SCHOOL = re.compile(r"大学|学院|\b(?:university|college|institute)\b", re.I)
 HAN_NAME = re.compile(r"[\u3400-\u9fff](?:[^\S\n]*[\u3400-\u9fff]){1,3}")
 STACKED_NAME = re.compile(r"[\u3400-\u9fff](?:[^\S\n]*\n[^\S\n]*[\u3400-\u9fff]){1,3}")
 LATIN_NAME = re.compile(r"[A-Z][a-z]+(?: [A-Z][a-z]+){1,3}")
+RESUME_TITLES = {"简历", "个人简历", "求职简历", "演示简历", "resume", "curriculum vitae", "cv"}
+UNKNOWN_NAMES = {*RESUME_TITLES, "候选人", "未命名", "未知", "某某", "匿名", "应聘者", "待识别"}
 
 
 def norm(value: str) -> str:
@@ -266,10 +268,9 @@ def _name_evidence(document):
     stem = PurePath(document.meta.get("original_filename") or "").stem
     prefix = re.fullmatch(r"(.+?)_(?:[0-9]{8,14}(?:_[0-9]+)?|[0-9]{1,7})", stem)
     name = prefix[1].strip() if prefix else ""
-    blocked = {"候选人", "未命名", "未知", "某某", "匿名", "简历", "应聘者", "待识别"}
     han = bool(re.fullmatch(r"[㐀-鿿][㐀-鿿· \t]{0,6}[㐀-鿿]", name))
     latin = re.fullmatch(r"[A-Za-z][A-Za-z.\x27-]+(?:[ \t]+[A-Za-z][A-Za-z.\x27-]+){1,3}", name)
-    if name in blocked or not (han or latin):
+    if norm(name) in UNKNOWN_NAMES or not (han or latin):
         return None
 
     normalized = "".join(name.split()) if han else " ".join(name.split())
@@ -359,6 +360,45 @@ def _education_header(value, schools):
     return None
 
 
+def _merge_repeated_work(records):
+    """归并同一任职的重复页，保留真实换岗及原始证据范围。"""
+    result = []
+    work_by_identity = {}
+    replaced = {}
+    skills = {}
+    for record in records:
+        if record.kind == "work":
+            company = record.fields.get("work.company")
+            period = record.fields.get("work.period")
+            if company and period:
+                identity = (norm(company), period["start_date"] or period["start_period_raw"],
+                            period["end_date"] or period["end_period_raw"], period["is_current"],
+                            norm(record.fields.get("work.title", "")), record.fields.get("work.employment_type"))
+                if previous := work_by_identity.get(identity):
+                    replaced[id(record)] = previous
+                    for key, sources in record.sources.items():
+                        previous.sources[key].extend(sources)
+                    for key, value in record.fields.items():
+                        previous.fields.setdefault(key, value)
+                    for key, issue in record.issues.items():
+                        previous.issues.setdefault(key, issue)
+                    continue
+                work_by_identity[identity] = record
+        elif record.kind == "skill" and id(record.parent) in replaced:
+            record.parent = replaced[id(record.parent)]
+            skill_key = id(record.parent), record.fields.get("skill.name")
+            if skill_key[1] is not None and (previous := skills.get(skill_key)):
+                previous.sources["skill.name"].extend(record.sources["skill.name"])
+                if record.fields.get("language_priority", 4) < previous.fields.get("language_priority", 4):
+                    previous.fields["language_priority"] = record.fields["language_priority"]
+                continue
+            skills[skill_key] = record
+        elif record.kind == "skill" and record.parent is not None:
+            skills[id(record.parent), record.fields.get("skill.name")] = record
+        result.append(record)
+    return result
+
+
 def extract_document(document, aliases, skills, schools, programming_languages=frozenset()):
     """Return ordered records. Span numbering is inherited from the parser."""
     profile = Record("profile")
@@ -394,6 +434,7 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
         heading_text = safe.strip()
         if (span.span_kind == "heading" and current is profile and "profile.name" not in profile.fields
                 and "\n" in heading_text and span.locator.get("page", 1) == 1
+                and "".join(heading_text.split()) not in UNKNOWN_NAMES
                 and STACKED_NAME.fullmatch(heading_text)):
             start = len(safe) - len(safe.lstrip())
             profile.add("profile.name", "".join(heading_text.split()), _source(span, start, start + len(heading_text)))
@@ -419,7 +460,7 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
         for line in block_lines:
             text = line.value
             normalized_heading = norm(text.rstrip("：:"))
-            if normalized_heading in {"简历", "个人简历", "求职简历", "演示简历", "resume", "curriculum vitae", "cv"}:
+            if normalized_heading in RESUME_TITLES or normalized_heading.replace(" ", "") in RESUME_TITLES:
                 continue
             heading = SECTION.get(normalized_heading) or SECTION_TIGHT.get(normalized_heading.replace(" ", ""))
             if section == "project" and normalized_heading == "技术栈":
@@ -468,6 +509,11 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
                 after = value[work_hit.end():].strip(" –—-|·")
                 header_text = before or after
                 work_header = _work_header(header_text, dated=True) if not (before and after) else None
+                if before and after and (company := _work_header(before, dated=True)) and company[1] is None:
+                    # 日期可以印在公司和岗位之间。岗位仍从独立的原文范围取证。
+                    if len(after) <= 45 and not re.search(r"[:：。；;!?！？]", after) and not PROSE_START.search(after):
+                        role_at = value.rfind(after) - value.find(before)
+                        work_header = company[0], (role_at, role_at + len(after))
                 if not header_text or work_header:
                     period = parse_period(value)
                 else:
@@ -517,7 +563,12 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
                     records.append(current)
             if period and current.kind in {"work", "project", "education"}:
                 period_key = f"{current.kind}.period"
-                if period_key in current.fields and current.fields[period_key] != period:
+                if work_header:
+                    header_at = text.find(header_text)
+                    start, end = work_header[0]
+                    company = text[header_at + start:header_at + end]
+                if ((period_key in current.fields and current.fields[period_key] != period)
+                        or (work_header and "work.company" in current.fields and current.fields["work.company"] != company)):
                     current = Record(current.kind)
                     records.append(current)
                 hit = work_hit or PERIOD.search(text)
@@ -526,7 +577,7 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
                 if section == "internship":
                     current.add("work.employment_type", "internship", evidence)
                 if work_header:
-                    _add_work_header(current, span, line.start + text.find(header_text), work_header)
+                    _add_work_header(current, span, line.start + header_at, work_header)
                 if key in (None, "period"):
                     tail = text[hit.end():].strip(" –—-|") if hit else ""
                     if tail and current.kind == "education":
@@ -577,6 +628,8 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
             elif key == "profile.summary":
                 current.add(key, text if current.kind == "summary" else value, line if current.kind == "summary" else source)
             elif key and key.startswith("profile."):
+                if key == "profile.name" and (norm(value) in UNKNOWN_NAMES or "".join(value.split()) in UNKNOWN_NAMES):
+                    continue
                 if key == "profile.name" and profile.fields.get(key) and key in profile.heuristic:
                     profile.fields.pop(key)
                     profile.sources.pop(key, None)
@@ -591,7 +644,9 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
                 current.add(NARRATIVE_FIELDS[current.kind], text, line)
             elif key and key in LABELS.values() and key not in {"skill.name", "period"}:
                 current.add(key, value, source)
-            elif not pair and span.span_kind == "heading" and current is profile and not profile.fields.get("profile.name") and (HAN_NAME.fullmatch(value) or LATIN_NAME.fullmatch(value)):
+            elif (not pair and span.span_kind == "heading" and current is profile and not profile.fields.get("profile.name")
+                  and norm(value) not in UNKNOWN_NAMES and "".join(value.split()) not in UNKNOWN_NAMES
+                  and (HAN_NAME.fullmatch(value) or LATIN_NAME.fullmatch(value))):
                 profile.add("profile.name", "".join(value.split()) if HAN_NAME.fullmatch(value) else value, source)
                 profile.heuristic.add("profile.name")
             if current.kind in {"work", "project", "skill"} or key == "skill.name":
@@ -635,6 +690,7 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
                             record.add("skill.name", skill_id, skill_source)
                     if "skill.name" in record.fields:
                         seen_skills[identity] = record
+    records = _merge_repeated_work(records)
     for record in records:
         if record.kind == "work":
             seen = set()

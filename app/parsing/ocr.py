@@ -24,6 +24,14 @@ logger = logging.getLogger(__name__)
 DISABLE_MODEL_SOURCE_CHECK = True  # 跳过 paddle 对外网模型源的连通性检查
 
 
+def _cached_paddle_model(name):
+    cache = Path(os.environ.get("PADDLE_PDX_CACHE_HOME", Path.home() / ".paddlex"))
+    folder = cache / "official_models" / name
+    if (folder / "inference.yml").is_file() and (folder / "inference.pdiparams").is_file():
+        return str(folder)
+    return None
+
+
 def _get_ocr():
     global _ocr, _ocr_kind
     if _ocr is None:
@@ -34,7 +42,9 @@ def _get_ocr():
                     from paddleocr import PaddleOCR
 
                     _ocr = PaddleOCR(
+                        text_detection_model_dir=_cached_paddle_model("PP-OCRv5_server_det"),
                         text_recognition_model_name="PP-OCRv5_server_rec",
+                        text_recognition_model_dir=_cached_paddle_model("PP-OCRv5_server_rec"),
                         cpu_threads=get_settings().resume_ocr_cpu_threads,
                         use_doc_orientation_classify=False,
                         use_doc_unwarping=False,
@@ -145,7 +155,8 @@ def get_layout_regions(image_path: str) -> list[dict]:
                     from paddlex.inference.utils.pp_option import PaddlePredictorOption
 
                     options = PaddlePredictorOption(cpu_threads=get_settings().resume_ocr_cpu_threads)
-                    _layout_model = create_model("PP-DocLayout_plus-L", pp_option=options)
+                    model = "PP-DocLayout_plus-L"
+                    _layout_model = create_model(model, model_dir=_cached_paddle_model(model), pp_option=options)
                 except (ImportError, ModuleNotFoundError, OSError, RuntimeError):
                     _layout_unavailable = True
                     logger.warning("PaddleX layout model unavailable; using OCR and geometry fallback")

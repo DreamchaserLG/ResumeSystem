@@ -15,7 +15,7 @@ from app.parsing import photo_detect
 from app.parsing.docx_parser import parse_docx
 from app.parsing.ir import ParsedDocument, Span
 from app.parsing.pdf_parser import parse_pdf
-from app.parsing.watermark import clean_numeric_pdf_page, strip_export_text
+from app.parsing.watermark import clean_numeric_pdf_page, open_resume_pdf, strip_export_lines
 
 LOW_CONF_THRESHOLD = 0.75
 HIGH_CONF_THRESHOLD = 0.90
@@ -66,7 +66,7 @@ def _parse_image(path: str, mime: str) -> ParsedDocument:
     from app.parsing.ir import Page
     from app.parsing.ocr import ocr_page
 
-    pd = ParsedDocument(meta={"mime_type": mime, "parser_version": "ocr-v1"})
+    pd = ParsedDocument(meta={"mime_type": mime, "parser_version": "ocr-v1", "parse_path": "watermark"})
     with Image.open(path) as im:
         W, H = im.size
         rgb = im.convert("RGB")
@@ -94,8 +94,9 @@ def _parse_image(path: str, mime: str) -> ParsedDocument:
             for region in photo_spans
         )]
     line_height = median([line["bbox"][3] - line["bbox"][1] for line in result["lines"]]) if result["lines"] else 0
-    for order, line in enumerate(result["lines"], 1):
-        value = strip_export_text(line["text"]).strip()
+    values = strip_export_lines(line["text"] for line in result["lines"])
+    for order, (line, value) in enumerate(zip(result["lines"], values), 1):
+        value = value.strip()
         if not value:
             continue
         box = line["bbox"]
@@ -112,19 +113,20 @@ def _parse_image(path: str, mime: str) -> ParsedDocument:
     return pd
 
 
-def detect_photo_on_pdf_page(pdf_path: str, page_no: int, zoom: float = 2.0) -> list[Span]:
+def detect_photo_on_pdf_page(pdf_path: str, page_no: int, zoom: float = 2.0, *, clean=True) -> list[Span]:
     """PDF 页照片检测：渲染位图 → 图片对象候选框 → 人脸/先验判定。"""
     import io
 
     import pymupdf
     from PIL import Image
 
-    with pymupdf.open(pdf_path) as doc:
+    with open_resume_pdf(pdf_path, hide_watermark_layers=clean) as (doc, _):
         page = doc[page_no - 1]
         rects = list(_image_rects(page))
-        if not rects and page_no != 1:
+        if not rects and (page_no != 1 or not clean):
             return []
-        clean_numeric_pdf_page(page)
+        if clean:
+            clean_numeric_pdf_page(page)
         pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), annots=False)
         img = Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB")
         def scale(box):
@@ -145,11 +147,10 @@ def _image_rects(page):
 
 def enrich_pdf_with_ocr(pd: ParsedDocument, pdf_path: str) -> ParsedDocument:
     """混合 PDF：对 meta.ocr_pages 中的页走 OCR，追加文本 span 与照片检测。"""
-    if not pd.meta.get("ocr_pages"):
+    if pd.meta.get("parse_path") == "fast" or not pd.meta.get("ocr_pages"):
         return pd
-    import pymupdf
 
-    with pymupdf.open(pdf_path) as doc, TemporaryDirectory(prefix="resume-pdf-ocr-") as directory:
+    with open_resume_pdf(pdf_path) as (doc, _), TemporaryDirectory(prefix="resume-pdf-ocr-") as directory:
         for pno in pd.meta["ocr_pages"]:
             image = Path(directory) / f"page-{pno}.png"
             page, dpi = _ocr_pdf_page(doc[pno-1], image)

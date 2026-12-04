@@ -5,6 +5,7 @@
 import logging
 import re
 import subprocess
+from time import perf_counter
 
 from billiard.einfo import ExceptionWithTraceback
 from billiard.exceptions import SoftTimeLimitExceeded, TimeLimitExceeded, WorkerLostError
@@ -19,9 +20,6 @@ from app.core.storage import save_preview
 from app.core.workflow import ReviewReplayError, replay_reviews
 
 logger = logging.getLogger("worker.parse")
-
-# Word 文本少于该长度视为整页图片模板，需对嵌入图片做 OCR（该文本通常只有姓名与联系方式）
-DOCX_OCR_TEXT_THRESHOLD = 120
 
 # 重建件正文尾部的数据准备标记（本地源库重建时追加，非简历内容）
 REBUILD_NOTE = re.compile(r"^源库记录\s*R\d+\b.*根据源库内容重建\s*$")
@@ -75,11 +73,93 @@ def process_resume(version_id: int):
             lock.commit()
 
 
+def parse_resume_source(path, mime_type, *, region_pages=None):
+    """为正式发布及只读试跑构建同一份字段证据。"""
+    from app.parsing import photo_detect, pipeline
+
+    # ① 解析（格式分派）
+    pd = pipeline.parse_document(path, mime_type)
+    full = pd.meta["parse_path"] == "watermark"
+    # ② 混合 PDF 扫描页 OCR
+    if full:
+        pd = pipeline.enrich_pdf_with_ocr(pd, path)
+    # ③ PDF 各页照片检测（扫描页已在 enrich 中处理）
+    if mime_type == "application/pdf":
+        if full or pd.meta["has_photo"]:
+            for page in pd.pages:
+                if page.page_no not in pd.meta["ocr_pages"]:
+                    pd.spans.extend(pipeline.detect_photo_on_pdf_page(path, page.page_no, clean=full))
+        pd.finalize()
+        if full:
+            from app.parsing.pdf_regions import enrich_pdf_regions
+
+            if region_pages is not None:
+                region_pages = set(region_pages).union(pd.meta["image_body_pages"])
+            pd = enrich_pdf_regions(pd, path, pages=region_pages)
+    # ④ DOCX 内嵌图片照片检测
+    avatar_candidates = []
+    if mime_type.endswith("wordprocessingml.document") and pd.meta["embedded_images"]:
+        from PIL import Image
+        import io
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from app.parsing.docx_parser import DOCX_OCR_TEXT_THRESHOLD, extract_embedded_images
+
+        embedded_images = extract_embedded_images(path)
+        for _, blob in embedded_images:
+            try:
+                img = Image.open(io.BytesIO(blob)).convert("RGB")
+            except Exception:
+                continue
+            try:
+                for detected in photo_detect.detect_photo_regions(img, page_no=1):
+                    pd.spans.append(detected)
+                    box = detected.locator.get("bbox")
+                    if box:
+                        avatar_candidates.append((blob, box, img.size))
+            finally:
+                img.close()
+        # Image-only DOCX templates contain a full-page resume picture and only
+        # a name/contact block as Word text. That block becomes sensitive during
+        # extraction, so the "usable text" test must not be the trigger here:
+        # a tiny Word text body means the content lives in the picture.
+        word_text_length = sum(len(s.raw_text or "") for s in pd.spans if s.span_kind != "photo")
+        if full and word_text_length < DOCX_OCR_TEXT_THRESHOLD:
+            with TemporaryDirectory(prefix="resume-docx-ocr-") as temp:
+                for index, (_, blob) in enumerate(embedded_images, 1):
+                    try:
+                        image = Image.open(io.BytesIO(blob))
+                    except Exception:
+                        continue
+                    with image:
+                        if min(image.size) < 400:
+                            continue
+                        image_path = Path(temp) / f"embedded-{index}.png"
+                        image.convert("RGB").save(image_path)
+                    image_doc = pipeline.parse_document(str(image_path), "image/png")
+                    for span in image_doc.spans:
+                        if span.raw_text:
+                            span.locator["docx_image"] = index
+                            pd.spans.append(span)
+                    if any(s.raw_text for s in image_doc.spans):
+                        break
+        pd.meta["has_photo"] = any(s.span_kind == "photo" for s in pd.spans)
+        pd.finalize()
+
+    # 按正文位置标记段落，供字段证据和经历拼接共用。
+    scrub_rebuild_notes(pd)
+    pd.finalize()
+    from app.parsing.paragraphs import mark_page_paragraphs
+
+    mark_page_paragraphs(pd)
+    return pd, avatar_candidates
+
+
 def _process_resume(version_id: int):
     rendered_keys = []
     try:
-        from app.parsing import photo_detect, pipeline
-        from app.parsing.ir import ParsedDocument
+        from app.parsing import pipeline
         from app.parsing.pdf_parser import BASELINE_REPARSE_MARKER
 
         region_pages = None
@@ -100,87 +180,16 @@ def _process_resume(version_id: int):
                     FROM application a JOIN resume_source_span s ON s.version_id=a.active_version_id
                     WHERE a.pending_version_id=:v AND a.deleted_at IS NULL AND s.extraction_method='ocr'
                 """), {"v": version_id}).scalars().all()
-                if all(value is not None and value.isdigit() for value in prior_pages):
+                if prior_pages and all(value is not None and value.isdigit() for value in prior_pages):
                     region_pages = {int(value) for value in prior_pages}
         if doc["status"] == "published":
             return {"ok": True, "already_published": True}
         object_key, mime_type = doc["object_key"], doc["mime_type"]
         path = pipeline_open_file(object_key)
 
-        # ① 解析（格式分派）
-        pd: ParsedDocument = pipeline.parse_document(path, mime_type)
+        parse_started = perf_counter()
+        pd, avatar_candidates = parse_resume_source(path, mime_type, region_pages=region_pages)
         pd.meta["original_filename"] = doc["original_filename"]
-        # ② 混合 PDF 扫描页 OCR
-        pd = pipeline.enrich_pdf_with_ocr(pd, path)
-        # ③ PDF 各页照片检测（扫描页已在 enrich 中处理）
-        if mime_type == "application/pdf":
-            import pymupdf
-
-            with pymupdf.open(path) as pdf:
-                for pno in range(1, len(pdf) + 1):
-                    if pno in pd.meta.get("ocr_pages", []):
-                        continue
-                    pd.spans.extend(pipeline.detect_photo_on_pdf_page(path, pno))
-            pd.finalize()
-            from app.parsing.pdf_regions import enrich_pdf_regions
-
-            pd = enrich_pdf_regions(pd, path, pages=region_pages)
-        # ④ DOCX 内嵌图片照片检测
-        avatar_candidates = []
-        if mime_type.endswith("wordprocessingml.document"):
-            from PIL import Image
-            import io
-            from pathlib import Path
-            from tempfile import TemporaryDirectory
-
-            from app.parsing.docx_parser import extract_embedded_images
-
-            embedded_images = extract_embedded_images(path)
-            for _, blob in embedded_images:
-                try:
-                    img = Image.open(io.BytesIO(blob)).convert("RGB")
-                except Exception:
-                    continue
-                try:
-                    for detected in photo_detect.detect_photo_regions(img, page_no=1):
-                        pd.spans.append(detected)
-                        box = detected.locator.get("bbox")
-                        if box:
-                            avatar_candidates.append((blob, box, img.size))
-                finally:
-                    img.close()
-            # Image-only DOCX templates contain a full-page resume picture and only
-            # a name/contact block as Word text. That block becomes sensitive during
-            # extraction, so the "usable text" test must not be the trigger here:
-            # a tiny Word text body means the content lives in the picture.
-            word_text_length = sum(len(s.raw_text or "") for s in pd.spans if s.span_kind != "photo")
-            if word_text_length < DOCX_OCR_TEXT_THRESHOLD:
-                with TemporaryDirectory(prefix="resume-docx-ocr-") as temp:
-                    for index, (_, blob) in enumerate(embedded_images, 1):
-                        try:
-                            image = Image.open(io.BytesIO(blob)).convert("RGB")
-                        except Exception:
-                            continue
-                        if image.width < 400 or image.height < 400:
-                            continue
-                        image_path = Path(temp) / f"embedded-{index}.png"
-                        image.save(image_path)
-                        image_doc = pipeline.parse_document(str(image_path), "image/png")
-                        for span in image_doc.spans:
-                            if span.raw_text:
-                                span.locator["docx_image"] = index
-                                pd.spans.append(span)
-                        if any(s.raw_text and not s.is_sensitive and s.raw_text.strip("█ ") for s in pd.spans):
-                            break
-            pd.meta["has_photo"] = any(s.span_kind == "photo" for s in pd.spans)
-            pd.finalize()
-
-        # ⑤ 脱敏预览（图片/PDF 保留版式；DOCX 无 Office 时生成安全文本预览）
-        scrub_rebuild_notes(pd)
-        pd.finalize()
-        from app.parsing.paragraphs import mark_page_paragraphs
-
-        mark_page_paragraphs(pd)
         with owner_engine.connect() as cn:
             allowed = set(cn.execute(text("""
                 SELECT split_part(f.field_key,'.',2) FROM field_usage_policy f JOIN search_state st USING(policy_version)
@@ -191,6 +200,7 @@ def _process_resume(version_id: int):
             """)).scalars())
             card = private_card_fields(pd, allowed)
             records = prepare_extraction(cn, pd)
+        parse_duration_ms = round((perf_counter() - parse_started) * 1000)
         if not any(s.raw_text and not s.is_sensitive and s.raw_text.strip("█ \r\n\t") for s in pd.spans):
             raise NoUsableResumeText("未取得可用文本")
         from app.parsing.preview import render_preview
@@ -243,10 +253,15 @@ def _process_resume(version_id: int):
                 UPDATE resume_document SET has_photo = :photo
                 WHERE id=(SELECT document_id FROM resume_version WHERE id=:v)
             """), {"photo": any(s.span_kind == "photo" for s in pd.spans), "v": version_id})
-            cn.execute(text("UPDATE resume_version SET parser_version=:parser,preview_key=:preview,avatar_key=:avatar WHERE id=:v"),
-                       {"parser": pd.meta.get("parser_version", "unknown"), "preview": preview_key, "avatar": avatar_key, "v": version_id})
+            cn.execute(text("""
+                UPDATE resume_version
+                SET parser_version=:parser,parse_path=:path,parse_duration_ms=:duration,preview_key=:preview,avatar_key=:avatar
+                WHERE id=:v
+            """), {"parser": pd.meta["parser_version"], "path": pd.meta["parse_path"], "duration": parse_duration_ms,
+                   "preview": preview_key, "avatar": avatar_key, "v": version_id})
             publish(cn, version_id)
-        return {"ok": True, "spans": pd.meta.get("span_count"), "has_photo": pd.meta.get("has_photo")}
+        return {"ok": True, "spans": pd.meta.get("span_count"), "has_photo": pd.meta.get("has_photo"),
+                "parse_path": pd.meta["parse_path"], "parse_duration_ms": parse_duration_ms}
 
     except Exception as exc:  # noqa: BLE001
         if rendered_keys:

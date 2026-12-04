@@ -264,7 +264,7 @@ def detail(application_id: int, include_evidence: bool = True, include_card: boo
         """), {"v": version}).mappings().one_or_none()
         exports = {}
         if (include_evidence and document and document["mime_type"] == "application/pdf"
-                and not document["parser_version"].startswith("pdf-text-v5")):
+                and not document["parser_version"].startswith(("pdf-text-v5", "pdf-text-v6"))):
             try:
                 exports = legacy_pdf_export_lines(open_file(document["object_key"]))
             except (OSError, ValueError, RuntimeError):

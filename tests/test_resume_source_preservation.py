@@ -119,3 +119,26 @@ def test_ocr_memory_retry_keeps_the_actual_render_scale(tmp_path, monkeypatch):
     assert len(attempts) == 2
     span, = doc.spans
     assert span.locator == {"page": 1, "bbox": [4, 8, 80, 22], "ocr_dpi": 144}
+
+
+def test_UT_S04_09_repeat_appointment_keeps_roles_and_cross_page_evidence():
+    from app.core.resume_pipeline import _detail
+
+    pages = (
+        ("工作经历", "示例科技有限公司 2022.01–至今 后端工程师", "负责库存核"),
+        ("工作经历", "导出企业有限公司 2020.01–2021.12 开发工程师", "开发报表。",
+         "示例科技有限公司 2022.01–至今 后端工程师", "对，保障流程。",
+         "示例科技有限公司 2020.01–2021.12 项目助理", "交接历史项目。"),
+    )
+    document = ParsedDocument(spans=[
+        Span("text", line, {"page": number}, "ocr", reading_order=index, ocr_confidence=.99)
+        for number, lines in enumerate(pages, 1) for index, line in enumerate(lines, 1)
+    ]).finalize()
+    works = [record for record in extract_document(document, {}, {}, {}) if record.kind == "work"]
+    assert [record.fields.get("work.title") for record in works] == ["后端工程师", "开发工程师", "项目助理"]
+    assert _detail(works[0], {})["description"] == "负责库存核对，保障流程。"
+    for record in works:
+        for sources in record.sources.values():
+            for source in sources:
+                span = document.spans[source.span - 1]
+                assert span.raw_text[source.start:source.end] == source.value

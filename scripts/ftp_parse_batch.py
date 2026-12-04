@@ -7,7 +7,7 @@ from sqlalchemy import text
 from app.core.db import owner_engine
 from app.core.extraction import RULE_VERSION
 from app.core.workflow import audit, new_version, schedule_parse
-from app.parsing.pdf_parser import BASELINE_REPARSE_MARKER, PARSER_VERSION
+from app.parsing.pdf_parser import BASELINE_REPARSE_MARKER
 
 
 def parse_counts():
@@ -52,7 +52,7 @@ def enqueue_reparse(limit, *, retry_failed=False, resume_baseline=False):
             ) AND (
               NOT :baseline AND v.extractor_version IS DISTINCT FROM :rules
               OR :baseline AND d.mime_type='application/pdf' AND a.active_version_id=v.id
-                  AND v.parser_version NOT LIKE :parser
+                  AND v.parse_path IS NULL
               OR :baseline AND :retry AND v.parser_version=:marker
             ) AND (
               (:retry AND v.status='failed' AND v.parser_version=:marker) OR
@@ -60,7 +60,7 @@ def enqueue_reparse(limit, *, retry_failed=False, resume_baseline=False):
             )
             ORDER BY (v.status='failed') DESC, a.id LIMIT :limit FOR UPDATE OF a SKIP LOCKED
         """), {"rules": RULE_VERSION, "marker": marker, "limit": limit, "retry": retry_failed,
-               "baseline": resume_baseline, "parser": PARSER_VERSION + "%"}).mappings().all()
+               "baseline": resume_baseline}).mappings().all()
         versions = []
         for application in applications:
             if retry_failed:

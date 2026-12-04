@@ -195,6 +195,7 @@ def resume_status(
         row = s.execute(
             text(
                 "SELECT v.id, v.status, v.fail_reason, v.parser_version, v.published_at,"
+                " v.parse_path, v.parse_duration_ms,"
                 " d.has_photo, d.preview_key"
                 " FROM resume_version v"
                 " JOIN resume_document d ON d.id = v.document_id"
@@ -218,6 +219,8 @@ def resume_status(
         "status": row.status,
         "fail_reason": row.fail_reason,
         "parser_version": row.parser_version,
+        "parse_path": row.parse_path,
+        "parse_duration_ms": row.parse_duration_ms,
         "published_at": row.published_at,
         "has_photo": row.has_photo,
         "spans": [dict(r) for r in spans],

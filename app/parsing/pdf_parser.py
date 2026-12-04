@@ -23,7 +23,7 @@ def parse_pdf(path: str) -> ParsedDocument:
         pno = page.number + 1
         pd.pages.append(Page(pno, int(page.rect.width), int(page.rect.height)))
 
-        text_dict = page.get_text("dict")
+        text_dict = page.get_text("dict", flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES)
         # 注意：必须先剔除水印再算正文长度。扫描版 PDF 的文本层往往只剩水印，
         # 若按原始字符数判断，这些页会被误判为"有文本"，导致永远不走 OCR
         # （真实库实测 2374 / 5040 就是这么漏掉的）。

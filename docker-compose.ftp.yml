@@ -26,7 +26,8 @@ services:
     environment:
       <<: [*task-env, *ftp-env]
     volumes: ["${STORAGE_DIR:-./storage}:/data/storage"]
-    command: ["celery", "-A", "worker.celery_app", "worker", "-Q", "ftp_catalog", "-l", "info", "--concurrency=1"]
+    command: ["celery", "-A", "worker.celery_app", "worker", "-Q", "ftp_catalog,ftp_uploads",
+              "-n", "resume-ftp@%h", "-l", "info", "--concurrency=2", "--prefetch-multiplier=1"]
     restart: unless-stopped
     depends_on:
       migrate: {condition: service_completed_successfully}
@@ -37,7 +38,8 @@ services:
       CELERY_BROKER_URL: redis://redis:6379/1
       CELERY_RESULT_BACKEND: redis://redis:6379/2
       RESUME_FTP_HOST: ${RESUME_FTP_HOST:?Set the Windows FTP host}
-      RESUME_FTP_SYNC_MINUTES: ${RESUME_FTP_SYNC_MINUTES:-30}
+      RESUME_FTP_SYNC_HOUR: ${RESUME_FTP_SYNC_HOUR:-2}
+      RESUME_FTP_SYNC_MINUTE: ${RESUME_FTP_SYNC_MINUTE:-0}
     command: ["celery", "-A", "worker.celery_app", "beat", "-l", "info", "--schedule=/tmp/ftp-beat"]
     restart: unless-stopped
     depends_on:

@@ -1,0 +1,4 @@
+PATH=/usr/local/bin:/usr/bin:/bin
+CRON_TZ=Asia/Shanghai
+TZ=Asia/Shanghai
+*/5 * * * * root /bin/bash /opt/resume-lan/app/deploy/resume-capacity.sh auto >> /opt/resume-lan/monitor/capacity.log 2>&1

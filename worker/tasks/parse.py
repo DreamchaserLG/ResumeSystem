@@ -6,7 +6,10 @@ import logging
 import re
 import subprocess
 
+from billiard.einfo import ExceptionWithTraceback
+from billiard.exceptions import SoftTimeLimitExceeded, TimeLimitExceeded, WorkerLostError
 from celery import shared_task
+from celery.worker.request import Request
 from sqlalchemy import text
 
 from app.core.db import owner_engine
@@ -39,8 +42,40 @@ def scrub_rebuild_notes(pd):
             span.raw_text = "\n".join(kept)
 
 
-@shared_task(name="worker.process_resume", max_retries=1)
+class ParseRequest(Request):
+    def on_failure(self, exc_info, send_failed_event=True, return_ok=False):
+        error = exc_info.exception
+        if isinstance(error, ExceptionWithTraceback):
+            error = error.exc
+        if isinstance(error, (TimeLimitExceeded, WorkerLostError)):
+            try:
+                with owner_engine.begin() as connection:
+                    connection.execute(text("""
+                        UPDATE resume_version SET status='failed',fail_reason='解析进程中断，可重新解析'
+                        WHERE id=:v AND status='parsing'
+                    """), {"v": self.args[0]})
+            except Exception:
+                logger.warning("解析进程中断后暂未能更新失败状态")
+        return super().on_failure(exc_info, send_failed_event, return_ok)
+
+
+@shared_task(name="worker.process_resume", max_retries=1, acks_late=True, Request=ParseRequest)
 def process_resume(version_id: int):
+    lock_key = f"resume-parse:{version_id}"
+    with owner_engine.connect() as lock:
+        args = {"key": lock_key}
+        acquired = lock.execute(text("SELECT pg_try_advisory_lock(hashtextextended(:key,0))"), args).scalar_one()
+        lock.commit()
+        if not acquired:
+            return {"ok": True, "already_running": True}
+        try:
+            return _process_resume(version_id)
+        finally:
+            lock.execute(text("SELECT pg_advisory_unlock(hashtextextended(:key,0))"), args)
+            lock.commit()
+
+
+def _process_resume(version_id: int):
     rendered_keys = []
     try:
         from app.parsing import photo_detect, pipeline
@@ -216,6 +251,8 @@ def process_resume(version_id: int):
             reason = "原件未提取到可用文字，请核对页面或扫描清晰度"
         elif isinstance(exc, MemoryError):
             reason = "解析内存不足，请核对扫描页尺寸或降低分辨率后重试"
+        elif isinstance(exc, SoftTimeLimitExceeded):
+            reason = "解析超时，可核对扫描页数量或重新解析"
         else:
             reason = "解析或字段抽取失败，请核对文件格式后重试"
         with owner_engine.begin() as cn:

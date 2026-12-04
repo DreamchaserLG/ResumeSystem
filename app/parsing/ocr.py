@@ -4,15 +4,20 @@
 版面分析（PP-StructureV3 figure 区域）为可选增强：v1 文本路径已验证，
 photo 检测默认走版面先验 + 人脸判定（photo_detect），版面区域可注入以提升精度。
 """
+from importlib.util import find_spec
 import os
+from pathlib import Path
 import threading
 import logging
 
+from app.core.config import get_settings
 from app.parsing.reading_order import by_columns
 
 _lock = threading.Lock()
 _ocr = None
 _ocr_kind = "paddle"
+_rapid = None
+_rapid_lock = threading.Lock()
 _layout_unavailable = False
 logger = logging.getLogger(__name__)
 
@@ -30,32 +35,64 @@ def _get_ocr():
 
                     _ocr = PaddleOCR(
                         text_recognition_model_name="PP-OCRv5_server_rec",
+                        cpu_threads=get_settings().resume_ocr_cpu_threads,
                         use_doc_orientation_classify=False,
                         use_doc_unwarping=False,
                         use_textline_orientation=False,
                     )
                 except (ImportError, ModuleNotFoundError):
-                    from rapidocr import RapidOCR
-
-                    _ocr = RapidOCR()
+                    _ocr = _get_rapid()
                     _ocr_kind = "rapid"
                     logger.info("PaddleOCR unavailable; using RapidOCR ONNX fallback")
     return _ocr
 
 
+def _get_rapid():
+    global _rapid
+    with _rapid_lock:
+        if _rapid is None:
+            from rapidocr import RapidOCR
+
+            models = Path(find_spec("rapidocr").origin).parent / "models"
+            det, = models.glob("PP-OCRv6_det_small.onnx")
+            rec, = models.glob("PP-OCRv6_rec_small.onnx")
+            cls, = models.glob("ch_ppocr_mobile_v2.0_cls_mobile.onnx")
+            _rapid = RapidOCR(params={
+                "Global.use_cls": False,
+                "EngineConfig.onnxruntime.intra_op_num_threads": get_settings().resume_ocr_cpu_threads,
+                "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+                "Det.model_path": str(det),
+                "Rec.model_path": str(rec),
+                "Cls.model_path": str(cls),
+            })
+        return _rapid
+
+
+def _rapid_lines(result):
+    return (list(result.txts) if result.txts is not None else [],
+            list(result.scores) if result.scores is not None else [],
+            list(result.boxes) if result.boxes is not None else [])
+
+
 def ocr_page(image_path: str) -> dict:
-    """识别单页：返回 {"lines": [{"text","score","bbox"}], "page_w","page_h"}。"""
+    """识别单页并保留原始置信度、坐标与运行引擎。"""
     engine = _get_ocr()
-    if _ocr_kind == "rapid":
-        result = engine(image_path)
-        texts = list(result.txts) if result.txts is not None else []
-        scores = list(result.scores) if result.scores is not None else []
-        polys = list(result.boxes) if result.boxes is not None else []
+    used = _ocr_kind
+    if used == "rapid":
+        texts, scores, polys = _rapid_lines(engine(image_path))
     else:
-        r = engine.predict(image_path)[0]
-        texts = r["rec_texts"]
-        scores = r["rec_scores"]
-        polys = r["rec_polys"]
+        try:
+            outputs = engine.predict(image_path)
+            result = outputs[0] if outputs else {}
+            texts, scores, polys = (result.get(key, []) for key in ("rec_texts", "rec_scores", "rec_polys"))
+        except MemoryError:
+            logger.warning("OCR 推理内存不足，本页改用离线备用引擎")
+            try:
+                texts, scores, polys = _rapid_lines(_get_rapid()(image_path))
+                used = "rapid"
+            except (ImportError, OSError, RuntimeError, ValueError):
+                # 保留 MemoryError，让整页渲染的原分辨率降级路径继续接手。
+                raise MemoryError("OCR 主、备路径均未完成") from None
     lines = []
     for text, score, poly in zip(texts, scores, polys):
         xs = [float(p[0]) for p in poly]
@@ -75,7 +112,7 @@ def ocr_page(image_path: str) -> dict:
     # 阅读顺序：按 y 主序、x 副序（多栏恢复 v1 为线性排序，双栏简历单独评估项）
     img = _peek_image_size(image_path)
     lines = by_columns(lines, img[0])
-    return {"lines": lines, "page_w": img[0], "page_h": img[1]}
+    return {"lines": lines, "page_w": img[0], "page_h": img[1], "engine": used}
 
 
 def _peek_image_size(path: str) -> tuple[int, int]:
@@ -105,17 +142,27 @@ def get_layout_regions(image_path: str) -> list[dict]:
                 try:
                     os.environ.setdefault("DISABLE_MODEL_SOURCE_CHECK", "True")
                     from paddlex import create_model
+                    from paddlex.inference.utils.pp_option import PaddlePredictorOption
 
-                    _layout_model = create_model("PP-DocLayout_plus-L")
+                    options = PaddlePredictorOption(cpu_threads=get_settings().resume_ocr_cpu_threads)
+                    _layout_model = create_model("PP-DocLayout_plus-L", pp_option=options)
                 except (ImportError, ModuleNotFoundError, OSError, RuntimeError):
                     _layout_unavailable = True
                     logger.warning("PaddleX layout model unavailable; using OCR and geometry fallback")
                     return []
-    results = list(_layout_model.predict(image_path))
+    try:
+        results = list(_layout_model.predict(image_path))
+    except (OSError, RuntimeError, ValueError, MemoryError):
+        logger.warning("版面检测失败，本页使用几何头像检测")
+        return []
+    if not results:
+        return []
     r0 = results[0]
     boxes = r0["boxes"] if isinstance(r0, dict) and "boxes" in r0 else getattr(r0, "boxes", [])
+    if boxes is None:
+        return []
     out = []
-    for b in boxes or []:
+    for b in boxes:
         bb = b.get("bbox", b.get("coordinate", []))
         out.append(
             {

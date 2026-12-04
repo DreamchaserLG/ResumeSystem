@@ -8,31 +8,92 @@ from sqlalchemy import text
 
 from app.core import ftp_catalog, ftp_source
 from app.core.db import owner_engine
+from worker.queues import BULK_PARSE, FTP_UPLOAD, USER_PARSE
 from worker.tasks.parse import process_resume
 
 logger = logging.getLogger(__name__)
 QUEUE = "ftp_catalog"
 
 
-def _queue_parses():
+def _queue_parses(version_id=None):
     with owner_engine.begin() as connection:
         if not ftp_catalog.lock_catalog(connection):
+            if version_id is not None:
+                raise ftp_catalog.CatalogBusy
             return 0
         versions = connection.execute(text("""
-            SELECT f.version_id FROM ftp_catalog_file f
+            SELECT f.version_id,bool_or(u.request_id IS NOT NULL) AS manual
+            FROM ftp_catalog_file f
             JOIN resume_version v ON v.id=f.version_id AND v.status='parsing'
             JOIN application a ON a.id=f.application_id AND a.deleted_at IS NULL
               AND f.version_id=coalesce(a.pending_version_id,a.submitted_version_id)
+            LEFT JOIN ftp_import_request u ON u.path=f.path AND u.sha256=f.sha256
+                  AND u.fail_reason IS NULL
             WHERE f.present AND f.managed_application
+              AND (CAST(:version AS bigint) IS NULL OR f.version_id=:version)
             GROUP BY f.version_id
             HAVING max(f.parse_queued_at) IS NULL OR max(f.parse_queued_at)<now()-interval '24 hours'
-        """)).scalars().all()
-        for version in versions:
-            process_resume.apply_async(args=[version], retry=False)
+            ORDER BY manual DESC, f.version_id
+        """), {"version": version_id}).mappings().all()
+        queued = 0
+        for row in versions:
+            queue = USER_PARSE if row["manual"] or version_id is not None else BULK_PARSE
+            try:
+                process_resume.apply_async(args=[row["version_id"]], queue=queue, retry=False)
+            except Exception:
+                if version_id is not None:
+                    raise
+                logger.warning("FTP 解析投递暂不可用，保留待对账文件")
+                return queued
             connection.execute(text("""
                 UPDATE ftp_catalog_file SET parse_queued_at=now() WHERE version_id=:version
-            """), {"version": version})
-        return len(versions)
+            """), {"version": row["version_id"]})
+            queued += 1
+        return queued
+
+
+@shared_task(name="worker.register_ftp_upload", queue=FTP_UPLOAD, bind=True, acks_late=True, max_retries=30)
+def register_ftp_upload(self, job_id, request_id):
+    try:
+        version = ftp_catalog.register_manual_upload(job_id, request_id)
+    except ftp_source.CatalogError as error:
+        with owner_engine.begin() as cn:
+            cn.execute(text("""
+                UPDATE ftp_import_request SET finished_at=now(), fail_reason=:reason
+                WHERE job_id=:job AND request_id=:request AND finished_at IS NULL
+            """), {"job": job_id, "request": request_id, "reason": str(error)})
+        return {"status": "failed"}
+    except (ftp_catalog.CatalogBusy, Error, OSError, EOFError) as error:
+        raise self.retry(exc=error, countdown=min(20, 2 + self.request.retries))
+    if version is not None:
+        try:
+            _queue_parses(version)
+        except Exception as error:
+            raise self.retry(exc=error, countdown=5)
+    return {"status": "registered", "version_id": version}
+
+
+@shared_task(name="worker.reconcile_ftp_uploads", queue=FTP_UPLOAD, ignore_result=True)
+def reconcile_ftp_uploads():
+    # 回接未收到首次任务的上传，或文件入库后 Redis 暂时不可用的解析。
+    with owner_engine.begin() as cn:
+        keys = cn.execute(text("""
+            SELECT u.job_id,u.request_id FROM ftp_import_request u
+            LEFT JOIN resume_version v ON v.id=u.version_id AND v.status='parsing'
+            LEFT JOIN ftp_catalog_file f ON f.path=u.path AND f.present AND f.version_id=u.version_id
+            WHERE u.fail_reason IS NULL
+              AND (u.attempted_at IS NULL OR u.attempted_at<now()-interval '90 seconds')
+              AND (u.finished_at IS NULL OR (v.id IS NOT NULL AND f.path IS NOT NULL
+                   AND (f.parse_queued_at IS NULL OR f.parse_queued_at<now()-interval '24 hours')))
+            ORDER BY u.accepted_at LIMIT 100 FOR UPDATE OF u SKIP LOCKED
+        """)).all()
+        for job, request_id in keys:
+            register_ftp_upload.apply_async(args=[job, str(request_id)], retry=False)
+            cn.execute(text("""
+                UPDATE ftp_import_request SET attempted_at=now() WHERE job_id=:job AND request_id=:request
+            """), {"job": job, "request": request_id})
+    if not keys:
+        _queue_parses()
 
 
 @shared_task(name="worker.sync_ftp_job_catalog", queue=QUEUE, acks_late=True, track_started=True)
@@ -56,6 +117,16 @@ def sync_ftp_catalog(actor_id=None, *, verify_content=False):
         logger.error("FTP 简历进入解析队列失败，异常类型：%s", type(error).__name__)
         return {"status": "complete", **result, "message": "目录已同步，暂未提交简历解析，将在下次同步重试"}
     return {"status": "complete", **result}
+
+
+@shared_task(name="worker.sync_ftp_job_catalog_nightly", queue=QUEUE, bind=True,
+             acks_late=True, max_retries=5)
+def sync_ftp_job_catalog_nightly(self):
+    result = sync_ftp_catalog.run()
+    if result["status"] != "complete":
+        logger.warning("凌晨 FTP 同步未完成，稍后补跑，当前状态=%s", result["status"])
+        raise self.retry(countdown=300)
+    return result
 
 
 @shared_task(name="worker.delete_ftp_catalog_file", queue=QUEUE, acks_late=True,

@@ -7,7 +7,7 @@ import type { ImportedResume, Job } from '@/api/hr'
 import { fetchCatalog, type CatalogFolder } from '@/api/ftpCatalog'
 import FilePickerZone from './FilePickerZone.vue'
 type State = 'ready'|'sending'|'parsing'|'published'|'stored'|'failed'|'unsupported'
-type BatchItem = {key:string; file:File; path:string; state:State; message?:string; id?:number;version?:number}
+type BatchItem = {key:string; file:File; path:string; state:State; message?:string; id?:number;version?:number;ftpJob?:number}
 const props=defineProps<{modelValue:boolean; mode:'single'|'batch'; jobs:Job[]; preferredJob?:number}>()
 const emit=defineEmits<{
   'update:modelValue':[value:boolean]; updated:[job:number]; uploading:[value:boolean]
@@ -26,7 +26,7 @@ const priorApplication=ref('')
 const single=computed(()=>props.mode==='single')
 const supported=/\.(pdf|docx?|png|jpe?g|webp)$/i
 const labels:Record<State,string>={ready:'待导入',sending:'上传中',parsing:'等待解析',published:'已完成',stored:'已上传 FTP',failed:'失败',unsupported:'已跳过'}
-const final=computed(()=>items.value.filter(row=>['published','stored','failed','unsupported'].includes(row.state)).length)
+const final=computed(()=>items.value.filter(row=>['published','failed','unsupported'].includes(row.state)).length)
 const ready=computed(()=>items.value.filter(row=>row.state==='ready').length)
 const openJobs=computed(()=>props.jobs.filter(row=>row.status==='open' && row.manageable))
 const activeJob=computed(()=>openJobs.value.find(row=>row.id===job.value))
@@ -96,8 +96,9 @@ async function submit() {
       try {
         if (toFtp) {
           await api.upload('/job-catalog/jobs/'+selected+'/uploads?request_id='+row.key,body)
+          row.ftpJob=selected
           row.state='stored'
-          row.message='等待同步和解析'
+          row.message='等待登记和解析'
           continue
         }
         const target=new URLSearchParams({job_id:String(selected),import_request:row.key})
@@ -121,13 +122,13 @@ async function submit() {
       if(!items.value.some(row=>row.state==='failed' || row.state==='unsupported')) emit('update:modelValue',false)
       emit('select-resume',selected,first.id)
     }
-    if(!poller && items.value.some(row=>row.state==='parsing')) poller=setTimeout(poll,3000)
+    if(!poller && items.value.some(row=>row.state==='parsing' || row.state==='stored')) poller=setTimeout(poll,3000)
   }
 }
 async function poll() {
   poller=undefined
   if(disposed) return
-  const pending=items.value.filter(row=>row.state==='parsing')
+  const pending=items.value.filter(row=>row.state==='parsing' || row.state==='stored')
   if(!pending.length) return
   const start=nextScan%pending.length
   const batch=Array.from({length:Math.min(20,pending.length)},(_,index)=>pending[(start+index)%pending.length])
@@ -135,8 +136,19 @@ async function poll() {
   let changed=false
   await Promise.all(batch.map(async row=>{
     try {
-      const data=await api.get<{status:string;fail_reason:string|null}>('/applications/'+row.id+'/resumes/'+row.version)
+      const endpoint=row.ftpJob
+        ? '/job-catalog/jobs/'+row.ftpJob+'/uploads/'+row.key
+        : '/applications/'+row.id+'/resumes/'+row.version
+      const data=await api.get<{status:string;fail_reason?:string|null;application_id?:number;version_id?:number}>(endpoint)
+      if(data.application_id && !row.id){
+        row.id=data.application_id
+        row.version=data.version_id
+        row.state='parsing'
+        row.message=undefined
+        changed=true
+      }
       if(data.status==='published' || data.status==='failed'){
+        if(data.status==='failed' && !row.id) row.key=requestId()
         row.state=data.status
         row.message=data.fail_reason || undefined
         changed=true
@@ -144,7 +156,7 @@ async function poll() {
     } catch { /* Leave the server-side parse in progress after transient network errors. */ }
   }))
   if(changed && job.value && !disposed) emit('updated',job.value)
-  if(!disposed && !poller && items.value.some(row=>row.state==='parsing')) poller=setTimeout(poll,4200)
+  if(!disposed && !poller && items.value.some(row=>row.state==='parsing' || row.state==='stored')) poller=setTimeout(poll,4200)
 }
 function retry(row:BatchItem) {
   if(active.value || row.state!=='failed' || row.id) return
@@ -155,7 +167,7 @@ function selectResume(id:number) {
   emit('update:modelValue',false)
   emit('select-resume',job.value,id)
 }
-const locked=computed(()=>active.value || items.value.some(row=>row.state==='parsing'))
+const locked=computed(()=>active.value || items.value.some(row=>row.state==='parsing' || row.state==='stored'))
 onBeforeUnmount(()=>{disposed=true;if(poller)clearTimeout(poller)})
 </script>
 <template>
@@ -167,7 +179,7 @@ onBeforeUnmount(()=>{disposed=true;if(poller)clearTimeout(poller)})
         <ElOption v-for="row in openJobs" :key="row.id" :value="row.id"
           :label="ftpJobs.get(row.id)?.path.replaceAll('/',' / ') ?? row.title"/>
       </ElSelect></label>
-      <p v-if="ftpTarget" class="hire-muted">文件上传到 Windows FTP 的所选岗位目录，同步后进入简历列表。</p>
+      <p v-if="ftpTarget" class="hire-muted">文件保存到所选 FTP 岗位目录，随后在后台登记和解析。</p>
       <FilePickerZone v-if="single" :title="items.length?'更换文件':'选择或拖入一份简历'"
         hint="PDF、Word、图片，单份不超过 20 MB" :disabled="locked" @browse="files?.click()" @drop="pick"/>
       <FilePickerZone v-else folder title="选择文件夹" hint="同时读取文件夹及子文件夹中的简历"

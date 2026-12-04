@@ -56,10 +56,11 @@ def new_version(connection, source_id, status):
 
 def schedule_parse(version_id):
     from app.core.db import owner_engine
+    from worker.queues import USER_PARSE
     from worker.tasks.parse import process_resume
 
     try:
-        process_resume.apply_async(args=[version_id], retry=False)
+        process_resume.apply_async(args=[version_id], queue=USER_PARSE, retry=False)
     except Exception as error:
         with owner_engine.begin() as connection:
             connection.execute(text("""

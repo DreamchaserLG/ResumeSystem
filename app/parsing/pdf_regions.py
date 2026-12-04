@@ -36,15 +36,20 @@ def _read_region(page, rect, masks, crop):
         for mask in masks:
             if mask.intersects(rect):
                 _mask(image, rendered, mask)
+        if all(lo == hi for lo, hi in image.getextrema()):
+            return
         image.save(crop)
     offset = (rendered.x, rendered.y, rendered.x, rendered.y)
-    for line in ocr_page(str(crop))["lines"]:
+    result = ocr_page(str(crop))
+    for line in result["lines"]:
         pixels = [v + origin for v, origin in zip(line["bbox"], offset)]
         points = pymupdf.Rect([v / SCALE for v in pixels])
         if points.is_empty or any((points & mask).get_area() > .5 * points.get_area() for mask in masks):
             continue
-        yield points, Span("text", line["text"], {"page": page.number + 1, "bbox": pixels, "ocr_dpi": REGION_DPI},
-                           "ocr", ocr_confidence=round(line["score"], 4))
+        locator = {"page": page.number + 1, "bbox": pixels, "ocr_dpi": REGION_DPI}
+        if result.get("engine"):
+            locator["ocr_engine"] = result["engine"]
+        yield points, Span("text", line["text"], locator, "ocr", ocr_confidence=round(line["score"], 4))
 
 
 def enrich_pdf_regions(document, path):

@@ -189,7 +189,7 @@ def test_catalog_api_and_incremental_database(monkeypatch, tmp_path):
         yield source
 
     monkeypatch.setattr(ftp, "open_source", open_source)
-    monkeypatch.setattr(api, "get_redis", lambda: None)
+    monkeypatch.setattr(api.register_ftp_upload, "apply_async", lambda **kwargs: None)
     monkeypatch.setattr("app.core.storage.get_settings", lambda: type("Local", (), {"storage_root": str(tmp_path)})())
     monkeypatch.setattr(catalog, "fresh_departments", lambda connection, auth: auth.departments)
     monkeypatch.setattr(api, "fresh_departments", lambda connection, auth: auth.departments)
@@ -407,7 +407,7 @@ def test_purge_tombstone_blocks_resync_and_sweep(monkeypatch, tmp_path):
         yield source
 
     monkeypatch.setattr(ftp, "open_source", open_source)
-    monkeypatch.setattr(api, "get_redis", lambda: None)
+    monkeypatch.setattr(api.register_ftp_upload, "apply_async", lambda **kwargs: None)
     monkeypatch.setattr("app.core.storage.get_settings", lambda: type("Local", (), {"storage_root": str(tmp_path)})())
     monkeypatch.setattr(catalog, "fresh_departments", lambda connection, auth: auth.departments)
     monkeypatch.setattr(api, "fresh_departments", lambda connection, auth: auth.departments)

@@ -9,11 +9,10 @@ from sqlalchemy import text
 
 from app.core import ftp_catalog, ftp_source
 from app.core.auth import AuthContext, require_auth, require_recruitment_access
-from app.core.cache import get_redis
 from app.core.db import owner_engine
 from app.core.recruitment import JobDetails
 from app.core.workflow import fresh_departments
-from worker.tasks.ftp_catalog import sync_ftp_catalog
+from worker.tasks.ftp_catalog import register_ftp_upload, sync_ftp_catalog
 
 router = APIRouter(prefix="/job-catalog", tags=["岗位文件夹"])
 logger = logging.getLogger(__name__)
@@ -149,9 +148,13 @@ def upload_resume(job_id: int, request_id: UUID, file: UploadFile,
     except (Error, OSError, EOFError, ValueError):
         raise HTTPException(502, "FTP 上传失败，请稍后重试") from None
     try:
-        if get_redis().set("rs:ftp-upload-sync", "1", ex=25, nx=True):
-            sync_ftp_catalog.apply_async(countdown=20, retry=False)
+        register_ftp_upload.apply_async(args=[job_id, str(request_id)], retry=False)
     except Exception:
-        # 文件已保存在 FTP，定时同步仍可以读取。
-        pass
-    return {"status": "stored"}
+        # 上传请求已提交，按分钟对账重新投递。
+        logger.warning("FTP 上传登记暂未入队，等待对账")
+    return {"status": "stored", "request_id": str(request_id)}
+
+
+@router.get("/jobs/{job_id}/uploads/{request_id}")
+def upload_status(job_id: int, request_id: UUID, auth: AuthContext = Depends(require_recruitment_access)):
+    return ftp_catalog.registered_upload_status(job_id, request_id, auth)

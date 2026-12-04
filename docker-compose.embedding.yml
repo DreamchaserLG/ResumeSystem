@@ -72,7 +72,9 @@ services:
       - "${EMBED_MODEL_DIR:-/opt/resume-lan/embed-models/bge-m3}:/models/bge-m3:ro"
       - "./scripts/backfill_retrieval.py:/index/backfill_retrieval.py:ro,z"
       - "embed_sock:/run/resume-embedding"
-    command: ["python3", "/index/backfill_retrieval.py", "--model-dir", "/models/bge-m3", "--embedding-socket", "/run/resume-embedding/model.sock", "--follow"]
+    cpus: 6
+    command: ["python3", "/index/backfill_retrieval.py", "--model-dir", "/models/bge-m3",
+              "--threads", "4", "--commit-size", "8", "--follow"]
     depends_on:
       pg: {condition: service_healthy}
       embedding: {condition: service_healthy}

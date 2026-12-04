@@ -262,12 +262,13 @@ def _verify_local_original(connection, version, params, data, created_objects):
     return True
 
 
-def _write_file(connection, source, folder, job_id, entry, previous, created_objects, *, verify_content=False):
+def _write_file(connection, source, folder, job_id, entry, previous, created_objects, *, verify_content=False,
+                expected_sha=None):
     path = ftp.join(folder.path, entry.name)
     if len(path.encode()) > 1200:
         raise ftp.CatalogError("FTP 简历路径超出限制")
     size, modified = source.fingerprint(path, entry)
-    if (not verify_content and previous and previous["present"] and previous["file_size"] == size
+    if (not verify_content and expected_sha is None and previous and previous["present"] and previous["file_size"] == size
             and ftp.modified_minute(previous["modified"]) == ftp.modified_minute(modified)):
         return "unchanged", None
     params = {"path": path, "folder": folder.path, "job": job_id, "department": folder.department,
@@ -281,6 +282,8 @@ def _write_file(connection, source, folder, job_id, entry, previous, created_obj
             validate_upload(params["mime"], data)
         except HTTPException:
             data = None
+    if expected_sha is not None and (data is None or hashlib.sha256(data).hexdigest() != expected_sha):
+        raise ftp.CatalogError("FTP 原件与收到的上传文件不一致")
     old_id = previous["application_id"] if previous else None
     old_managed = previous["managed_application"] if previous else False
     if data is None:
@@ -289,7 +292,7 @@ def _write_file(connection, source, folder, job_id, entry, previous, created_obj
         outcome, stale_id = "skipped", None
     else:
         params["sha"] = hashlib.sha256(data).hexdigest()
-        if (verify_content and previous and previous["present"] and previous["version_id"]
+        if ((verify_content or expected_sha is not None) and previous and previous["present"] and previous["version_id"]
                 and previous["sha256"] == params["sha"]):
             repaired = _verify_local_original(connection, previous["version_id"], params, data, created_objects)
             connection.execute(text("UPDATE ftp_catalog_file SET file_size=:size,modified=:modified WHERE path=:path"), params)
@@ -558,9 +561,105 @@ def upload_resume(job_id, name, request_id, data, auth):
             WHERE f.job_id=:job AND f.present AND NOT j.hidden AND j.status='open'
               AND d.status='active' AND j.department_id=ANY(CAST(:scope AS bigint[]))
         """), {"job": job_id, "scope": scope}).mappings().one_or_none()
-        if row is None:
+        if row is None or (auth.role != "super_admin" and auth.folder_prefixes
+                           and not ftp.matches_folder_prefix(row["path"], auth.folder_prefixes)):
             raise HTTPException(404, "招聘中的 FTP 岗位不存在或超出当前权限")
+        digest = hashlib.sha256(data).hexdigest()
+        path = ftp.join(row["path"], stored_name)
+        key = {"job": job_id, "request": request_id, "folder": row["path"], "path": path, "sha": digest}
+        connection.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:lock,0))"),
+                           {"lock": f"ftp-upload:{job_id}:{request_id}"})
+        existing = connection.execute(text("""
+            SELECT path,sha256 FROM ftp_import_request WHERE job_id=:job AND request_id=:request
+        """), key).mappings().one_or_none()
+        if existing is not None:
+            if existing["path"] != path or existing["sha256"] != digest:
+                raise HTTPException(409, "此导入编号已用于另一份原件")
+            return
         with ftp.open_source() as source:
             ftp.check_root(source.list(""))
             source.upload(row["path"], stored_name, data)
+        connection.execute(text("""
+            INSERT INTO ftp_import_request(job_id,request_id,folder_path,path,sha256)
+            VALUES(:job,:request,:folder,:path,:sha)
+        """), key)
         audit(connection, auth.user_id, "ftp_resume_uploaded", job_id, target_type="job")
+
+
+def registered_upload_status(job_id, request_id, auth):
+    with owner_engine.begin() as cn:
+        scope = fresh_departments(cn, auth)
+        row = cn.execute(text("""
+            SELECT u.folder_path,u.application_id,u.version_id,u.finished_at,u.fail_reason,
+                   a.id IS NOT NULL AS application_visible,v.status AS parse_status,v.fail_reason AS parse_error
+            FROM ftp_import_request u JOIN job j ON j.id=u.job_id
+            LEFT JOIN application a ON a.id=u.application_id AND a.deleted_at IS NULL
+                  AND a.handling_department_id=ANY(CAST(:scope AS bigint[]))
+            LEFT JOIN resume_version v ON v.id=u.version_id AND a.id IS NOT NULL
+            WHERE u.job_id=:job AND u.request_id=:request
+              AND j.department_id=ANY(CAST(:scope AS bigint[]))
+        """), {"job": job_id, "request": request_id, "scope": scope}).mappings().one_or_none()
+    if row is None or (auth.role != "super_admin" and auth.folder_prefixes
+                       and not ftp.matches_folder_prefix(row["folder_path"], auth.folder_prefixes)):
+        raise HTTPException(404, "未找到上传请求")
+    if row["fail_reason"]:
+        return {"status": "failed", "fail_reason": row["fail_reason"]}
+    if row["application_visible"] and row["parse_status"] is not None:
+        return {"status": row["parse_status"], "application_id": row["application_id"],
+                "version_id": row["version_id"], "fail_reason": row["parse_error"]}
+    if row["finished_at"]:
+        return {"status": "failed", "fail_reason": "申请已移除或不可访问"}
+    return {"status": "stored"}
+
+
+class CatalogBusy(RuntimeError):
+    pass
+
+
+def register_manual_upload(job_id, request_id):
+    key = {"job": job_id, "request": request_id}
+    created_objects = []
+    try:
+        with owner_engine.begin() as cn:
+            if not lock_catalog(cn):
+                raise CatalogBusy
+            ticket = cn.execute(text("""
+                SELECT * FROM ftp_import_request WHERE job_id=:job AND request_id=:request FOR UPDATE
+            """), key).mappings().one_or_none()
+            if ticket is None:
+                return None
+            if ticket["finished_at"] is not None:
+                return ticket["version_id"]
+            folder = cn.execute(text("""
+                SELECT department_id FROM ftp_catalog_folder
+                WHERE path=:path AND job_id=:job AND present
+            """), {**key, "path": ticket["folder_path"]}).mappings().one_or_none()
+            if folder is None:
+                raise ftp.CatalogError("上传时的 FTP 岗位目录已变更")
+            path = ticket["path"]
+            previous = cn.execute(text("SELECT * FROM ftp_catalog_file WHERE path=:path"),
+                                  {"path": path}).mappings().one_or_none()
+            if previous and previous["removed_at"] is not None:
+                raise ftp.CatalogError("上传原件已提交删除")
+            with ftp.open_source() as source:
+                ftp.check_root(source.list(""))
+                name = path.rpartition("/")[2]
+                entry = next((entry for entry in source.list(ticket["folder_path"])
+                              if not entry.directory and entry.name == name), None)
+                if entry is None:
+                    raise ftp.CatalogError("FTP 岗位目录未找到上传原件")
+                target = Folder(ticket["folder_path"], folder["department_id"], True, [entry])
+                _write_file(cn, source, target, job_id, entry, previous, created_objects,
+                            expected_sha=ticket["sha256"])
+            attached = cn.execute(text("""
+                UPDATE ftp_import_request u SET application_id=f.application_id,version_id=f.version_id,finished_at=now()
+                FROM ftp_catalog_file f
+                WHERE u.job_id=:job AND u.request_id=:request AND f.path=u.path AND f.present
+                RETURNING u.version_id
+            """), key).scalar_one()
+            return attached
+    except Exception:
+        for object_key in created_objects:
+            with suppress(OSError):
+                Path(open_file(object_key)).unlink(missing_ok=True)
+        raise

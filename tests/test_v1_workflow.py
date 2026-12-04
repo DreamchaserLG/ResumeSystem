@@ -7,6 +7,7 @@ from sqlalchemy import text
 
 from app.api import uploads
 from app.core.db import owner_engine
+from app.core.extraction import RULE_VERSION
 from app.main import app
 from conftest import sign_in
 from worker.tasks.parse import process_resume
@@ -53,7 +54,7 @@ def test_workflow_with_real_docx(monkeypatch):
         assert initial.status_code == 200, initial.text
         info = initial.json()
         version_id = info["active_version_id"]
-        assert info["extractor_version"] == "rules-v5"
+        assert info["extractor_version"] == RULE_VERSION
         assert "受限内容" not in initial.text
         assert client.get(base, headers=other).status_code == 404
         assert client.get(base, headers=admin).status_code == 200

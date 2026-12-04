@@ -96,8 +96,11 @@ def _parse_image(path: str, mime: str) -> ParsedDocument:
     for order, line in enumerate(result["lines"], 1):
         box = line["bbox"]
         prominent = box[1] < H * .22 and box[3] - box[1] > max(line_height * 1.25, 15)
-        pd.add_span(Span("heading" if prominent else "text", line["text"], {"page": 1, "bbox": line["bbox"]},
-                         "ocr", ocr_confidence=round(line["score"], 4), reading_order=order))
+        locator = {"page": 1, "bbox": line["bbox"]}
+        if result.get("engine"):
+            locator["ocr_engine"] = result["engine"]
+        pd.add_span(Span("heading" if prominent else "text", line["text"], locator, "ocr",
+                         ocr_confidence=round(line["score"], 4), reading_order=order))
     for ps in photo_spans:
         pd.add_span(ps)
     pd.meta["has_photo"] = bool(photo_spans)

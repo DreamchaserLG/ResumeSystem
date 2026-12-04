@@ -1,6 +1,7 @@
 """Build the current retrieval index from published local resumes and job definitions."""
 import argparse
 from collections import defaultdict
+from functools import cache
 import hashlib
 import json
 from pathlib import Path
@@ -299,15 +300,17 @@ def backfill_ability(connection, policy, get_encoder, commit_size, should_replan
     return False
 
 
-def backfill(connection, args, should_replan=None):
-    encoder = None
+def lazy_encoder(args):
+    @cache
+    def load():
+        if args.embedding_socket:
+            return SharedEncoder(args.model_dir, args.embedding_socket, args.batch_size)
+        return Encoder(args.model_dir, args.threads, args.batch_size)
+    return load
 
-    def get_encoder():
-        nonlocal encoder
-        if encoder is None:
-            encoder = (SharedEncoder(args.model_dir, args.embedding_socket, args.batch_size) if args.embedding_socket
-                       else Encoder(args.model_dir, args.threads, args.batch_size))
-        return encoder
+
+def backfill(connection, args, should_replan=None, *, get_encoder=None):
+    get_encoder = get_encoder or lazy_encoder(args)
 
     with connection.transaction():
         if not connection.execute("SELECT pg_try_advisory_lock(721379,28) AS acquired").fetchone()["acquired"]:
@@ -366,6 +369,7 @@ def backfill(connection, args, should_replan=None):
 
 
 def follow_publications(args):
+    get_encoder = lazy_encoder(args)
     with psycopg.connect(get_dsn(), autocommit=True) as notifications:
         notifications.execute("LISTEN resume_retrieval_refresh")
         print("Listening for committed resume and job updates", flush=True)
@@ -377,7 +381,7 @@ def follow_publications(args):
         while True:
             updated()
             with psycopg.connect(get_dsn(), row_factory=dict_row, autocommit=True) as connection:
-                if backfill(connection, args, should_replan=updated):
+                if backfill(connection, args, should_replan=updated, get_encoder=get_encoder):
                     continue
             # Periodic reconciliation also covers changes made while the service was offline.
             list(notifications.notifies(timeout=180, stop_after=1))

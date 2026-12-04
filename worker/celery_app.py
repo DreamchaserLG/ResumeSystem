@@ -31,10 +31,22 @@ if settings.resume_drop_dir:
         }
     })
 if settings.resume_ftp_host:
+    if settings.resume_ftp_sync_hour is None:
+        ftp_scan = timedelta(minutes=settings.resume_ftp_sync_minutes)
+        expires = settings.resume_ftp_sync_minutes * 60
+    else:
+        ftp_scan = crontab(hour=settings.resume_ftp_sync_hour, minute=settings.resume_ftp_sync_minute)
+        expires = 3600
     celery_app.conf.beat_schedule["ftp-job-catalog"] = {
-        "task": "worker.sync_ftp_job_catalog",
-        "schedule": timedelta(minutes=settings.resume_ftp_sync_minutes),
-        "options": {"queue": "ftp_catalog", "expires": settings.resume_ftp_sync_minutes * 60},
+        "task": ("worker.sync_ftp_job_catalog_nightly" if settings.resume_ftp_sync_hour is not None
+                 else "worker.sync_ftp_job_catalog"),
+        "schedule": ftp_scan,
+        "options": {"queue": "ftp_catalog", "expires": expires},
+    }
+    celery_app.conf.beat_schedule["ftp-upload-reconcile"] = {
+        "task": "worker.reconcile_ftp_uploads",
+        "schedule": timedelta(minutes=1),
+        "options": {"queue": "ftp_uploads", "expires": 60},
     }
 
 # 导入任务模块，保证任务注册

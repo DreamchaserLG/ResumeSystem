@@ -65,7 +65,9 @@ def test_pdf_region_keeps_page_coordinates_and_native_layer(tmp_path, monkeypatc
     monkeypatch.setattr("app.parsing.pdf_regions.ocr_page", lambda _: {
         "lines": [{"text": "工作经历", "score": .99, "bbox": [10, 12, 90, 30]}],
     })
-    enrich_pdf_regions(parsed, str(path))
+    enrich_pdf_regions(parsed, str(path), pages=set())
+    assert [s.extraction_method for s in parsed.spans] == ["pdf_text"]
+    enrich_pdf_regions(parsed, str(path), pages={1})
     assert [s.extraction_method for s in parsed.spans] == ["pdf_text", "ocr"]
     assert parsed.spans[1].locator == {"page": 1, "bbox": [343, 428, 423, 446], "ocr_dpi": 200}
 

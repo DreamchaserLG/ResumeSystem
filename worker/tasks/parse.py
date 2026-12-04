@@ -80,16 +80,28 @@ def _process_resume(version_id: int):
     try:
         from app.parsing import photo_detect, pipeline
         from app.parsing.ir import ParsedDocument
+        from app.parsing.pdf_parser import BASELINE_REPARSE_MARKER
 
+        region_pages = None
         with owner_engine.connect() as cn:
             doc = cn.execute(
                 text(
-                    "SELECT d.object_key, d.original_filename, d.mime_type, v.status"
+                    "SELECT d.object_key, d.original_filename, d.mime_type, v.status, v.parser_version"
                     " FROM resume_version v JOIN resume_document d ON d.id = v.document_id"
                     " WHERE v.id = :i"
                 ),
                 {"i": version_id},
             ).mappings().one()
+            if doc["parser_version"] == BASELINE_REPARSE_MARKER:
+                # 本次使用同一原件，只对已经有局部 OCR 证据的页重复补读。
+                # 整页扫描由解析流水线独立判断，不受此列表限制。
+                prior_pages = cn.execute(text("""
+                    SELECT DISTINCT s.locator->>'page' AS page
+                    FROM application a JOIN resume_source_span s ON s.version_id=a.active_version_id
+                    WHERE a.pending_version_id=:v AND a.deleted_at IS NULL AND s.extraction_method='ocr'
+                """), {"v": version_id}).scalars().all()
+                if all(value is not None and value.isdigit() for value in prior_pages):
+                    region_pages = {int(value) for value in prior_pages}
         if doc["status"] == "published":
             return {"ok": True, "already_published": True}
         object_key, mime_type = doc["object_key"], doc["mime_type"]
@@ -112,7 +124,7 @@ def _process_resume(version_id: int):
             pd.finalize()
             from app.parsing.pdf_regions import enrich_pdf_regions
 
-            pd = enrich_pdf_regions(pd, path)
+            pd = enrich_pdf_regions(pd, path, pages=region_pages)
         # ④ DOCX 内嵌图片照片检测
         avatar_candidates = []
         if mime_type.endswith("wordprocessingml.document"):

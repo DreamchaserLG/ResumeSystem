@@ -10,6 +10,7 @@ from app.parsing.reading_order import by_columns
 from app.parsing.watermark import clean_numeric_pdf_page, is_platform_noise, is_watermark_text, strip_export_text
 
 PARSER_VERSION = "pdf-text-v5"
+BASELINE_REPARSE_MARKER = "ftp-reparse-baseline-v5"
 MIN_CHARS_PER_PAGE = 40  # 低于此值且含图 → 疑似扫描页
 
 

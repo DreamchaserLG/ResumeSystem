@@ -7,6 +7,7 @@ from sqlalchemy import text
 from app.core.db import owner_engine
 from app.core.extraction import RULE_VERSION
 from app.core.workflow import audit, new_version, schedule_parse
+from app.parsing.pdf_parser import BASELINE_REPARSE_MARKER, PARSER_VERSION
 
 
 def parse_counts():
@@ -40,9 +41,7 @@ def parse_counts():
 
 
 def enqueue_reparse(limit, *, retry_failed=False, resume_baseline=False):
-    marker = "ftp-reparse-baseline-v5" if resume_baseline else f"ftp-reparse-{RULE_VERSION}"
-    from app.parsing.pdf_parser import PARSER_VERSION
-
+    marker = BASELINE_REPARSE_MARKER if resume_baseline else f"ftp-reparse-{RULE_VERSION}"
     with owner_engine.begin() as connection:
         applications = connection.execute(text("""
             SELECT a.id, v.id AS version_id

@@ -56,8 +56,10 @@ def _read_region(page, rect, masks, crop):
         yield points, Span("text", value, locator, "ocr", ocr_confidence=round(line["score"], 4))
 
 
-def enrich_pdf_regions(document, path):
+def enrich_pdf_regions(document, path, *, pages=None):
     native_pages = {s.locator.get("page") for s in document.spans if s.extraction_method == "pdf_text"}
+    if pages is not None:
+        native_pages.intersection_update(pages)
     if not native_pages:
         return document
     with pymupdf.open(path) as pdf, TemporaryDirectory(prefix="resume-region-ocr-") as temp:

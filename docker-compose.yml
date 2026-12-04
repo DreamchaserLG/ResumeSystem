@@ -95,15 +95,15 @@ services:
     mem_limit: 8g
     command: ["celery", "-A", "worker.celery_app", "worker", "-Q", "resume_user,celery",
               "-n", "resume-user@%h", "-l", "info", "--concurrency=2", "--prefetch-multiplier=1",
-              "--max-memory-per-child=3500000"]
+              "--max-memory-per-child=2000000"]
 
   worker-bulk:
     <<: *parse-worker
     cpus: 2
     mem_limit: 14g
     command: ["celery", "-A", "worker.celery_app", "worker", "-Q", "resume_bulk",
-              "-n", "resume-bulk@%h", "-l", "info", "--autoscale=1,1", "--prefetch-multiplier=1",
-              "--max-memory-per-child=3500000"]
+              "-n", "resume-bulk@%h", "-l", "info", "-c", "1", "--prefetch-multiplier=1",
+              "--max-memory-per-child=2000000"]
 
   # 评分暂存守护：监听 workspace_score_refresh 并每 30 秒对账，
   # 只计算检索索引已就绪（SCORE_STAMP 非空）的申请，随索引代际自动重算后写入 workspace_job_score。

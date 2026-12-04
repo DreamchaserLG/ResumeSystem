@@ -15,8 +15,16 @@ from app.core.config import get_settings
 
 def build_engine(url: str | None = None):
     s = url or get_settings().app_database_url
-    # psycopg3 驱动
-    return create_engine(s.replace("postgresql://", "postgresql+psycopg://"), pool_pre_ping=True, hide_parameters=True)
+    # psycopg3 驱动；禁用自动预编译语句（prepare_threshold=None）：
+    # 批量解析下 worker 子进程按 --max-memory-per-child 周期性重启，
+    # 重启后连接上服务端已存在的预编译语句名（_pg3_*）与新客户端
+    # 缓存错乱，触发 DuplicatePreparedStatement 持续失败，禁用根治。
+    return create_engine(
+        s.replace("postgresql://", "postgresql+psycopg://"),
+        pool_pre_ping=True,
+        hide_parameters=True,
+        connect_args={"prepare_threshold": None},
+    )
 
 
 engine = build_engine()  # rs_app：非 owner 角色，RLS 生效

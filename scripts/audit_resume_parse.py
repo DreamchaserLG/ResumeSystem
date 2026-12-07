@@ -1,6 +1,7 @@
 """只读核对现行解析版本与正式字段，试跑时仅输出聚合数据。"""
 from argparse import ArgumentParser
 from collections import Counter, defaultdict
+from hashlib import file_digest
 import json
 import os
 import re
@@ -8,7 +9,7 @@ from statistics import median
 from time import perf_counter
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from sqlalchemy import text
 
@@ -43,9 +44,7 @@ VERSION_QUALITY_SQL = """
                FROM resume_retrieval_chunk GROUP BY version_id) c ON c.version_id=v.id
 """
 QUALITY_SQL = VERSION_QUALITY_SQL + """
-    WHERE v.id IN (
-        SELECT DISTINCT ON (document_id) id FROM resume_version ORDER BY document_id, version_no DESC
-    )
+    WHERE EXISTS (SELECT 1 FROM application a WHERE a.active_version_id=v.id AND a.deleted_at IS NULL)
 """
 DEGREE_RANK = {degree: i for i, degree in enumerate(("other", "high_school", "associate", "bachelor", "master", "phd"))}
 
@@ -95,13 +94,18 @@ def official_data():
     return dict(counts), source, list(dict.fromkeys(portraits))
 
 
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def portrait_access(url):
     try:
         parsed = urlsplit(url)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username:
+        if parsed.scheme != "https" or parsed.netloc != "moka-co.oss-cn-beijing.aliyuncs.com":
             return "invalid_url"
         request = Request(url, headers={"Range": "bytes=0-4095"})
-        with urlopen(request, timeout=5) as response:
+        with build_opener(_NoRedirect()).open(request, timeout=5) as response:
             return ("downloadable" if response.headers.get_content_maintype() == "image" and response.read(32)
                     else "non_image_response")
     except HTTPError as error:
@@ -120,17 +124,24 @@ def portrait_access(url):
         return "unreachable"
 
 
-def summarize(rows, official):
+def official_phone_keys(row, official):
+    return list(dict.fromkeys(key for mobile in row["phones"] if (key := phone(mobile)) in official))
+
+
+def summarize(rows, official, *, reference_keys=None):
     total = len(rows)
     durations = [r["duration_ms"] for r in rows if r["duration_ms"] is not None]
     coverage = Counter()
     counts = {field: Counter() for field in ("name", "school", "company")}
     for row in rows:
-        keys = list(dict.fromkeys(key for mobile in row["phones"] if (key := phone(mobile)) in official))
+        keys = official_phone_keys(row, official)
         coverage.update({"name": bool(normalized(row["name"])), "school": bool(normalized(row["school"])),
                          "work_company": bool(row["companies"]), "phone": any(map(phone, row["phones"])),
                          "avatar": row["avatar"], "matched_phone": len(keys) == 1,
                          "ambiguous_phone": len(keys) > 1})
+        if reference_keys is not None:
+            key = reference_keys.get(row["id"])
+            keys = [key] if key else []
         if len(keys) != 1:
             continue
         authority = official[keys[0]]
@@ -207,7 +218,7 @@ def pilot_rows(connection, limit, tokenizer):
         WHERE f.allowed AND f.purpose='search'
     """)).scalars()) & FIELD_LABELS.keys()
     candidates = connection.execute(text("""
-        SELECT v.id, d.object_key, d.original_filename, d.mime_type,
+        SELECT v.id,d.object_key,d.original_filename,d.mime_type,d.sha256,
                ARRAY(SELECT DISTINCT s.locator->>'page' FROM resume_source_span s
                      WHERE s.version_id=v.id AND s.extraction_method='ocr') AS region_pages
         FROM resume_version v JOIN resume_document d ON d.id=v.document_id
@@ -219,12 +230,18 @@ def pilot_rows(connection, limit, tokenizer):
         ORDER BY md5(v.document_id::text || '/20261204'),v.id LIMIT :limit
     """), {"limit": limit}).mappings().all()
     rows, completed, errors = [], [], Counter()
+    verified = 0
     for row in candidates:
         try:
             path = open_file(row["object_key"])
+            with open(path, "rb") as original:
+                if file_digest(original, "sha256").hexdigest() != row["sha256"]:
+                    errors["original_hash_mismatch"] += 1
+                    continue
+            verified += 1
             started = perf_counter()
             pages = row["region_pages"]
-            region_pages = {int(page) for page in pages} if pages and all(p and p.isdigit() for p in pages) else None
+            region_pages = {int(page) for page in pages} if all(p and p.isdigit() for p in pages) else None
             document, avatars = parse_resume_source(path, row["mime_type"], region_pages=region_pages)
             document.meta["original_filename"] = row["original_filename"]
             records = prepare_extraction(connection, document)
@@ -246,7 +263,7 @@ def pilot_rows(connection, limit, tokenizer):
             period.get("start_period_raw") or "",
         ), default=None)
         rows.append({
-            "status": "published", "path": document.meta["parse_path"], "duration_ms": duration,
+            "id": row["id"], "status": "published", "path": document.meta["parse_path"], "duration_ms": duration,
             "name": next((r.fields.get("profile.name") for r in records if r.kind == "profile"), None),
             "phones": [r.fields["contact.phone"] for r in records if r.fields.get("contact.phone")],
             "school": school.fields["education.school_raw"] if school else None, "avatar": bool(avatar),
@@ -257,7 +274,8 @@ def pilot_rows(connection, limit, tokenizer):
         completed.append(row["id"])
     before = connection.execute(text(VERSION_QUALITY_SQL + " WHERE v.id = ANY(:versions)"),
                                 {"watermark": WATERMARK_SQL, "versions": completed}).mappings().all() if completed else []
-    return rows, before, {"selected": len(candidates), "completed": len(rows), "errors": dict(errors)}
+    return rows, before, {"selected": len(candidates), "sha256_verified": verified,
+                          "completed": len(rows), "errors": dict(errors)}
 
 
 def load_tokenizer(model_dir):
@@ -310,6 +328,10 @@ def main():
             if args.pilot:
                 rows, before, result["pilot"] = pilot_rows(connection, args.pilot, load_tokenizer(args.model_dir))
                 result["pilot"]["before"] = summarize(before, official)
+                references = {row["id"]: keys[0] for row in before
+                              if len(keys := official_phone_keys(row, official)) == 1}
+                result["pilot"]["paired_before"] = summarize(before, official, reference_keys=references)
+                result["pilot"]["paired_after"] = summarize(rows, official, reference_keys=references)
             else:
                 rows = connection.execute(text(QUALITY_SQL), {"watermark": WATERMARK_SQL}).mappings().all()
         result["version_status"] = dict(Counter(row["status"] for row in rows))

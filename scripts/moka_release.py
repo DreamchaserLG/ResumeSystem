@@ -217,7 +217,7 @@ def main():
                     print(json.dumps({"offset":offset,"handled":len(rows),
                                       "completed":sum(x["status"]=="completed" for x in rows)}), flush=True)
             report, = summarize(rows)
-            report.update(offset=offset, seconds=round(monotonic()-started, 1),
+            report.update(batch=offset//500+1, offset=offset, seconds=round(monotonic()-started, 1),
                           used_134=sum(row.get("used_134",False) for row in rows),
                           errors=dict(Counter(row["reason"] for row in rows if "reason" in row)))
             target = args.reports / f"{offset:04d}.json"

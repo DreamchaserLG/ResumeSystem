@@ -1,14 +1,19 @@
 """只读核对现行解析版本与正式字段，试跑时仅输出聚合数据。"""
 from argparse import ArgumentParser
 from collections import Counter, defaultdict
+from contextlib import redirect_stdout
 from hashlib import file_digest
+import hmac
 import json
 import os
+from pathlib import Path
+from random import Random
 import re
 from statistics import median
-from time import perf_counter
+import sys
+from time import perf_counter, time
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from sqlalchemy import text
@@ -66,7 +71,7 @@ def official_data():
     import pymysql
 
     counts = Counter()
-    source, portraits = {}, []
+    source, portraits, conflicting_phones = {}, [], set()
     # 两张库的明细只在本进程内参与比较。
     with pymysql.connect(host="10.162.0.134", port=13306, user="resume",
                          password=os.environ["RESUME_AUTHORITY_PASSWORD"], database="resume_ai",
@@ -89,8 +94,13 @@ def official_data():
                 portrait = portrait.strip()
                 portraits.append(portrait)
             if key := phone(mobile):
-                source.setdefault(key, {**values, "portrait": has_portrait})
-    counts["unique_phone"] = len(source)
+                previous = source.setdefault(key, {**values, "portrait": has_portrait})
+                if any(previous[field] != value for field, value in values.items()):
+                    conflicting_phones.add(key)
+                previous["portrait"] |= has_portrait
+    for key in conflicting_phones:
+        del source[key]
+    counts.update({"unique_phone": len(source), "conflicting_phone": len(conflicting_phones)})
     return dict(counts), source, list(dict.fromkeys(portraits))
 
 
@@ -205,7 +215,7 @@ def pilot_chunks(document, records, tokenizer, fields):
             yield from make_chunks(tokenizer, rows)
 
 
-def pilot_rows(connection, limit, tokenizer):
+def pilot_rows(connection, limit, tokenizer, *, offset=0, progress=False):
     from app.core.resume_pipeline import prepare_extraction
     from app.core.storage import open_file
     from app.core.vector_index import FIELD_LABELS
@@ -227,11 +237,13 @@ def pilot_rows(connection, limit, tokenizer):
           AND EXISTS (SELECT 1 FROM application a JOIN ftp_catalog_file f
                       ON f.application_id=a.id AND f.present
                       WHERE a.active_version_id=v.id AND a.pending_version_id IS NULL AND a.deleted_at IS NULL)
-        ORDER BY md5(v.document_id::text || '/20261204'),v.id LIMIT :limit
-    """), {"limit": limit}).mappings().all()
+        ORDER BY md5(v.document_id::text || '/20261204'),v.id LIMIT :limit OFFSET :offset
+    """), {"limit": limit, "offset": offset}).mappings().all()
     rows, completed, errors = [], [], Counter()
     verified = 0
-    for row in candidates:
+    for index, row in enumerate(candidates, 1):
+        if progress and (index == 1 or index % 5 == 0):
+            print(f"pilot {index}/{len(candidates)} started, {len(rows)} completed", file=sys.stderr, flush=True)
         try:
             path = open_file(row["object_key"])
             with open(path, "rb") as original:
@@ -241,7 +253,7 @@ def pilot_rows(connection, limit, tokenizer):
             verified += 1
             started = perf_counter()
             pages = row["region_pages"]
-            region_pages = {int(page) for page in pages} if all(p and p.isdigit() for p in pages) else None
+            region_pages = {int(page) for page in pages} if pages and all(p and p.isdigit() for p in pages) else None
             document, avatars = parse_resume_source(path, row["mime_type"], region_pages=region_pages)
             document.meta["original_filename"] = row["original_filename"]
             records = prepare_extraction(connection, document)
@@ -279,8 +291,6 @@ def pilot_rows(connection, limit, tokenizer):
 
 
 def load_tokenizer(model_dir):
-    from pathlib import Path
-
     from tokenizers import Tokenizer
 
     from scripts.backfill_retrieval import verify_model_files
@@ -301,32 +311,133 @@ def load_tokenizer(model_dir):
     return tokenize
 
 
+def summarize_pilot_privately(connection, limit, tokenizer, key, *, offset=0):
+    rows, before, pilot = pilot_rows(connection, limit, tokenizer, offset=offset, progress=True)
+    groups = defaultdict(list)
+    for row in rows:
+        groups[row["path"]].append(row)
+
+    def opaque(row):
+        return {
+            "id": row["id"],
+            "phone": sorted({fingerprint(key, "phone", value) for raw in row["phones"] if (value := phone(raw))}),
+            "name": fingerprint(key, "name", normalized(row["name"])),
+            "school": fingerprint(key, "school", normalized(row["school"])),
+            "companies": sorted({fingerprint(key, "company", value) for raw in row["companies"]
+                                 if (value := normalized(raw))}),
+        }
+
+    return {"pilot": pilot, "before": summarize(before, {}), "after": summarize(rows, {}),
+            "timings": {"before": [row["duration_ms"] for row in before if row["duration_ms"] is not None],
+                        "after": [row["duration_ms"] for row in rows],
+                        "by_path": {path: [row["duration_ms"] for row in group] for path, group in groups.items()}},
+            "by_path": {path: summarize(group, {}) for path, group in sorted(groups.items())},
+            "opaque_before": [opaque(row) for row in before], "opaque_after": [opaque(row) for row in rows]}
+
+
+def fingerprint(key, field, value):
+    return hmac.digest(key, f"{field}:{value}".encode(), "sha256").hex() if value else None
+
+
+def compare_private_pilot(report, official, key):
+    fields = ("name", "school", "company")
+    by_phone = {fingerprint(key, "phone", mobile): {field: fingerprint(key, field, row[field]) for field in fields}
+                for mobile, row in official.items()}
+    before = {r["id"]: r for r in report.pop("opaque_before")}
+    after = {r["id"]: r for r in report.pop("opaque_after")}
+    paired = {}
+    for version, row in before.items():
+        if version in after and len(row["phone"]) == 1 and row["phone"][0] in by_phone:
+            paired[version] = by_phone[row["phone"][0]]
+
+    def aggregate(rows):
+        totals = {field: Counter(compared=0, match=0) for field in fields}
+        for version, expected in paired.items():
+            row = rows[version]
+            for field, total in totals.items():
+                if expected[field]:
+                    total["compared"] += 1
+                    actual = row["companies"] if field == "company" else [row[field]]
+                    total["match"] += expected[field] in actual
+        return {field: {**total, "rate": total["match"] / total["compared"] if total["compared"] else None}
+                for field, total in totals.items()}
+
+    report["paired_official"] = {"cohort": len(paired), "rule": "exact_normalized_work_company_and_same_baseline_phone",
+                                 "before": aggregate(before), "after": aggregate(after)}
+
+
+def portrait_report(portraits, limit):
+    expiry = Counter(known_expiry=0, expired=0)
+    now = time()
+    for url in portraits:
+        try:
+            query = urlsplit(url).query
+        except ValueError:
+            continue
+        values = {key.lower(): values for key, values in parse_qs(query).items()}
+        expires = values.get("expires", [""])[0]
+        if expires.isdigit():
+            expiry["known_expiry"] += 1
+            expiry["expired"] += int(expires) < now
+    sample = Random(20261204).sample(portraits, min(limit, len(portraits)))
+    access = Counter(map(portrait_access, sample))
+    return {**expiry, "sampled": len(sample), "outcomes": dict(access),
+            "sampled_expired_rate": access["expired"] / len(sample) if sample else None}
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument("--pilot", type=int, choices=[50], help="在内存试跑已批准批次的 50 份原件")
+    parser.add_argument("--pilot", type=int, choices=range(1, 51), metavar="1..50", help="试跑原件数，最多 50 份")
+    parser.add_argument("--pilot-offset", type=int, default=0, help="分批试跑时在固定样本次序中的偏移")
     parser.add_argument("--model-dir", default=os.getenv("EMBED_MODEL_DIR", "/models/bge-m3"),
                         help="试跑使用的 BGE-M3 分词文件目录")
     parser.add_argument("--portrait-sample", type=int, default=0, help="免应用凭据请求头像链接的抽样数量")
     parser.add_argument("--authority-only", action="store_true", help="仅核对正式库字段覆盖与头像链接")
+    parser.add_argument("--pilot-key-file", type=Path, help="两端试跑比对使用的一次性 32 字节十六进制摘要密钥文件")
+    parser.add_argument("--compare-pilot", type=Path, help="读取私密的试跑摘要并只输出正式库对照汇总")
     args = parser.parse_args()
-    if args.authority_only and args.pilot:
+    if (args.authority_only or args.compare_pilot) and args.pilot:
         parser.error("仅核对正式库时不能执行解析试跑")
     if args.portrait_sample < 0:
         parser.error("头像抽样数量须大于或等于 0")
+    if args.pilot_offset < 0 or args.pilot_offset and (not args.pilot or args.pilot_offset + args.pilot > 50):
+        parser.error("试跑偏移与数量必须落在固定的 50 份样本内")
+    if args.compare_pilot and not args.pilot_key_file:
+        parser.error("对照试跑摘要需要一次性密钥文件")
+    if args.pilot_key_file and not (args.pilot or args.compare_pilot):
+        parser.error("一次性密钥仅用于试跑或两端对照")
+    if args.pilot_key_file:
+        try:
+            key = bytes.fromhex(args.pilot_key_file.read_text().strip())
+        except (OSError, ValueError):
+            parser.error("无法读取十六进制密钥文件")
+        if len(key) != 32:
+            parser.error("摘要密钥必须为 32 字节")
+        if args.pilot:
+            with redirect_stdout(sys.stderr), owner_engine.connect() as connection:
+                connection.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+                result = summarize_pilot_privately(connection, args.pilot, load_tokenizer(args.model_dir), key,
+                                                   offset=args.pilot_offset)
+            print(json.dumps(result, ensure_ascii=False))
+            return
     covered, official, portraits = official_data()
+    if args.compare_pilot:
+        result = json.loads(args.compare_pilot.read_text())
+        compare_private_pilot(result, official, key)
+        result.pop("timings", None)
+        result["source_authority"] = covered
+        result["portrait_check"] = portrait_report(portraits, args.portrait_sample)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
     result = {"authority": covered}
     if args.portrait_sample:
-        from random import Random
-
-        sample = Random(20261204).sample(portraits, min(args.portrait_sample, len(portraits)))
-        access = Counter(map(portrait_access, sample))
-        result["portrait_sample"] = {"sampled": len(sample), "outcomes": dict(access),
-                                     "expired_rate": access["expired"] / len(sample) if sample else None}
+        result["portrait_sample"] = portrait_report(portraits, args.portrait_sample)
     if not args.authority_only:
         with owner_engine.connect() as connection:
             connection.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
             if args.pilot:
-                rows, before, result["pilot"] = pilot_rows(connection, args.pilot, load_tokenizer(args.model_dir))
+                rows, before, result["pilot"] = pilot_rows(connection, args.pilot, load_tokenizer(args.model_dir),
+                                                           offset=args.pilot_offset)
                 result["pilot"]["before"] = summarize(before, official)
                 references = {row["id"]: keys[0] for row in before
                               if len(keys := official_phone_keys(row, official)) == 1}

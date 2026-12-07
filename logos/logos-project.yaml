@@ -40,6 +40,12 @@ resource_index:
     desc: subfolder-folder-permissions 创建的 database 基线
   - path: logos/resources/test/core-S03-test-cases.md
     desc: subfolder-folder-permissions 创建的 test 基线
+  - path: logos/resources/prd/3-technical-plan/2-scenario-implementation/core-S04-moka-source-priority.md
+    desc: moka-source-priority 创建的 scenario 基线
+  - path: logos/resources/prd/3-technical-plan/3-deployment/core-04-moka-source-priority.md
+    desc: moka-source-priority 创建的 deployment 基线
+  - path: logos/resources/test/core-S04-test-cases.md
+    desc: moka-source-priority 创建的 test 基线
 conventions:
   - 遵循 OpenLogos 三层推进模型（Why → What → How）
   - 每次变更必须先创建 logos/changes/ 变更提案

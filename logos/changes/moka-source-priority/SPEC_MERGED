@@ -1,0 +1,55 @@
+{
+  "type": "merge_complete",
+  "completed_at": "2026-12-07T01:42:58.455Z",
+  "test_change_set": {
+    "schema": "openlogos/test-change-set@1",
+    "change": "moka-source-priority",
+    "module": "core",
+    "source": "semantic-before-after-diff",
+    "changed_test_ids": [
+      "ST-S04-04",
+      "ST-S04-05",
+      "ST-S04-06",
+      "UT-S04-12",
+      "UT-S04-13",
+      "UT-S04-14",
+      "UT-S04-15",
+      "UT-S04-16"
+    ],
+    "removed_test_ids": [],
+    "targets": [
+      {
+        "target_path": "logos/resources/test/core-S04-test-cases.md",
+        "before_sha256": null,
+        "after_sha256": "dcac555a2b3ee23daf82cb4e524f01357c29f2eed5ad50d2177af182c83106fd"
+      }
+    ],
+    "sha256": "sha256:33fb1c3921daa590e33671fd648099a3944fcd8c9e07b01f67d11e02300b3f23"
+  },
+  "merge_baseline": {
+    "schema": "openlogos/merge-baseline@1",
+    "delta_digest": "sha256:56e60cc780724ed64c5533f70dba7b3c9f1b0081c40b7c769c8f6806d1ff69c6",
+    "targets": [
+      {
+        "path": "logos/resources/prd/3-technical-plan/2-scenario-implementation/core-S04-moka-source-priority.md",
+        "mode": "CREATE",
+        "before": null,
+        "after_sha256": "77ed56584e0e9f08c3426eb5ada45cf44353720dea7b452114db92f7ad2733c0"
+      },
+      {
+        "path": "logos/resources/prd/3-technical-plan/3-deployment/core-04-moka-source-priority.md",
+        "mode": "CREATE",
+        "before": null,
+        "after_sha256": "0756e795fbc5ad1c5f9e1c82512a61b3778c606909145932b62e276a9fc11b4c"
+      },
+      {
+        "path": "logos/resources/test/core-S04-test-cases.md",
+        "mode": "CREATE",
+        "before": null,
+        "after_sha256": "dcac555a2b3ee23daf82cb4e524f01357c29f2eed5ad50d2177af182c83106fd"
+      }
+    ],
+    "prototypes": []
+  },
+  "amendments": []
+}

@@ -55,7 +55,7 @@ class Correction(BaseModel):
     action: Literal["correct", "dismiss"]
     value: str | None = Field(default=None, max_length=2000)
     reason: str = Field(min_length=1, max_length=300)
-    source_span_no: int | None = Field(default=None, gt=0)
+    source_span_no: int | None = Field(default=None, ge=0)
 
 
 class StageInput(BaseModel):

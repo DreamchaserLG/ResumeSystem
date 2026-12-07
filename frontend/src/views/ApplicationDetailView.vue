@@ -211,8 +211,10 @@ async function showPreview() {
       <section v-if="evidenceOpen" class="rs-card rs-panel">
         <h2>字段与原文证据</h2>
         <p v-if="!detail.evidence.length" class="rs-muted">{{ fullLoaded ? '当前版本暂无可查看的字段证据。' : '正在加载。' }}</p>
-        <div class="rs-evidence"><article v-for="entry in detail.evidence" :id="'span-' + entry.span_no" :key="entry.record_no + ':' + entry.field_key + ':' + entry.span_no">
-          <strong>{{ label(entry.field_key) }}</strong> · {{ locationText(entry.locator) }}
+        <div class="rs-evidence"><article v-for="entry in detail.evidence" :id="entry.span_no > 0 ? 'span-' + entry.span_no : undefined" :key="entry.record_no + ':' + entry.field_key + ':' + entry.span_no">
+          <strong>{{ label(entry.field_key) }}</strong>
+          <span v-if="entry.extraction_method === 'moka'"> · 134 来源字段</span>
+          <span v-else> · {{ locationText(entry.locator) }}</span>
           <span v-if="entry.extraction_method === 'manual'"> · 已人工核对</span>
           <p>{{ entry.text }}</p>
           <button v-if="editableEvidence.has(entry.field_key)" type="button" class="rs-button" @click="select({

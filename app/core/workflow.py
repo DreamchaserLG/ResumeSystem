@@ -75,7 +75,10 @@ def schedule_parse(version_id, *, bulk=False):
 
 def apply_correction(connection, version_id, record_no, key, value, action, *, replay=False, source_span_no=None):
     params = {"v": version_id, "r": record_no, "key": key}
-    kind = connection.execute(text("SELECT kind FROM resume_record WHERE version_id=:v AND record_no=:r"), params).scalar_one_or_none()
+    record = connection.execute(text("""
+        SELECT kind,moka_source_fields FROM resume_record WHERE version_id=:v AND record_no=:r
+    """), params).one_or_none()
+    kind = record.kind if record else None
     issue = connection.execute(text("""
         SELECT span_no FROM resume_field_issue WHERE version_id=:v AND record_no=:r AND field_key=:key
     """), params).one_or_none()
@@ -85,7 +88,10 @@ def apply_correction(connection, version_id, record_no, key, value, action, *, r
         SELECT min(span_no) FROM resume_evidence_link WHERE version_id=:v AND record_no=:r AND field_key=:key
     """), params).scalar_one()
     blank_name = kind == "profile" and key == "profile.name" and action == "correct"
-    if not replay and issue is None and has_evidence is None and not (kind == "extension" and key == "extension" or blank_name):
+    verified_field = bool(record and key in record.moka_source_fields)
+    if not replay and issue is None and has_evidence is None and not (
+        kind == "extension" and key == "extension" or blank_name or verified_field
+    ):
         raise HTTPException(404, "复核事项不存在")
     if source_span_no is not None and connection.execute(text("""
         SELECT 1 FROM resume_evidence_link WHERE version_id=:v AND record_no=:r AND field_key=:key AND span_no=:span

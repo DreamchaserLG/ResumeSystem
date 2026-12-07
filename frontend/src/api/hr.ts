@@ -99,7 +99,7 @@ export function locationText(loc: Evidence['locator'] | null) {
 export const loadJobs = () => api.get<{ items: Job[] }>('/jobs').then(r => r.items)
 
 export interface ResumeTag {
-  id: string; type: 'degree' | 'school' | 'experience' | 'domain' | 'capability' | 'language'; value: string; filterable: boolean
+  id: string; type: 'degree' | 'school' | 'experience' | 'domain' | 'capability' | 'language' | 'student'; value: string; filterable: boolean
 }
 export interface ResumeCard {
   id: number; version_id: number | null; job_id: number | null; job_title: string; name: string | null

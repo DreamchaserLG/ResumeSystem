@@ -262,6 +262,45 @@ def warm_transfer_match(session, departments, application_id, job_id) -> bool:
     return workspace_matches(session, departments, [row], policy, allowed, end_month()).get(application_id) is not None
 
 
+def enrolled_versions(session, versions):
+    """按可核验的教育时间区间判断当前在读。"""
+    if not versions:
+        return set()
+    return set(session.execute(text("""
+        SELECT DISTINCT e.version_id
+        FROM resume_education e JOIN resume_record r USING(version_id,record_no)
+        CROSS JOIN (SELECT (now() AT TIME ZONE 'Asia/Shanghai')::date AS today) current_day
+        WHERE e.version_id=ANY(CAST(:versions AS bigint[]))
+          AND e.start_date <= current_day.today
+          AND (
+              current_day.today <= CASE
+                 WHEN e.end_period_raw ~ '^[0-9]{4}[-./年][0-9]{1,2}月?$'
+                 THEN (date_trunc('month',e.end_date) + interval '1 month - 1 day')::date
+                 ELSE e.end_date
+              END
+              OR (e.end_date IS NULL
+                  AND lower(btrim(e.end_period_raw)) IN ('至今','今','现在','在读','present','current'))
+          )
+          AND (
+              'education.period'=ANY(r.moka_source_fields)
+              OR EXISTS (
+                  SELECT 1 FROM resume_evidence_link el
+                  JOIN resume_source_span s USING(version_id,span_no)
+                  WHERE el.version_id=e.version_id AND el.record_no=e.record_no
+                    AND el.field_key='education.period' AND NOT s.is_sensitive
+                    AND el.start_offset>=0 AND el.end_offset>el.start_offset
+                    AND el.end_offset<=char_length(s.raw_text)
+                    AND (s.ocr_confidence IS NULL OR s.ocr_confidence>=.9)
+              )
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM resume_field_issue i
+              WHERE i.version_id=e.version_id AND i.record_no=e.record_no
+                AND i.field_key='education.period'
+          )
+    """), {"versions": versions}).scalars())
+
+
 def cards(session, auth, request, *, show_match=False, card_matches=False, talent_pool=False, talent_status=None,
           talent_entered_month=None, talent_onboarded_month=None, talent_id=None,
           ranked_ids=None, unassigned_only=False, compact=False, defer_matches=None):
@@ -629,6 +668,10 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
         scored = workspace_matches(session, auth.departments, applications, policy, allowed, params["end_month"])
     match_legacy = card_matches and not talent_pool and request.sort != "relevance"
     matches = _card_matches(session, rows, preview("skill.name")) if match_legacy and ("skill.name", "filter") in allowed else {}
+    enrolled = set()
+    if preview("education.period"):
+        versions = [row["version_id"] for row in rows if row["version_id"] is not None]
+        enrolled = enrolled_versions(session, versions)
     response = []
     for row in rows:
         item = dict(row)
@@ -648,6 +691,8 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
         item["stage"] = stage(item.pop("recruitment_stage"), item.pop("interview_round_id"), item.pop("interview_round_name"))
         item["page_count"] = item["page_count"] or int(item["legacy_preview"])
         item["tags"] = []
+        if item["version_id"] in enrolled:
+            item["tags"].append({"id":"student:enrolled","type":"student","value":"应届生","filterable":False})
         for category, column in (("degree","degrees"),("school","schools"),("domain","domains")):
             if preview(field_map[category]):
                 for value in item[column]:

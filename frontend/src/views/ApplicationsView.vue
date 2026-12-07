@@ -80,7 +80,7 @@ const candidateOverview=computed(()=>{
   return {
     education,degree:highest?label(highest):'',major:education&&valueFor('education.major',education.record_no),
     role:targetRoleLabel(row.target_role), summary:formatResumeText(evidence.filter(item=>item.field_key==='profile.summary')),
-    tags:profile.tags.filter(item=>['language','capability','domain'].includes(item.type)),skills,profile,
+    tags:profile.tags.filter(item=>['student','language','capability','domain'].includes(item.type)),skills,profile,
     skillText:formatResumeText(evidence.filter(item=>item.field_key==='skill.description')),
     extraText:formatResumeText(evidence.filter(item=>item.field_key==='source.unassigned')),
   }

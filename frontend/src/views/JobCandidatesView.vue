@@ -68,8 +68,7 @@ function degreeLine(tags:ResumeCard['tags']) {
 function experienceText(tags:ResumeCard['tags']) {
   const tag=tags.find(tag=>tag.type==='experience')
   const months=tag?Number(tag.value):NaN
-  if(!Number.isFinite(months) || months<0) return ''
-  if(months===0) return '应届生'
+  if(!Number.isFinite(months) || months<=0) return ''
   if(months<12) return '1 年以内'
   return Math.floor(months/12)+' 年工作经验'
 }
@@ -347,7 +346,7 @@ onBeforeUnmount(()=>{requestSequence++;reportSequence++;releaseAvatars()})
                     <button type="button" class="candidate-name" @click.stop="openProfile(row.id)">{{ row.name || '申请 #'+row.id }}</button>
                     <span v-if="degreeLine(row.tags)" class="degree-inline">{{ degreeLine(row.tags) }}</span>
                   </div>
-                  <small>{{ [targetRoleLabel(row.target_role) || row.job_title, experienceText(row.tags)].filter(Boolean).join(' · ') || '—' }}</small>
+                  <small>{{ [targetRoleLabel(row.target_role) || row.job_title, row.tags.find(tag=>tag.type==='student')?.value, experienceText(row.tags)].filter(Boolean).join(' · ') || '—' }}</small>
                 </div>
               </div>
               <div class="candidate-progress">

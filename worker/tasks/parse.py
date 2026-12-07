@@ -15,6 +15,7 @@ from sqlalchemy import text
 
 from app.core.db import owner_engine
 from app.core.extraction import private_card_fields
+from app.core.moka_name import apply_verified_fields
 from app.core.resume_pipeline import insert, prepare_extraction, publish, write_extraction
 from app.core.storage import save_preview
 from app.core.workflow import ReviewReplayError, replay_reviews
@@ -228,6 +229,7 @@ def _process_resume(version_id: int):
                 return {"ok": True, "already_processed": True}
             pipeline.emit_spans(pd, version_id, cn)
             write_extraction(cn, version_id, records)
+            apply_verified_fields(cn, version_id)
             replay_reviews(cn, version_id)
             page_rows = []
             for index, content, photo in pages:

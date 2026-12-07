@@ -108,6 +108,10 @@ def apply_correction(connection, version_id, record_no, key, value, action, *, r
             WHERE version_id=:v AND record_no=:r
         """), {**params, "correct": action=="correct", "value":value})
         return
+    connection.execute(text("""
+        UPDATE resume_record SET moka_source_fields=array_remove(moka_source_fields,:key)
+        WHERE version_id=:v AND record_no=:r AND :key=ANY(moka_source_fields)
+    """), params)
     if action == "dismiss":
         nullable = {
             "profile.name":("resume_profile","name"),"profile.city":("resume_profile","city"),

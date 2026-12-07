@@ -21,7 +21,7 @@ DETAILS = {
 }
 COPY_TABLES = {
     "resume_source_span": ("span_no", "span_kind", "raw_text", "locator", "extraction_method", "is_sensitive", "ocr_confidence", "reading_order"),
-    "resume_record": ("record_no", "kind", "review_anchor"),
+    "resume_record": ("record_no", "kind", "review_anchor", "moka_source_id", "moka_source_fields"),
     **{table: ("record_no", *columns) for table, columns in DETAILS.values()},
     "resume_evidence_link": ("record_no", "field_key", "span_no", "start_offset", "end_offset"),
     "resume_field_issue": ("record_no", "field_key", "span_no", "reason"),

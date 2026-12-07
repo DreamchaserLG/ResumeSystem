@@ -43,10 +43,13 @@ class SearchInput(BaseModel):
 
 def _trusted(alias, key):
     return f"""
-      EXISTS (SELECT 1 FROM resume_evidence_link e JOIN resume_source_span s USING(version_id,span_no)
+      (EXISTS (SELECT 1 FROM resume_evidence_link e JOIN resume_source_span s USING(version_id,span_no)
         WHERE e.version_id={alias}.version_id AND e.record_no={alias}.record_no
           AND e.field_key='{key}' AND NOT s.is_sensitive AND s.span_kind <> 'photo'
           AND e.start_offset >= 0 AND e.end_offset > e.start_offset AND e.end_offset <= char_length(s.raw_text))
+      OR EXISTS (SELECT 1 FROM resume_record r
+        WHERE r.version_id={alias}.version_id AND r.record_no={alias}.record_no
+          AND '{key}'=ANY(r.moka_source_fields)))
       AND NOT EXISTS (SELECT 1 FROM resume_field_issue i WHERE i.version_id={alias}.version_id
         AND i.record_no={alias}.record_no AND i.field_key='{key}')
     """
@@ -277,6 +280,32 @@ def read_evidence(session, version, policy, record=None, *, display=False, legac
             entry = dict(row)
             del entry["source_text"], entry["end_offset"]
             result.append({**entry, "text": value})
+    if display:
+        source_fields = session.execute(text("""
+            SELECT r.record_no, source.field_key, source.value
+            FROM resume_record r
+            LEFT JOIN resume_profile p USING(version_id,record_no)
+            LEFT JOIN resume_education e USING(version_id,record_no)
+            LEFT JOIN resume_work w USING(version_id,record_no)
+            CROSS JOIN LATERAL (VALUES
+                ('profile.name',p.name),
+                ('education.school_raw',e.school_raw),('education.degree_level',e.degree_level),
+                ('education.major',e.major),
+                ('education.period',concat_ws(' — ',e.start_period_raw,e.end_period_raw)),
+                ('work.company',w.company),('work.title',w.title),
+                ('work.period',concat_ws(' — ',w.start_period_raw,w.end_period_raw))
+            ) source(field_key,value)
+            JOIN field_usage_policy policy ON policy.field_key=source.field_key
+               AND policy.purpose='preview' AND policy.policy_version=:p AND policy.allowed
+            JOIN field_definition f ON f.field_key=source.field_key AND f.status='active'
+            WHERE r.version_id=:v AND (CAST(:r AS integer) IS NULL OR r.record_no=:r)
+              AND source.field_key=ANY(r.moka_source_fields)
+              AND nullif(btrim(source.value),'') IS NOT NULL
+            ORDER BY r.record_no,source.field_key
+        """), {"p":policy,"v":version,"r":record}).mappings()
+        result.extend({"record_no":row["record_no"],"field_key":row["field_key"],"text":row["value"],
+                       "extraction_method":"moka","span_no":0,"reading_order":0,"start_offset":0,
+                       "locator":{},"ocr_confidence":None} for row in source_fields)
     return result
 
 

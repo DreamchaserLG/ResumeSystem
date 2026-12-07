@@ -1,0 +1,60 @@
+{
+  "schema": "openlogos/test-slice-manifest@1",
+  "change": "moka-source-priority",
+  "module": "core",
+  "task_fingerprint": "sha256:9b170405e58119cf31e528f5666fcc4d8e010ba7690c7d62eda2c8e139214f93",
+  "spec_fingerprint": "sha256:554ae8a0ef38c7c91cb6a6d1186187375e4c678252afc1743a3923af876aa9ee",
+  "generated_at": "2026-12-07T01:47:22.769Z",
+  "slices": [
+    {
+      "slice_id": "slice-name",
+      "task_text": "按原件绑定发布来源姓名、回退和校订（UT-S04-12、UT-S04-13、UT-S04-16、ST-S04-04、ST-S04-05）",
+      "owned_test_ids": [
+        "UT-S04-12",
+        "UT-S04-13",
+        "UT-S04-16",
+        "ST-S04-04",
+        "ST-S04-05"
+      ],
+      "runner_selectors": [
+        "UT-S04-12",
+        "UT-S04-13",
+        "UT-S04-16",
+        "ST-S04-04",
+        "ST-S04-05"
+      ],
+      "spec_targets": [
+        "logos/resources/test/core-S04-test-cases.md"
+      ]
+    },
+    {
+      "slice_id": "slice-education-work",
+      "task_text": "按字段合并教育与任职（UT-S04-14、UT-S04-15）",
+      "owned_test_ids": [
+        "UT-S04-14",
+        "UT-S04-15"
+      ],
+      "runner_selectors": [
+        "UT-S04-14",
+        "UT-S04-15"
+      ],
+      "spec_targets": [
+        "logos/resources/test/core-S04-test-cases.md"
+      ]
+    },
+    {
+      "slice_id": "slice-batch",
+      "task_text": "验证批量发布及准确率（ST-S04-06）",
+      "owned_test_ids": [
+        "ST-S04-06"
+      ],
+      "runner_selectors": [
+        "ST-S04-06"
+      ],
+      "spec_targets": [
+        "logos/resources/test/core-S04-test-cases.md"
+      ]
+    }
+  ],
+  "verify_scope": "baseline"
+}

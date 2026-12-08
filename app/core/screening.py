@@ -356,15 +356,18 @@ def read_evidence_batch(session, targets, policy):
               if version is not None and record is not None}
     if not wanted:
         return {}
-    versions = sorted({version for version, _ in wanted})
+    targets_json = json.dumps([{"version_id": v, "record_no": r} for v, r in sorted(wanted)])
     rows = session.execute(text("""
         SELECT e.version_id, e.record_no,e.field_key,e.span_no,s.reading_order,e.start_offset AS start_offset,
             s.locator,s.extraction_method,s.ocr_confidence,
             s.raw_text AS source_text,e.end_offset AS end_offset
-        FROM resume_evidence_link e JOIN resume_source_span s USING(version_id,span_no)
+        FROM jsonb_to_recordset(CAST(:targets AS jsonb))
+               AS t(version_id bigint, record_no integer)
+        JOIN resume_evidence_link e ON e.version_id=t.version_id AND e.record_no=t.record_no
+        JOIN resume_source_span s USING(version_id,span_no)
         JOIN field_usage_policy p ON p.field_key=e.field_key AND p.purpose='preview' AND p.policy_version=:p AND p.allowed
         JOIN field_definition f ON f.field_key=e.field_key AND f.status='active'
-        WHERE e.version_id=ANY(CAST(:versions AS bigint[])) AND NOT s.is_sensitive AND s.span_kind<>'photo'
+        WHERE NOT s.is_sensitive AND s.span_kind<>'photo'
           AND e.start_offset >= 0 AND e.end_offset > e.start_offset
           AND e.end_offset <= char_length(s.raw_text)
           AND (e.field_key<>'skill.description' OR EXISTS (
@@ -373,7 +376,7 @@ def read_evidence_batch(session, targets, policy):
               AND skill.allowed AND d.status='active'
           ))
         ORDER BY e.version_id,e.record_no,s.reading_order,e.span_no,e.start_offset,e.field_key
-    """), {"p": policy, "versions": versions}).mappings()
+    """), {"p": policy, "targets": targets_json}).mappings()
     grouped = {}
     for row in rows:
         key = (row["version_id"], row["record_no"])

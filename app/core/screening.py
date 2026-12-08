@@ -228,7 +228,7 @@ def _rank(session, auth, inputs, policy, groups):
             with owner_engine.connect() as cn:
                 hits = [dict(row) for row in cn.execute(text(f"""
                     SELECT DISTINCT ON (p.version_id) p.version_id AS version_id,
-                           p.record_no AS record_no, {scoring} AS score
+                           p.record_no AS record_no, {'+'.join(scoring)} AS score
                     FROM resume_search_record p {joins}
                     WHERE p.policy_version=:policy
                       AND p.version_id=ANY(CAST(:versions AS bigint[]))

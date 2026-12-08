@@ -208,19 +208,25 @@ def _rank(session, auth, inputs, policy, groups):
     if groups and inputs.same_experience:
         for rule, column in experience:
             match_conditions.append(rule.format(record=f" AND {column}=p.record_no"))
+    matched = ""
     if groups:
         joins = ("JOIN resume_record r USING(version_id,record_no) LEFT JOIN resume_work w USING(version_id,record_no)"
                  if inputs.section else "")
         section = ("AND CASE WHEN w.employment_type='internship' THEN 'internship' ELSE r.kind END=:section"
                    if inputs.section else "")
-        best = f"""LEFT JOIN LATERAL (
-            SELECT p.record_no, {'+'.join(scoring)} AS score
+        # 一次性扫出所有命中记录，再按 version 取最优；避免对每条申请执行一次相关子查询。
+        matched = f"""matched AS MATERIALIZED (
+            SELECT p.version_id, p.record_no, {'+'.join(scoring)} AS score
             FROM resume_search_record p {joins}
-            WHERE a.hard=1 AND p.version_id=a.version_id AND p.policy_version=:policy
+            WHERE p.policy_version=:policy
               {section}
               AND {' AND '.join(match_conditions)}
-            ORDER BY score DESC,p.record_no LIMIT 1
-        ) hit ON true"""
+        ), best_hit AS MATERIALIZED (
+            SELECT DISTINCT ON (version_id) version_id, record_no, score
+            FROM matched
+            ORDER BY version_id, score DESC, record_no
+        )"""
+        best = "LEFT JOIN best_hit hit ON hit.version_id=a.version_id AND a.hard=1"
         no_text = "WHEN hit.record_no IS NULL THEN 'no_text'"
     else:
         best = "CROSS JOIN (SELECT NULL::integer AS record_no,0 AS score) hit"
@@ -234,7 +240,7 @@ def _rank(session, auth, inputs, policy, groups):
             WHERE {VISIBLE} AND (CAST(:job AS bigint) IS NULL OR a.job_id=:job)
         ), hard AS MATERIALIZED (
             SELECT a.*, CASE WHEN a.extractor_version IS NULL THEN 0 ELSE {hard} END AS hard FROM scoped a
-        ), ranked AS (
+        ){', ' + matched if matched else ''}, ranked AS (
             SELECT a.*, hit.record_no,coalesce(hit.score,0) AS score,
                    CASE WHEN a.hard=-1 THEN 'reject' WHEN a.hard=0 THEN 'review'
                      {no_text} ELSE 'match' END AS result FROM hard a {best}

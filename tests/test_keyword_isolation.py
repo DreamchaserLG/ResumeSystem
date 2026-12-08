@@ -1,4 +1,6 @@
-"""在独立数据库验证旧关键词与语义预筛的部门隔离。"""
+"""仅限测试库。验证部门隔离，并清理每次运行的临时数据。"""
+from hashlib import sha256
+import os
 from secrets import token_urlsafe
 from unittest.mock import patch
 from uuid import uuid4
@@ -6,13 +8,63 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
-from app.core.db import owner_engine
+from app.core.auth import SESSION_PREFIX
+from app.core.cache import get_redis
+from app.core.config import get_settings
+from app.core.db import engine, owner_engine
 from app.core.security import hash_password
 from app.core.vector_index import MODEL_VERSION, SLICE_VERSION
 from app.main import app
 
 
-def test_ST_S02_10_keyword_and_semantic_department_isolation():
+TEST_DATABASE = "resume_keyword_test"
+REDIS_MARKER = "rs:qa:keyword-isolation"
+
+
+def _require_test_environment():
+    message = "仅限测试库：需要 APP_ENV=test、专用 PostgreSQL 和已标记的隔离 Redis"
+    marker = os.environ.get("RESUME_KEYWORD_TEST_RUN_ID")
+    if (
+        get_settings().app_env != "test"
+        or not marker
+        or any(bind.url.database != TEST_DATABASE for bind in (owner_engine, engine))
+    ):
+        raise RuntimeError(message)
+    for bind in (owner_engine, engine):
+        with bind.connect() as connection:
+            if connection.execute(text("SELECT current_database()")).scalar_one() != TEST_DATABASE:
+                raise RuntimeError(message)
+    if get_redis().get(REDIS_MARKER) != marker:
+        raise RuntimeError(message)
+
+
+def _cleanup_test_data(candidate, seed):
+    user_ids = [row[2] for row in seed]
+    params = {
+        "candidate": candidate,
+        "users": user_ids,
+        "applications": [row[3] for row in seed],
+        "documents": [row[6] for row in seed],
+    }
+    try:
+        cache = get_redis()
+        for email, _, user, *_ in seed:
+            cache.delete(f"{SESSION_PREFIX}{user}", "rs:login:attempts:" + sha256(email.encode()).hexdigest())
+            for key in cache.scan_iter(match=f"rs:card-keyword:v3:{user}:*"):
+                cache.delete(key)
+    finally:
+        with owner_engine.begin() as connection:
+            connection.execute(text("DELETE FROM audit_log WHERE actor_id=ANY(:users)"), params)
+            connection.execute(text("DELETE FROM department_admin WHERE user_id=ANY(:users)"), params)
+            connection.execute(text("DELETE FROM application WHERE id=ANY(:applications)"), params)
+            connection.execute(text("DELETE FROM resume_version WHERE document_id=ANY(:documents)"), params)
+            connection.execute(text("DELETE FROM resume_document WHERE id=ANY(:documents)"), params)
+            connection.execute(text("DELETE FROM candidate WHERE id=:candidate"), params)
+            connection.execute(text("DELETE FROM app_user WHERE id=ANY(:users)"), params)
+
+
+def _run_keyword_department_isolation():
+    _require_test_environment()
     key = uuid4().hex
     base = "/api/v1/hr/resume-cards/search?workspace_view=true"
     seed = []
@@ -78,53 +130,63 @@ def test_ST_S02_10_keyword_and_semantic_department_isolation():
                 INSERT INTO resume_chunk_embedding(chunk_id,model_version,input_hash,embedding)
                 VALUES(:chunk,:model,:key,CAST(:vector AS vector))
             """),args)
-            seed.append((email,secret,args["user"],application_id,job,department))
-    with TestClient(app) as client:
-        headers=[]
-        for email,password,_,_,_,_ in seed:
-            response=client.post("/api/v1/auth/login",json={"email":email,"password":password})
-            assert response.status_code==200,response.status_code
-            headers.append({"X-Session-Token":response.json()["token"]})
+            seed.append((email,secret,args["user"],application_id,job,department,args["document"]))
+    try:
+        with TestClient(app) as client:
+            headers=[]
+            for email,password,*_ in seed:
+                response=client.post("/api/v1/auth/login",json={"email":email,"password":password})
+                assert response.status_code==200,response.status_code
+                headers.append({"X-Session-Token":response.json()["token"]})
 
-        def ids(i,body,total):
-            response=client.post(base,headers=headers[i],json=body)
-            assert response.status_code==200,response.status_code
-            result=response.json()
-            assert result["total"]==total,(i,body,result["total"])
-            return [item["id"] for item in result["items"]]
+            def ids(i,body,total):
+                response=client.post(base,headers=headers[i],json=body)
+                assert response.status_code==200,response.status_code
+                result=response.json()
+                assert result["total"]==total,(i,body,result["total"])
+                return [item["id"] for item in result["items"]]
 
-        for i,(email,password,user_id,own_app,own_job,own_department) in enumerate(seed):
-            other=1-i
-            for _ in range(2):
-                assert ids(i,{"query":"隔离共同词","size":1},1)==[own_app]
-            assert ids(i,{"query":"隔离共同词 隔离独有词"+str(i)},1)==[own_app]
-            assert ids(i,{"query":"隔离共同词","page":2,"size":1},1)==[]
-            assert ids(i,{"query":"隔离独有词"+str(other)},0)==[]
-            assert ids(i,{"query":"隔离共同词","job_id":seed[other][4]},0)==[]
-            assert ids(i,{"query":"隔离共同词","department_id":seed[other][5]},0)==[]
-            assert ids(i,{"semantic_query":f"隔离测试姓名{i}"},1)==[own_app]
-            assert ids(i,{"semantic_query":f"隔离测试姓名{other}"},0)==[]
+            for i,(_,_,_,own_app,*_) in enumerate(seed):
+                other=1-i
+                for _ in range(2):
+                    assert ids(i,{"query":"隔离共同词","size":1},1)==[own_app]
+                assert ids(i,{"query":"隔离共同词 隔离独有词"+str(i)},1)==[own_app]
+                assert ids(i,{"query":"隔离共同词","page":2,"size":1},1)==[]
+                assert ids(i,{"query":"隔离独有词"+str(other)},0)==[]
+                assert ids(i,{"query":"隔离共同词","job_id":seed[other][4]},0)==[]
+                assert ids(i,{"query":"隔离共同词","department_id":seed[other][5]},0)==[]
+                assert ids(i,{"semantic_query":f"隔离测试姓名{i}"},1)==[own_app]
+                assert ids(i,{"semantic_query":f"隔离测试姓名{other}"},0)==[]
 
-        def encode(values, **kwargs):
-            return {value:vectors[int(value[-1])] for value in values}
+            def encode(values, **kwargs):
+                return {value:vectors[int(value[-1])] for value in values}
 
-        from app.core.semantic_search import _role_query_vector
-        _role_query_vector.cache_clear()
-        try:
-            with patch("app.core.semantic_search.encode_queries",side_effect=encode):
-                for i in range(2):
-                    assert ids(i,{"semantic_query":f"vectorcheck{i}"},1)==[seed[i][3]]
-                    assert ids(i,{"semantic_query":f"vectorcheck{1-i}"},0)==[]
-        finally:
+            from app.core.semantic_search import _role_query_vector
             _role_query_vector.cache_clear()
-        with owner_engine.begin() as cn:
-            cn.execute(text("DELETE FROM department_admin WHERE user_id=:id"),{"id":seed[0][2]})
-            cn.execute(text("UPDATE app_user SET perm_version=perm_version+1 WHERE id=:id"),{"id":seed[0][2]})
-        revoked=client.post(base,headers=headers[0],json={"query":"隔离共同词","size":1})
-        assert revoked.status_code==401
-        assert ids(1,{"query":"隔离共同词","size":1},1)==[seed[1][3]]
+            try:
+                with patch("app.core.semantic_search.encode_queries",side_effect=encode):
+                    for i in range(2):
+                        assert ids(i,{"semantic_query":f"vectorcheck{i}"},1)==[seed[i][3]]
+                        assert ids(i,{"semantic_query":f"vectorcheck{1-i}"},0)==[]
+            finally:
+                _role_query_vector.cache_clear()
+            with owner_engine.begin() as cn:
+                cn.execute(text("DELETE FROM department_admin WHERE user_id=:id"),{"id":seed[0][2]})
+                cn.execute(text("UPDATE app_user SET perm_version=perm_version+1 WHERE id=:id"),{"id":seed[0][2]})
+            revoked=client.post(base,headers=headers[0],json={"query":"隔离共同词","size":1})
+            assert revoked.status_code==401
+            assert ids(1,{"query":"隔离共同词","size":1},1)==[seed[1][3]]
+    finally:
+        _cleanup_test_data(subject, seed)
+
+
+def test_ST_S02_10_keyword_and_semantic_department_isolation():
+    if get_settings().app_env != "test" or not os.environ.get("RESUME_KEYWORD_TEST_RUN_ID"):
+        import pytest
+        pytest.skip("仅限已预置的隔离测试库")
+    _run_keyword_department_isolation()
 
 
 if __name__=="__main__":
-    test_ST_S02_10_keyword_and_semantic_department_isolation()
+    _run_keyword_department_isolation()
     print("ST-S02-10 PASS: two real logins, shared candidate isolation, keyword and vector checks, cache, paging and revocation")

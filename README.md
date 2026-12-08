@@ -88,3 +88,7 @@ python -m scripts.backfill_retrieval --follow --model-dir ../models/bge-m3 --emb
 仓库只承载代码。演示数据（11 个部门、24 个岗位、403 份简历的原件、脱敏预览、结构化字段、原文证据，以及数据库快照）含真实候选人信息，按内部途径单独交付，不随仓库发布。
 
 拿到数据包后，把它放回 `resume/`、`showcase/storage/` 和 `db/showcase.sql.gz` 三处，再执行 `make showcase` 即可载入并打开岗位与候选人。数据集构成、恢复方式与重建步骤见 [演示数据集](docs/演示数据集.md)。
+
+## 软件开发过程
+
+需求、设计、实现、验收、发布和版本命名见[软件开发过程索引](docs/软件开发过程/README.md)。

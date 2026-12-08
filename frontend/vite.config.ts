@@ -1,6 +1,7 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import { fileURLToPath, URL } from 'node:url'
+import release from './release-version.json'
 
 export default defineConfig({
   plugins: [
@@ -9,8 +10,8 @@ export default defineConfig({
       name: 'release-revision',
       apply: 'build',
       generateBundle() {
-        const revision = process.env.RESUME_RELEASE_REVISION || 'development'
-        this.emitFile({ type:'asset', fileName:'release.json', source:JSON.stringify({revision}) })
+        const revision = process.env.RESUME_RELEASE_REVISION || release.revision
+        this.emitFile({ type:'asset', fileName:'release.json', source:JSON.stringify({...release,revision}) })
       },
     },
   ],

@@ -41,10 +41,13 @@ APPLICATION_SOURCE = """
     LEFT JOIN job_interview_round ir ON ir.id=a.interview_round_id
 """
 VERSION_FIELDS = "v.status AS parse_status,v.extractor_version,v.fail_reason"
-BASE = f"""
-    SELECT {APPLICATION_FIELDS},{VERSION_FIELDS} FROM {APPLICATION_SOURCE}
+LIST_FIELDS = f"""
+    SELECT {APPLICATION_FIELDS},{VERSION_FIELDS}
+    FROM page a LEFT JOIN job j ON j.id=a.job_id CROSS JOIN search_state st
+    LEFT JOIN job_interview_round ir ON ir.id=a.interview_round_id
     LEFT JOIN resume_version v ON v.id=coalesce(a.pending_version_id,a.active_version_id,a.submitted_version_id)
-    WHERE {VISIBLE} AND st.singleton
+        AND v.id=ANY(ARRAY(SELECT coalesce(p.pending_version_id,p.active_version_id,p.submitted_version_id) FROM page p))
+    WHERE st.singleton ORDER BY a.id DESC
 """
 
 
@@ -224,8 +227,12 @@ def create_capability_tag(body: CapabilityTagInput, auth: AuthContext = Depends(
 def applications(job_id: int | None = None, offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=100),
                  auth: AuthContext = Depends(require_recruitment_access)):
     with _scope(auth) as s:
-        rows = s.execute(text(BASE + """
-            AND (CAST(:j AS bigint) IS NULL OR a.job_id=:j) ORDER BY a.id DESC LIMIT :count OFFSET :offset
+        s.execute(text("SET LOCAL jit=off"))
+        rows = s.execute(text(f"""
+            WITH page AS MATERIALIZED (
+                SELECT a.* FROM application a WHERE {VISIBLE} AND (CAST(:j AS bigint) IS NULL OR a.job_id=:j)
+                ORDER BY a.id DESC LIMIT :count OFFSET :offset
+            ) {LIST_FIELDS}
         """), {"deps": auth.departments, "j": job_id, "count": limit+1, "offset": offset}).mappings().all()
     return {"items": [dict(r) for r in rows[:limit]], "has_more": len(rows)>limit}
 
@@ -511,14 +518,19 @@ def review_queue(offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=1
                  job_id: int | None = Query(default=None, gt=0), department_id: int | None = Query(default=None, gt=0),
                  auth: AuthContext = Depends(require_recruitment_access)):
     with _scope(auth) as s:
-        rows = s.execute(text(BASE + """
-            AND (CAST(:job AS bigint) IS NULL OR a.job_id=:job)
-            AND (CAST(:department AS bigint) IS NULL OR a.handling_department_id=:department)
-            AND (EXISTS (SELECT 1 FROM resume_field_issue i JOIN field_usage_policy p USING(field_key)
-                 WHERE i.version_id=a.active_version_id AND p.policy_version=st.policy_version
-                   AND p.purpose='preview' AND p.allowed)
-                OR EXISTS (SELECT 1 FROM resume_extra_value x WHERE x.version_id=a.active_version_id AND NOT x.reviewed AND x.field_key IS NULL))
-            ORDER BY a.id DESC LIMIT :n OFFSET :offset
+        s.execute(text("SET LOCAL jit=off"))
+        rows = s.execute(text(f"""
+            WITH page AS MATERIALIZED (
+                SELECT a.* FROM application a CROSS JOIN search_state st WHERE {VISIBLE} AND st.singleton
+                AND (CAST(:job AS bigint) IS NULL OR a.job_id=:job)
+                AND (CAST(:department AS bigint) IS NULL OR a.handling_department_id=:department)
+                AND (EXISTS (SELECT 1 FROM resume_field_issue i JOIN field_usage_policy p USING(field_key)
+                     WHERE i.version_id=a.active_version_id AND p.policy_version=st.policy_version
+                       AND p.purpose='preview' AND p.allowed)
+                    OR EXISTS (SELECT 1 FROM resume_extra_value x WHERE x.version_id=a.active_version_id
+                               AND NOT x.reviewed AND x.field_key IS NULL))
+                ORDER BY a.id DESC LIMIT :n OFFSET :offset
+            ) {LIST_FIELDS}
         """), {"deps": auth.departments, "n": limit+1, "offset": offset,"job":job_id,"department":department_id}).mappings().all()
     return {"items": [dict(r) for r in rows[:limit]], "has_more": len(rows)>limit}
 

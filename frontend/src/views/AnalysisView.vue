@@ -20,7 +20,7 @@ function toggleHistory() {
   if (mobileHistoryOpen.value) mobileHistoryOpen.value=false
   else historyCollapsed.value=!historyCollapsed.value
 }
-const directory=ref<JobDirectory>({items:[],departments:[],companies:[]})
+const directory=ref<JobDirectory>({items:[],departments:[],companies:[],filter_departments:[],filter_job_ids:[]})
 const question=ref('')
 const department=ref<number>()
 const job=ref<number>()
@@ -110,7 +110,7 @@ function flash(message:string) {
   if(noticeTimer)clearTimeout(noticeTimer)
   noticeTimer=setTimeout(()=>{notice.value=''},2200)
 }
-function departmentName(id?:number) {return directory.value.departments.find(item=>item.id===id)?.name}
+function departmentName(id?:number) {return directory.value.filter_departments.find(item=>item.id===id)?.name}
 function sourceLabel(entry:Entry) {
   if(entry.model) return entry.model
   if(entry.source==='llm') return '模型'

@@ -1,13 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { CalendarOutline, ChevronBackOutline, ChatbubbleEllipsesOutline, PeopleOutline, TrashOutline } from '@vicons/ionicons5'
-import { ElButton, ElInput, ElMessage, ElPagination } from 'element-plus'
-import { api } from '@/api/client'
-import { dateLabel, degreeLabel, label, targetRoleLabel, type Job, type Options } from '@/api/hr'
-import { jobDirectory } from '@/api/recruiting'
+import { ElButton, ElInput, ElMessage, ElMessageBox, ElPagination } from 'element-plus'
+import { dateLabel, degreeLabel, label, resumeTagLabel, targetRoleLabel } from '@/api/hr'
+import { useJobFilters } from '@/composables/useJobFilters'
 import {
-  talentStatusOptions, searchTalent, talentWorkspace, addTalentFollowup, deleteTalentFollowup,
+  talentStatusOptions, searchTalent, talentWorkspace, addTalentFollowup, deleteTalentFollowup, removeTalent, downloadTalentArchive,
   scheduleTalentInterview, talentFollowups,
   type InterviewSchedule, type TalentResumeCard, type TalentStatusOption, type TalentFollowup, type TalentInterview, type TalentWorkspace,
 } from '@/api/talent'
@@ -20,15 +19,15 @@ import { filterSearchBody, type FilterSelection } from '@/components/ResumeFilte
 
 const auth = useAuthStore()
 const route = useRoute()
+const router = useRouter()
 const incomingTalent = computed(()=>{
   const id=route.query.talent
   return typeof id==='string' && /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id)) ? Number(id) : undefined
 })
 const focusTalent = ref(incomingTalent.value)
-const departments = ref<Options['departments']>([])
 const statuses = ref<TalentStatusOption[]>([])
 const searchQuery = ref('')
-const jobs = ref<Job[]>([])
+const { jobs, departments } = useJobFilters(cause=>{error.value=cause.message})
 const available = ref<string[]>([])
 const filters = ref<FilterSelection>({})
 const filterStatus = ref<string>()
@@ -68,10 +67,12 @@ const onboardingMonth = ref('')
 const currentMonth = () => new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit'}).format(new Date())
 const customStatus = ref('')
 const noteSaving = ref(false)
+const talentRemoving = ref(false)
 const composer = ref<HTMLElement>()
 const canPublish = computed(() => Boolean(noteBody.value.trim() || noteStatus.value)
   && (noteStatus.value !== 'custom' || Boolean(customStatus.value.trim()))
-  && (noteStatus.value !== 'hired' || Boolean(onboardingMonth.value && onboardingMonth.value<=currentMonth())))
+  && (noteStatus.value !== 'hired' || Boolean(onboardingMonth.value &&
+    (current.value?.archive_path || onboardingMonth.value<=currentMonth()))))
 
 function statusLabel(code: string, custom?: string | null) {
   if (code === 'custom') return custom || '自定义'
@@ -89,12 +90,12 @@ const workflowSteps = computed(() => [
 const basics = computed(() => {
   const row=current.value
   if (!row) return []
-  const degree=row.tags.find(item=>item.type==='degree')?.value
+  const degree=row.tags.find(item=>item.type==='degree')
   return [
-    {label:'来源岗位',value:row.job_id ? row.job_title : '部门简历库'},
+    {label:'来源',value:row.archive_path ? '入职归档' : row.job_id ? row.job_title : '部门简历库'},
     {label:'岗位匹配度',value:row.match_percent != null ? row.match_percent.toFixed(2)+'%' : row.match_pending ? '待评分' : null},
     {label:'求职意向',value:targetRoleLabel(row.target_role)},
-    {label:'最高学历',value:degree && degreeLabel(degree)},
+    {label:'最高学历',value:degree && (degree.inferred ? resumeTagLabel(degree) : degreeLabel(degree.value))},
     {label:'所在城市',value:row.city},
     {label:'入职月份',value:candidate.value?.onboarded_month?.slice(0,7)},
   ].filter(item=>item.value)
@@ -111,7 +112,8 @@ async function load() {
     const result = await searchTalent({
       ...filterSearchBody(filters.value), semantic_query:searchQuery.value || undefined,
       page:page.value, size:pageSize,
-    }, {status:filterStatus.value,enteredMonth:filters.value.enteredMonth,onboardedMonth:filters.value.onboardedMonth})
+    }, {status:filterStatus.value,enteredMonth:filterStatus.value==='hired' ? undefined : filters.value.enteredMonth,
+      onboardedMonth:filters.value.onboardedMonth})
     if (request !== listRequest) return
     total.value = result.total
     semanticDegraded.value = Boolean(result.semantic_degraded)
@@ -185,15 +187,42 @@ function searchCandidates(query: string) {
 function toggleStatus(code?: string) {
   clearFocusTalent()
   filterStatus.value = filterStatus.value === code ? undefined : code
-  if (filterStatus.value!=='hired' && filters.value.onboardedMonth) {
-    filters.value={...filters.value,onboardedMonth:undefined}
-  }
+  filters.value = filterStatus.value==='hired' ? {...filters.value,enteredMonth:undefined}
+    : {...filters.value,onboardedMonth:undefined}
   refreshFilters()
 }
 
 function selectTalent(row:TalentResumeCard) {
   if (focusTalent.value!==row.talent_id) clearFocusTalent()
   void pick(row)
+}
+
+async function removeCurrentTalent() {
+  const selected = current.value
+  if (!selected || talentRemoving.value) return
+  talentRemoving.value = true
+  try {
+    const name = selected.name || '申请 #' + selected.id
+    await ElMessageBox.confirm(`将「${name}」移出人才库？简历、跟进和面试记录会保留。`, '移出人才库', {
+      type:'warning', confirmButtonText:'移出', cancelButtonText:'取消',
+    })
+    await removeTalent(selected.talent_id)
+    if (pinned.value?.talent_id===selected.talent_id) clearFocusTalent()
+    list.value = list.value.filter(row=>row.talent_id!==selected.talent_id)
+    if (current.value?.talent_id===selected.talent_id) {
+      current.value=undefined
+      mobileDetails.value=false
+      detailRequest++
+    }
+    ElMessage.success('已移出人才库')
+    if (incomingTalent.value===selected.talent_id) {
+      await router.replace({query:{...route.query,talent:undefined}})
+    } else refreshFilters()
+  } catch (cause) {
+    if (cause!=='cancel' && cause!=='close') ElMessage.error((cause as Error).message)
+  } finally {
+    talentRemoving.value = false
+  }
 }
 
 async function pick(row: TalentResumeCard, reveal = true) {
@@ -227,6 +256,15 @@ async function pick(row: TalentResumeCard, reveal = true) {
     if (request === detailRequest) detailError.value = (cause as Error).message
   } finally {
     if (request === detailRequest) detailLoading.value = false
+  }
+}
+
+async function openArchiveOriginal() {
+  if(!current.value?.archive_path) return
+  try {
+    await downloadTalentArchive(current.value.talent_id)
+  } catch(error) {
+    detailError.value=(error as Error).message
   }
 }
 
@@ -339,10 +377,6 @@ async function saveInterview(values:InterviewSchedule) {
 onMounted(() => {
   void load()
   talentStatusOptions().then(result=>{statuses.value=result}).catch(cause=>{error.value=(cause as Error).message})
-  api.get<Options>('/hr/options').then(result=>{
-    departments.value = result.departments
-  }).catch(cause=>{error.value=(cause as Error).message})
-  jobDirectory().then(result=>{jobs.value=result.items}).catch(cause=>{error.value=(cause as Error).message})
 })
 onBeforeUnmount(()=>{listRequest++;detailRequest++})
 </script>
@@ -370,7 +404,8 @@ onBeforeUnmount(()=>{listRequest++;detailRequest++})
           <strong>候选人</strong>
           <CandidateFilterMenu title="筛选人才" :selected="filters" :available="available" :search-query="searchQuery"
             :jobs="jobs" :requires-department="auth.isSuperAdmin" :departments="auth.isSuperAdmin ? departments : []"
-            show-entered-month :show-onboarded-month="auth.isSuperAdmin && filterStatus==='hired'" @apply="applyFilters" @search="searchCandidates"/>
+            :show-entered-month="filterStatus!=='hired'" :show-onboarded-month="auth.isSuperAdmin && filterStatus==='hired'"
+            @apply="applyFilters" @search="searchCandidates"/>
         </header>
         <div ref="listScroll" class="talent-list" :aria-busy="loading">
           <CandidateListCard v-for="row in visibleList" :key="row.talent_id" :row="row" appearance="talent" :active="row.talent_id===current?.talent_id"
@@ -388,13 +423,14 @@ onBeforeUnmount(()=>{listRequest++;detailRequest++})
             <header class="talent-context-header">
               <button type="button" class="talent-mobile-back" aria-label="返回人才列表" @click="mobileDetails=false"><ChevronBackOutline/></button>
               <span class="talent-initial" aria-hidden="true">{{ current.name?.slice(0,2) || '简历' }}</span>
-              <div class="talent-identity"><h2>{{ current.name || '申请 #'+current.id }}</h2>
+              <div class="talent-identity"><h2>{{ current.name || (current.archive_path ? '入职归档' : '申请 #'+current.id) }}</h2>
                 <span class="talent-status" :style="{'--status-color':statusColor(current.talent_status)}">{{ statusLabel(current.talent_status,current.talent_status_label) }}</span>
-                <p class="talent-role">{{ current.job_id ? current.job_title : targetRoleLabel(current.target_role) || '部门简历库' }}</p>
+                <p class="talent-role">{{ current.archive_path ? '入职归档' : current.job_id ? current.job_title : targetRoleLabel(current.target_role) || '部门简历库' }}</p>
               </div>
               <div class="talent-context-actions">
                 <ElButton v-if="current.talent_status!=='hired'" type="primary" :icon="CalendarOutline" @click="openInterview">安排面试</ElButton>
                 <ElButton :icon="ChatbubbleEllipsesOutline" @click="goToComposer">写跟进</ElButton>
+                <ElButton type="danger" plain :loading="talentRemoving" @click="removeCurrentTalent">移出人才库</ElButton>
               </div>
               <nav class="talent-compact-tabs" aria-label="人才详情内容">
                 <button type="button" :aria-pressed="compactPanel==='resume'" @click="compactPanel='resume'">简历原文</button>
@@ -453,7 +489,7 @@ onBeforeUnmount(()=>{listRequest++;detailRequest++})
                   </div>
                   <ElInput v-if="noteStatus==='custom'" v-model="customStatus" maxlength="40" aria-label="自定义状态" placeholder="输入自定义状态"/>
                   <label v-if="noteStatus==='hired'" class="note-onboarding">实际入职月份
-                    <input v-model="onboardingMonth" type="month" min="1000-01" :max="currentMonth()"/>
+                    <input v-model="onboardingMonth" type="month" min="1000-01" :max="currentMonth()" :disabled="Boolean(current.archive_path)"/>
                   </label>
                   <ElInput v-model="noteBody" type="textarea" :rows="2" maxlength="1000" aria-label="跟进内容"
                     placeholder="输入跟进内容" @keydown.ctrl.enter.prevent="publishNote" @keydown.meta.enter.prevent="publishNote"/>
@@ -464,7 +500,11 @@ onBeforeUnmount(()=>{listRequest++;detailRequest++})
               </section>
             </div>
           </div>
-          <ResumeBook class="talent-reader" :resume="current" :pdf-original="candidate?.version_id===current.version_id && candidate?.original_mime_type==='application/pdf'" embedded/>
+          <section v-if="current.archive_path" class="talent-reader talent-block" aria-label="归档简历">
+            <h3>归档简历</h3><p class="hire-muted">{{ current.archive_path }}</p>
+            <ElButton @click="openArchiveOriginal">下载原件</ElButton>
+          </section>
+          <ResumeBook v-else class="talent-reader" :resume="current" :pdf-original="candidate?.version_id===current.version_id && candidate?.original_mime_type==='application/pdf'" embedded/>
         </div>
       </section>
       <section v-else class="talent-empty"><PeopleOutline aria-hidden="true"/><h2>暂无候选人</h2><p>可以从简历管理将候选人放入人才库。</p></section>

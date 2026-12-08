@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ExpandOutline, ContractOutline } from '@vicons/ionicons5'
 import { api } from '@/api/client'
 import type { ResumeCard } from '@/api/hr'
+import CandidateAvatar from './CandidateAvatar.vue'
 
 const props = defineProps<{ resume: ResumeCard; avatarUrl?: string; embedded?: boolean; pdfOriginal?: boolean; initialPage?: number }>()
 const emit = defineEmits<{ close: []; pageRatio: [ratio: number]; fullscreenChange: [active: boolean] }>()
@@ -10,16 +11,14 @@ const fullscreen = ref(false)
 const reader = ref<HTMLElement>()
 const readerBody = ref<HTMLElement>()
 const fullscreenButton = ref<HTMLButtonElement>()
-/* 嵌入式默认按宽度铺排（比“适合整页”更易读），全屏仍默认整页可见。 */
-const fitPage = ref(!props.embedded)
+const fitPage = ref(false)
 const zoom = ref(1)
-const widthFit = computed(()=>(props.embedded || fullscreen.value) && !fitPage.value)
+const widthFit = computed(()=>!fitPage.value)
 const paperStyle = computed(()=>({
   '--stage-ratio':frontRatio.value,
   ...(widthFit.value ? { width:`${Math.round(zoom.value*100)}%` } : {}),
 }))
 function setFullscreen(value: boolean) {
-  if (value) { fitPage.value=true; zoom.value=1 }
   fullscreen.value = value
   emit('fullscreenChange', value)
 }
@@ -109,7 +108,7 @@ watch([() => props.resume.id, () => props.resume.version_id, () => count.value >
   clear()
   const page = Math.min(Math.max(props.initialPage ?? 1, 1), count.value || 1)
   current.value = page; target.value = page
-  fitPage.value=true; zoom.value=1
+  fitPage.value=false; zoom.value=1
   if (!count.value || !props.resume.version_id) return
   const epoch = generation
   loading.value = true
@@ -120,7 +119,7 @@ watch([() => props.resume.id, () => props.resume.version_id, () => count.value >
   catch (e) { if (epoch === generation) error.value = (e as Error).message }
   finally { if (epoch === generation) loading.value = false }
 }, { immediate: true })
-watch([current, widthFit, ()=>props.resume.id],()=>readerBody.value?.scrollTo({top:0}),{flush:'post'})
+watch([current, widthFit, ()=>props.resume.id],()=>readerBody.value?.scrollTo({top:0,left:0}),{flush:'post'})
 onBeforeUnmount(clear)
 
 function finish() {
@@ -162,7 +161,7 @@ function turnPage() { return flip(current.value < count.value ? current.value + 
     <header>
       <div v-if="embedded && !fullscreen" class="reader-identity"><h2>简历原文</h2></div>
       <div v-else class="reader-identity">
-        <img v-if="avatarUrl" class="reader-avatar" :src="avatarUrl" alt="">
+        <CandidateAvatar v-if="avatarUrl || !resume.has_avatar" class="reader-avatar" :src="avatarUrl" :gender="resume.gender"/>
         <div><span class="reader-kicker">简历预览</span><h2 v-if="resume.name?.trim()">{{ resume.name }}</h2></div>
       </div>
       <div class="reader-actions"><RouterLink v-if="!embedded" :to="'/applications/' + resume.id">申请详情</RouterLink>
@@ -173,7 +172,7 @@ function turnPage() { return flip(current.value < count.value ? current.value + 
           <span>{{ Math.round(zoom*100) }}%</span>
           <button type="button" aria-label="放大简历" :disabled="zoom>=1.8" @click="zoomBy(.1)">+</button>
         </div>
-        <button v-if="embedded && !fullscreen && active && !pdfMode" type="button" class="reader-fit" :aria-pressed="fitPage"
+        <button v-if="active && !pdfMode" type="button" class="reader-fit"
           @click="toggleFit">{{ fitPage?'适合宽度':'适合整页' }}</button>
         <button ref="fullscreenButton" type="button" class="reader-close reader-expand" :aria-label="fullscreen ? '退出全屏' : '全屏预览'"
           :title="fullscreen ? '退出全屏' : '全屏预览'" @click="setFullscreen(!fullscreen)">
@@ -182,7 +181,7 @@ function turnPage() { return flip(current.value < count.value ? current.value + 
         <button v-if="!embedded || fullscreen" type="button" aria-label="关闭预览" class="reader-close" @click="fullscreen ? setFullscreen(false) : emit('close')">×</button></div>
     </header>
     <div ref="readerBody" class="reader-body">
-      <iframe v-if="pdfMode" class="original-pdf" :src="pdfUrl" title="简历 PDF 原件"></iframe>
+      <iframe v-if="pdfMode" class="original-pdf" :src="pdfUrl+'#view=FitH'" title="简历 PDF 原件"></iframe>
       <button v-else-if="active" type="button" class="paper" :class="{ turning, backwards }"
         :style="paperStyle"
         :disabled="count < 2 || loading || turning" :aria-label="count > 1 ? '翻到下一页' : '简历第一页'" @click="turnPage">
@@ -207,7 +206,7 @@ function turnPage() { return flip(current.value < count.value ? current.value + 
 header, footer { display:flex; justify-content:space-between; align-items:center; gap:10px; padding:12px 15px; }
 header { background:rgba(255,255,255,.97); border-bottom:1px solid var(--rs-border); }
 .reader-identity { display:flex; align-items:center; gap:9px; min-width:0; }
-.reader-avatar { width:36px; height:36px; object-fit:cover; border-radius:8px; flex:none; }
+.reader-avatar { width:36px; height:36px; border-radius:8px; flex:none; background:var(--rs-primary-soft); }
 header h2 { margin:1px 0 0; font-size:16px; overflow-wrap:anywhere; }
 .reader-expand { display:grid; place-items:center; }
 .reader-expand svg { width:17px; height:17px; }
@@ -249,9 +248,8 @@ header h2 { margin:1px 0 0; font-size:16px; overflow-wrap:anywhere; }
   border-radius:7px;cursor:pointer;font:inherit;transition:background-color var(--rs-motion-fast),border-color var(--rs-motion-fast)}
 .reader-fit:hover {background:var(--rs-primary-soft);border-color:#9ac7c1}
 .reader-width-fit .reader-body:has(.paper) {display:block;overflow:auto;scrollbar-width:thin;padding:10px 6px}
-/* 宽度模式限制单页最大宽度，避免超宽屏把一页 A4 拉成整屏巨幅。 */
 .reader-width-fit .paper {display:block;height:auto;aspect-ratio:var(--stage-ratio);
-  max-width:min(860px,100%);margin-inline:auto;container-type:normal}
+  margin-inline:auto;container-type:normal}
 .reader-width-fit .paper-face {width:100%;height:100%;aspect-ratio:auto;border-radius:5px;box-shadow:0 4px 14px #273e3c22}
 footer { padding-top:4px; font-size:13px; color:#475569; }
 footer small { color:#64748b; }

@@ -43,6 +43,11 @@ if settings.resume_ftp_host:
         "schedule": ftp_scan,
         "options": {"queue": "ftp_catalog", "expires": expires},
     }
+    celery_app.conf.beat_schedule["ftp-recruiting-folders"] = {
+        "task": "worker.sync_ftp_recruiting_folders",
+        "schedule": timedelta(seconds=settings.resume_ftp_directory_sync_seconds),
+        "options": {"queue": "ftp_catalog", "expires": settings.resume_ftp_directory_sync_seconds},
+    }
     celery_app.conf.beat_schedule["ftp-upload-reconcile"] = {
         "task": "worker.reconcile_ftp_uploads",
         "schedule": timedelta(minutes=1),

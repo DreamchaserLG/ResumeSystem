@@ -8,6 +8,7 @@ from sqlalchemy import text
 from app.api import statistics
 from app.core.auth import AuthContext, require_recruitment_access
 from app.core.db import owner_engine
+from app.core.ftp_structure import read_catalog_folders, recruiting_structure
 from app.main import app
 
 
@@ -25,12 +26,35 @@ def test_board_selection_period_status_and_scope(monkeypatch):
 
         monkeypatch.setattr(statistics, "rls_session", read)
 
+        def directory():
+            db.execute(text("RESET ROLE"))
+            try:
+                return recruiting_structure(*read_catalog_folders(db))
+            finally:
+                db.execute(text("SET LOCAL ROLE rs_app"))
+
+        monkeypatch.setattr("app.core.recruitment_board.refresh_recruiting_structure", directory)
+
+        def attach_folder(department, job):
+            root = f"测试看板目录-{uuid4().hex}"
+            db.execute(text("""
+                INSERT INTO ftp_catalog_folder(path,department_id,job_id)
+                VALUES (:root,:department,NULL),(:root || '/岗位',:department,:job)
+            """), {"root":root,"department":department,"job":job})
+            return root
+
         def create_job(name, department, status):
             return db.execute(text("INSERT INTO job(title,department_id,status) VALUES (:title,:dept,:status) RETURNING id"),
                               {"title": name, "dept": department, "status": status}).scalar_one()
 
         main = create_job("看板筛选岗位", 1, "open")
         other = create_job("另一部门岗位", 2, "closed")
+        attach_folder(1, main)
+        attach_folder(2, other)
+        extra_department = db.execute(text("INSERT INTO department(name) VALUES (:name) RETURNING id"),
+                                      {"name":f"看板部门-{uuid4()}"}).scalar_one()
+        temporary_job = create_job("临时目录岗位", extra_department, "paused")
+        db.execute(text("UPDATE job SET hidden=true WHERE id=:job"), {"job":temporary_job})
 
         school = db.execute(text("INSERT INTO school(canonical_name) VALUES (:name) RETURNING id"),
                             {"name": f"测试院校-{uuid4()}"}).scalar_one()
@@ -102,6 +126,21 @@ def test_board_selection_period_status_and_scope(monkeypatch):
             assert select("week", job_id=other, job_status="open")["selection"]["people"] == 0
             assert select("week", job_id=other, job_status="closed")["selection"]["people"] == 1
             assert "demographics" not in week
+            assert extra_department not in {item["id"] for item in week["options"]["departments"]}
+            root = attach_folder(extra_department, temporary_job)
+            with_hidden_job = select("week", department_id=extra_department)
+            assert with_hidden_job["scope"]["department_id"] == extra_department
+            assert temporary_job not in {item["id"] for item in with_hidden_job["options"]["jobs"]}
+            db.execute(text("UPDATE job SET hidden=false WHERE id=:job"), {"job":temporary_job})
+            added = select("week", department_id=extra_department)
+            assert added["scope"]["department_id"] == extra_department
+            assert extra_department in {item["id"] for item in added["options"]["departments"]}
+            assert temporary_job in {item["id"] for item in added["options"]["jobs"]}
+            db.execute(text("UPDATE ftp_catalog_folder SET present=false WHERE path IN (:path,:path || '/岗位')"), {"path":root})
+            moved = select("week", department_id=extra_department)
+            assert moved["scope"]["department_id"] is None
+            assert "department_unavailable" in moved["scope"]["adjustments"]
+            assert extra_department not in {item["id"] for item in moved["options"]["departments"]}
             db.execute(text("UPDATE job SET hidden=true WHERE id=:job"), {"job": main})
             hidden = select("week", department_id=1, job_id=main)
             assert "job_unavailable" in hidden["scope"]["adjustments"]

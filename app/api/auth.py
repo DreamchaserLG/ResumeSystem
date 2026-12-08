@@ -3,8 +3,11 @@
 登录即权限验证：邮箱 + 密码 → PBKDF2 校验 → 角色与部门集合由授权表算出（02 §1）。
 失败（密码错误/账号禁用）写 auth_fail 审计并统一返回 401，不区分具体原因（防枚举）。
 """
+from hashlib import sha256
+
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
+from redis.exceptions import RedisError
 from sqlalchemy import text
 
 from app.core.audit import write_audit
@@ -15,9 +18,17 @@ from app.core.auth import (
     require_auth,
 )
 from app.core.db import SessionLocal, owner_engine
+from app.core.cache import get_redis
 from app.core.security import verify_password
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+LOGIN_WINDOW = 60
+LOGIN_ATTEMPTS = 5
+COUNT_LOGIN = """
+local attempts = redis.call('INCR', KEYS[1])
+if attempts == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
+return {attempts, redis.call('TTL', KEYS[1])}
+"""
 
 
 class LoginIn(BaseModel):
@@ -37,6 +48,15 @@ class SessionOut(BaseModel):
 
 @router.post("/login")
 def login(body: LoginIn):
+    email = body.email.strip().lower()
+    key = "rs:login:attempts:" + sha256(email.encode()).hexdigest()
+    try:
+        cache = get_redis()
+        attempts, ttl = cache.eval(COUNT_LOGIN, 1, key, LOGIN_WINDOW)
+    except RedisError:
+        raise HTTPException(503, "登录服务暂不可用，请稍后重试") from None
+    if attempts > LOGIN_ATTEMPTS:
+        raise HTTPException(429, "登录尝试过多，请稍后重试", headers={"Retry-After": str(max(ttl, 1))})
     s = SessionLocal()
     try:
         row = s.execute(
@@ -44,7 +64,7 @@ def login(body: LoginIn):
                 "SELECT id, display_name, email, password_hash, status, perm_version"
                 " FROM app_user WHERE email = :e"
             ),
-            {"e": body.email.strip().lower()},
+            {"e": email},
         ).fetchone()
     finally:
         s.close()
@@ -61,7 +81,11 @@ def login(body: LoginIn):
         )
         raise HTTPException(status_code=401, detail="邮箱或密码错误")
 
-    # 角色与数据范围：超管不接触简历正文（02 §1）；部门 HR 计算授权部门集合
+    try:
+        cache.delete(key)
+    except RedisError:
+        pass
+    # 超管可按字段策略预览简历及证据。下载原件使用独立的授权流程。
     role = "super_admin" if _is_super_admin(row.id) else "dept_hr"
     departments = _departments_of(row.id)
     if role == "dept_hr" and not departments:

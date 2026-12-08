@@ -9,6 +9,10 @@ const props = defineProps<{
 }>()
 
 const total = computed(() => props.score?.total ?? props.percent)
+const contentLimited = computed(() => {
+  const score = props.score
+  return score?.content_cap != null && score.content_cap < (score.total_before_content_cap ?? score.total)
+})
 const matched = computed(() => [...new Set(props.matchedSkills)])
 const missing = computed(() => [...new Set(props.score?.missing_required_skills)])
 const dimensions = computed(() => {
@@ -39,6 +43,9 @@ const dimensions = computed(() => {
       <h3>岗位匹配度</h3>
       <strong v-if="total != null">{{ total.toFixed(2) }}<span>%</span></strong>
     </header>
+    <p v-if="contentLimited && score" class="match-content-limit">
+      有效工作与项目描述共 {{ score.content_experience_chars }} 字符，匹配度上限 {{ score.content_cap }}%
+    </p>
     <div v-if="matched.length || score?.skill_coverage === 0" class="match-skills">
       <h4>符合的核心技能</h4>
       <ul v-if="matched.length" class="skill-list">
@@ -72,6 +79,7 @@ const dimensions = computed(() => {
 .match-heading strong {color:#176c60;font-size:24px;line-height:1.2;font-variant-numeric:tabular-nums}
 .match-heading strong span {font-size:14px}
 .match-skills {margin-top:10px}
+.match-content-limit {margin:8px 0 0;color:#805919;font-size:12px;line-height:1.5}
 .match-skills :is(h4,p) {font-size:12px;line-height:1.5}
 .match-skills p {color:#4d6b72}
 .skill-list {display:flex;flex-wrap:wrap;gap:5px;margin:5px 0 0;padding:0;list-style:none}

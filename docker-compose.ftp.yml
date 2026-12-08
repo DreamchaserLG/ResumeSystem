@@ -16,6 +16,7 @@ x-task-env: &task-env
   APP_DATABASE_URL: postgresql://rs_app:${RS_APP_PASSWORD:-rs_app123}@pg:5432/${POSTGRES_DB:-resume}
   CELERY_BROKER_URL: redis://redis:6379/1
   CELERY_RESULT_BACKEND: redis://redis:6379/2
+  REDIS_URL: redis://redis:6379/0
   STORAGE_ROOT: /data/storage
 
 services:
@@ -28,6 +29,11 @@ services:
     volumes: ["${STORAGE_DIR:-./storage}:/data/storage"]
     command: ["celery", "-A", "worker.celery_app", "worker", "-Q", "ftp_catalog,ftp_uploads",
               "-n", "resume-ftp@%h", "-l", "info", "--concurrency=2", "--prefetch-multiplier=1"]
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A worker.celery_app inspect ping -d resume-ftp@$$(hostname) -t 4 | grep -q pong"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
     restart: unless-stopped
     depends_on:
       migrate: {condition: service_completed_successfully}
@@ -40,6 +46,7 @@ services:
       RESUME_FTP_HOST: ${RESUME_FTP_HOST:?Set the Windows FTP host}
       RESUME_FTP_SYNC_HOUR: ${RESUME_FTP_SYNC_HOUR:-2}
       RESUME_FTP_SYNC_MINUTE: ${RESUME_FTP_SYNC_MINUTE:-0}
+      RESUME_FTP_DIRECTORY_SYNC_SECONDS: ${RESUME_FTP_DIRECTORY_SYNC_SECONDS:-30}
     command: ["celery", "-A", "worker.celery_app", "beat", "-l", "info", "--schedule=/tmp/ftp-beat"]
     restart: unless-stopped
     depends_on:

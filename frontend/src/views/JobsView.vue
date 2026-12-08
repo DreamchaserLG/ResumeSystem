@@ -6,8 +6,10 @@ import { ElButton, ElDialog, ElDrawer, ElDropdown, ElDropdownMenu, ElDropdownIte
 import { api } from '@/api/client'
 import { dateLabel, jobStatusLabel, jobStatusOptions, type Job } from '@/api/hr'
 import { jobDirectory, type JobDirectory, type Recruiter } from '@/api/recruiting'
-import { createCatalogDepartment, createCatalogFolder, fetchCatalog, fetchSync, startCatalogSync, type CatalogFolder, type FtpCatalog } from '@/api/ftpCatalog'
+import { createCatalogDepartment, createCatalogFolder, fetchArchiveFiles, fetchCatalog, fetchSync, startCatalogSync, type ArchiveFile, type CatalogFolder, type FtpCatalog } from '@/api/ftpCatalog'
 import JobPostingDetails from '@/components/JobPostingDetails.vue'
+import OnboardingArchiveDialog from '@/components/OnboardingArchiveDialog.vue'
+import ResumeBatchImport from '@/components/ResumeBatchImport.vue'
 import { useAuthStore } from '@/stores/auth'
 
 type Node = { key:string; title:string; kind:'folder'|'job'; parent:string; departmentId?:number; job?:Job; folder?:CatalogFolder; childCount?:number }
@@ -27,7 +29,7 @@ let mounted = true
 onBeforeUnmount(()=>{ mounted=false; clearTimeout(syncTimer); clearInterval(refreshTimer); if(pageBack) pageBack.visible=false })
 const auth = useAuthStore()
 const route = useRoute()
-const directory = ref<JobDirectory>({items:[],departments:[],companies:[],recruiters:[]})
+const directory = ref<JobDirectory>({items:[],departments:[],companies:[],recruiters:[],filter_departments:[],filter_job_ids:[]})
 const search = ref('')
 const status = ref('')
 const kind = ref('')
@@ -62,9 +64,7 @@ const nodes = computed(()=>{
   const jobs = new Map(directory.value.items.map(job=>[job.id,job]))
   const rows = new Map<string,Node>()
   for (const folder of catalog.value.folders) {
-    if (folder.path==='新百公司' && !folder.job_id) continue
-    const parentPath = folder.path.slice(0,Math.max(0,folder.path.lastIndexOf('/')))
-    const parent = parentPath && parentPath!=='新百公司' ? 'ftp:'+parentPath : ''
+    const parent = folder.parent_path ? 'ftp:'+folder.parent_path : ''
     const title = folder.path.split('/').at(-1) ?? folder.path
     if (folder.job_id) {
       const job = jobs.get(folder.job_id)
@@ -75,13 +75,6 @@ const nodes = computed(()=>{
       rows.set(key,{key,title,kind:'folder',parent,folder,departmentId:folder.department_id ?? undefined})
     }
   }
-  if (!(catalog.value.enabled && (rows.size || catalog.value.synced_at))) {
-    for (const job of directory.value.items) {
-      const dept='department:'+job.department_id
-      if (!rows.has(dept)) rows.set(dept,{key:dept,title:job.department_name,kind:'folder',parent:'',departmentId:job.department_id})
-      rows.set('job:'+job.id,{key:'job:'+job.id,title:job.title,kind:'job',parent:dept,job})
-    }
-  }
   /* 只统计岗位行（绑定为岗位的目录）数量：未绑定的子文件夹与名单目录（如「2026入职」）不算「N 个岗位」。
      字段名避开 ElTable 树形表格保留的 children。 */
   const tally = new Map<string, number>()
@@ -90,6 +83,21 @@ const nodes = computed(()=>{
   return rows
 })
 const current = computed(()=>nodes.value.get(location.value))
+const archivePath = computed(()=>auth.isSuperAdmin && current.value?.folder?.archive_level==='month'
+  ? current.value.folder.path : undefined)
+const archiveFiles = ref<ArchiveFile[]>([])
+const archiveLoading = ref(false)
+const archiveError = ref('')
+const archiveImport = ref<{path:string;mode:'single'|'batch'}>()
+const archiveOpen = ref(false)
+const archiveUploading = ref(false)
+const onboardingOpen = ref(false)
+const archiveYear = computed(()=>current.value?.folder?.archive_level==='year'
+  ? Number.parseInt(current.value.title,10) : undefined)
+const requestedArchive = computed(()=>route.name==='jobs' && auth.isSuperAdmin && typeof route.query.archive==='string'
+  ? route.query.archive : undefined)
+let openedArchive: string | undefined
+let archiveRequest = 0
 const selectedSummary = computed(()=>directory.value.items.find(job=>job.id===selectedJob.value))
 const breadcrumbs = computed(()=>{
   const trail:Node[] = []
@@ -101,7 +109,7 @@ const breadcrumbs = computed(()=>{
   return trail
 })
 const canCreateFolder = computed(()=>!filteredMode.value &&
-  (location.value ? Boolean(current.value?.folder?.writable) : auth.isSuperAdmin))
+  (location.value ? Boolean(current.value?.folder?.writable && !current.value?.folder?.roster) : auth.isSuperAdmin))
 const canCreateJob = computed(()=>canCreateFolder.value && Boolean(location.value)
   && Boolean(current.value?.folder) && !current.value?.folder?.job_id
   && Boolean(current.value?.departmentId))
@@ -118,16 +126,57 @@ const visibleRows = computed(()=>{
 const visibleJobs = computed(()=>visibleRows.value.filter(row=>row.job))
 const visibleFolders = computed(()=>visibleRows.value.filter(row=>!row.job && !row.folder?.roster))
 const board = computed(()=>[
-  ...visibleRows.value.filter(row=>!row.job).sort((a,b)=>a.title.localeCompare(b.title,'zh-CN')),
+  ...visibleRows.value.filter(row=>!row.job).sort((left,right)=>{
+    const archiveOrder=Number(right.folder?.archive_level==='root')-Number(left.folder?.archive_level==='root')
+    return archiveOrder || left.title.localeCompare(right.title,'zh-CN',{numeric:true})
+  }),
   ...visibleJobs.value.slice((page.value-1)*pageSize.value,page.value*pageSize.value),
 ])
 watch([search,status,kind,category,processType,pageSize,location,()=>route.query],()=>{page.value=1})
 watch(()=>visibleJobs.value.length,total=>{page.value=Math.min(page.value,Math.max(1,Math.ceil(total/pageSize.value)))})
+async function loadArchiveFiles(path=archivePath.value) {
+  const request=++archiveRequest
+  archiveError.value=''
+  archiveLoading.value=Boolean(path)
+  if(!path) {
+    archiveFiles.value=[]
+    return
+  }
+  try {
+    const result=await fetchArchiveFiles(path)
+    if(request===archiveRequest) archiveFiles.value=result.items
+  } catch(error) {
+    if(request===archiveRequest) archiveError.value=(error as Error).message
+  } finally {
+    if(request===archiveRequest) archiveLoading.value=false
+  }
+}
+watch(archivePath,path=>{
+  archiveFiles.value=[]
+  void loadArchiveFiles(path)
+})
+function openArchiveImport(mode:'single'|'batch') {
+  if(!archivePath.value || archiveUploading.value) return
+  archiveImport.value={path:archivePath.value,mode}
+  archiveOpen.value=true
+}
+function archiveImported(path:string) {
+  if(path===archivePath.value) void loadArchiveFiles(path)
+}
 function openFolder(key:string) {
   location.value=key
   selectedJob.value=undefined
   search.value=status.value=kind.value=category.value=processType.value=''
 }
+watch([requestedArchive,nodes], ([path],[previous])=>{
+  if (path!==previous) openedArchive=undefined
+  if (!path || path===openedArchive) return
+  const node = nodes.value.get('ftp:'+path)
+  if (node?.folder?.archive_level==='month') {
+    openedArchive=path
+    openFolder(node.key)
+  }
+}, {immediate:true})
 function goUp() {
   if (selectedJob.value!==undefined) {
     selectedJob.value=undefined
@@ -191,7 +240,8 @@ function startRefresh(){
     if (document.hidden || !catalog.value.enabled || loading.value || syncing.value) return
     try {
       const latest=await fetchCatalog()
-      if (mounted && latest.synced_at!==catalog.value.synced_at) await load()
+      if (mounted && (latest.synced_at!==catalog.value.synced_at ||
+          JSON.stringify(latest.folders)!==JSON.stringify(catalog.value.folders))) await load()
     } catch {
       // 页面操作和手动同步会显示请求错误。
     }
@@ -202,11 +252,12 @@ onMounted(()=>{
   startRefresh()
 })
 onActivated(()=>{
-  /* 每次切换进入岗位管理都回到目录首页：不保留上次的文件夹层级、选中岗位与筛选条件。 */
-  location.value=''
-  selectedJob.value=undefined
-  search.value=status.value=kind.value=category.value=processType.value=''
-  page.value=1
+  if (requestedArchive.value) {
+    if(!loading.value) void load()
+  } else {
+    openFolder('')
+    page.value=1
+  }
   if(!refreshTimer) startRefresh()
   syncPageBack()
 })
@@ -274,9 +325,11 @@ async function saveFolder() {
   try {
     const details=isJob ? {...createForm, planned_headcount:createForm.planned_headcount || null,
       target_date:createForm.target_date || null} : undefined
+    const name=newName.value.trim()
+    const parent=current.value?.folder?.path ?? ''
     const created=type==='department'
-      ? await createCatalogDepartment(newName.value.trim())
-      : await createCatalogFolder(current.value?.folder?.path ?? '',newName.value.trim(),
+      ? await createCatalogDepartment(name)
+      : await createCatalogFolder(parent,name,
           isJob ? newDepartment.value ?? null : null,details)
     creating.value=undefined
     await load()
@@ -371,13 +424,19 @@ function dateText(value:string) {
         <span v-if="catalog.synced_at" class="hire-muted job-sync-time">最近同步 {{ dateText(catalog.synced_at) }}</span>
         <span v-else-if="!catalog.enabled" class="hire-muted job-create-note">未配置文件服务器，新建暂不可用</span>
         <div class="job-create-actions">
+          <template v-if="archivePath">
+            <ElButton :disabled="archiveUploading" @click="openArchiveImport('single')">导入简历</ElButton>
+            <ElButton type="primary" :disabled="archiveUploading" @click="openArchiveImport('batch')">批量导入</ElButton>
+          </template>
+          <ElButton v-else-if="auth.isSuperAdmin && (archiveYear || current?.folder?.archive_level==='root')"
+            type="primary" :disabled="archiveUploading" @click="onboardingOpen=true">入职归档与导入</ElButton>
           <ElButton v-if="canCreateFolder" :icon="FolderOpenOutline" :disabled="!catalog.enabled"
             @click="openCreate(location ? 'folder' : 'department')">新建文件夹</ElButton>
           <ElButton v-if="canCreateJob" type="primary" :icon="AddOutline" :disabled="!catalog.enabled"
             @click="openCreate('job')">新增岗位</ElButton>
         </div>
       </div>
-      <div class="hire-toolbar job-toolbar">
+      <div v-if="!current?.folder?.roster" class="hire-toolbar job-toolbar">
         <ElSelect v-model="processType" placeholder="招聘流程" clearable aria-label="招聘流程">
           <ElOption label="含面试流程" value="interview"/><ElOption label="不含面试流程" value="none"/>
         </ElSelect>
@@ -418,15 +477,24 @@ function dateText(value:string) {
           <small v-if="!selectedSummary.experience_tags.length">未设置</small>
         </div>
       </section>
-      <ElTable :data="board" row-key="key" size="default"
+      <p v-if="archivePath && archiveError" class="hire-error" role="alert">
+        {{ archiveError }} <ElButton text @click="loadArchiveFiles()">重试</ElButton>
+      </p>
+      <ElTable v-if="archivePath" :data="archiveFiles" row-key="filename" size="default" max-height="520"
+        :empty-text="archiveLoading?'正在加载归档简历…':'当前月份暂无归档简历'">
+        <ElTableColumn prop="filename" label="归档简历" min-width="220" show-overflow-tooltip/>
+        <ElTableColumn label="文件大小" width="120"><template #default="{row}">{{ (row.size/1024).toFixed(1) }} KB</template></ElTableColumn>
+      </ElTable>
+      <ElTable v-else :data="board" row-key="key" size="default"
         :row-class-name="({row}:{row:Node})=>row.kind==='job'?'job-row':'folder-row'"
-        :empty-text="loading?'正在加载岗位…':filteredMode?'没有符合条件的岗位':'此文件夹为空'"
+        :empty-text="loading?'正在加载岗位…':filteredMode?'没有符合条件的岗位':current?.folder?.roster?'当前归档目录没有子目录':'此文件夹为空'"
         @row-click="(row:Node)=>{ if (row.job) selectedJob=row.job.id; else openFolder(row.key) }">
         <ElTableColumn prop="title" label="岗位名称" min-width="205">
           <template #default="{row}">
             <button v-if="row.job" type="button" class="job-title hire-inline-button" @click.stop="selectedJob=row.job.id">{{ row.title }}</button>
             <button v-else type="button" class="folder-title hire-inline-button" @click.stop="openFolder(row.key)">
-              <FolderOpenOutline/>{{ row.title }}<small v-if="row.childCount" class="folder-count">{{ row.childCount }} 个岗位</small>
+              <FolderOpenOutline/>{{ row.title }}<small v-if="row.folder?.roster" class="folder-count">入职归档</small>
+              <small v-else-if="row.childCount" class="folder-count">{{ row.childCount }} 个岗位</small>
             </button>
           </template>
         </ElTableColumn>
@@ -462,12 +530,17 @@ function dateText(value:string) {
         </ElTableColumn>
       </ElTable>
       <footer class="job-footer">
-        <span class="hire-muted" v-if="visibleJobs.length || filteredMode">共 {{ visibleJobs.length }} 个岗位</span>
+        <span class="hire-muted" v-if="archivePath">共 {{ archiveFiles.length }} 份归档简历</span>
+        <span class="hire-muted" v-else-if="visibleJobs.length || filteredMode">共 {{ visibleJobs.length }} 个岗位</span>
         <span class="hire-muted" v-else>共 {{ visibleFolders.length }} 个目录</span>
         <ElPagination v-if="visibleJobs.length" v-model:current-page="page" v-model:page-size="pageSize" :page-sizes="[12,24,48]"
           :total="visibleJobs.length" layout="sizes, prev, pager, next" :pager-count="5" background small/>
       </footer>
     </section>
+    <ResumeBatchImport v-if="archiveImport" :key="archiveImport.path+':'+archiveImport.mode"
+      v-model="archiveOpen" :mode="archiveImport.mode" :jobs="[]" :archive-path="archiveImport.path"
+      @uploading="archiveUploading=$event" @archived="archiveImported"/>
+    <OnboardingArchiveDialog v-if="auth.isSuperAdmin" v-model="onboardingOpen" :year="archiveYear" @archived="archiveImported"/>
 
     <ElDrawer v-model="drawer" class="hire-drawer job-drawer" :size="'min(580px, 100vw)'"
       :title="drawerMode==='view'?'岗位详情':'编辑岗位'">
@@ -572,8 +645,8 @@ function dateText(value:string) {
         <template v-if="creating==='job'">
           <label>所属部门
             <ElSelect v-model="newDepartment" :disabled="Boolean(current?.departmentId)" placeholder="选择已有部门">
-              <ElOption v-for="department in directory.departments" :key="department.id"
-                :value="department.id" :label="department.company_name+' / '+department.name"/>
+              <ElOption v-for="department in directory.filter_departments" :key="department.id"
+                :value="department.id" :label="department.name"/>
             </ElSelect>
           </label>
           <div class="create-pair">

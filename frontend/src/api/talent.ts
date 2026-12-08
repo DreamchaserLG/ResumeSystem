@@ -14,7 +14,7 @@ export interface TalentCard {
 }
 
 export interface TalentPage { items: TalentCard[]; counts: Record<string,number>; total: number }
-export type TalentResumeCard = ResumeCard & { talent_id:number; talent_status:string; talent_updated_at:string }
+export type TalentResumeCard = ResumeCard & { talent_id:number; talent_status:string; talent_updated_at:string; archive_path?:string|null }
 export interface TalentSearchPage extends Omit<ResumeCardPage,'items'> {
   items: TalentResumeCard[]; counts: Record<string,number>
 }
@@ -52,6 +52,7 @@ export const listTalent = (params: { status?: string; capability?: string; depar
 
 export const talentDetail = (id: number) => api.get<TalentCard & { interviews: TalentInterview[] }>(`/talent/${id}`)
 export const talentWorkspace = (id: number) => api.get<TalentWorkspace>(`/talent/${id}/workspace`)
+export const downloadTalentArchive = (id:number) => api.download(`/talent/${id}/archive-original`)
 export const searchTalent = (body: object, filters:{status?:string; enteredMonth?:string; onboardedMonth?:string; talentId?:number}={}) => {
   const params = new URLSearchParams()
   if (filters.status) params.set('status', filters.status)
@@ -63,6 +64,8 @@ export const searchTalent = (body: object, filters:{status?:string; enteredMonth
 
 export const addTalent = (body: { application_id: number }) =>
   api.post<{ id: number; duplicate: boolean }>('/talent', body)
+
+export const removeTalent = (id: number) => api.delete(`/talent/${id}`)
 
 export const talentFollowups = (id: number, before?: number) =>
   api.get<{ items: TalentFollowup[]; next: number | null }>(`/talent/${id}/followups${before ? '?before=' + before : ''}`)

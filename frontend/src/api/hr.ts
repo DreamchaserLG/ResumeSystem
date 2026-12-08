@@ -99,8 +99,9 @@ export function locationText(loc: Evidence['locator'] | null) {
 export const loadJobs = () => api.get<{ items: Job[] }>('/jobs').then(r => r.items)
 
 export interface ResumeTag {
-  id: string; type: 'degree' | 'school' | 'experience' | 'domain' | 'capability' | 'language' | 'student'; value: string; filterable: boolean
+  id: string; type: 'degree' | 'school' | 'experience' | 'domain' | 'capability' | 'language' | 'student'; value: string; filterable: boolean; inferred?: boolean
 }
+export const resumeTagLabel = (tag: ResumeTag) => label(tag.value) + (tag.inferred ? '（按学校推断）' : '')
 export interface ResumeCard {
   id: number; version_id: number | null; job_id: number | null; job_title: string; name: string | null
   candidate_id: number; in_talent: boolean; talent_status: string | null
@@ -118,6 +119,7 @@ export interface ImportedResume { id: number; filename: string }
 
 export interface JobMatchScore {
   total:number; semantic:number; structured:number; education:number; experience:number|null; skill:number|null
+  total_before_content_cap?:number; content_cap?:number; content_experience_chars?:number|null
   semantic_weight:number; structured_weight:number
   semantic_by_family:Partial<Record<'work'|'project',number>>
   structured_weights:Record<'education'|'experience'|'skill',number>
@@ -132,7 +134,7 @@ export type RetrievalSource = 'title'|'reference'|'jd'|'reviewed'|'pending'
 export type RetrievalStatus = 'ranked'|'evidence_outside_recall'|'no_evidence'|'unindexed'|'needs_review'|'outside_requirements'
 export interface JobCandidatePage extends Omit<ResumeCardPage,'items'> {
   job: JobPostingReference & Pick<Job,'id'|'title'|'status'|'department_name'|'jd'|'requirements'|'required_skills'|'experience_tags'|'recruitment_start'|'recruitment_end'|'target_date'>
-  items: (ResumeCard & {match_percent:number|null; retrieval_status?:RetrievalStatus; skill_coverage?:number|null})[]
+  items: (ResumeCard & {match_percent:number|null; retrieval_status?:RetrievalStatus; skill_coverage?:number|null; snapshot_pending?:boolean})[]
   matched_requirements:number
   unassigned_total:number
   retrieval?:{source:RetrievalSource; eligible:number; indexed:number}

@@ -65,8 +65,11 @@
 .el-button { font-weight: 580; transition: transform var(--rs-motion-fast) var(--rs-ease), box-shadow var(--rs-motion-fast), border-color var(--rs-motion-fast), background-color var(--rs-motion-fast) !important; }
 .el-button:not(.is-disabled):hover { transform: translateY(-1px); }
 .el-button:not(.is-disabled):active { transform: scale(.985); }
-.el-button--primary { background: var(--rs-gradient) !important; border-color: var(--rs-primary) !important; box-shadow: 0 5px 14px rgba(13, 137, 126, .18); }
-.el-button--primary:hover { box-shadow: 0 7px 18px rgba(13, 137, 126, .24); }
+.el-button--primary:not(.is-text, .is-link, .is-plain) {
+  color: #fff !important; background: var(--rs-gradient) !important; border-color: var(--rs-primary) !important;
+  box-shadow: 0 5px 14px rgba(13, 137, 126, .18);
+}
+.el-button--primary:not(.is-text, .is-link, .is-plain):hover { box-shadow: 0 7px 18px rgba(13, 137, 126, .24); }
 .el-input__wrapper, .el-select__wrapper, .el-textarea__inner {
   border-radius: 8px !important; box-shadow: 0 0 0 1px var(--rs-border-strong) inset !important;
   transition: box-shadow var(--rs-motion-fast), background-color var(--rs-motion-fast) !important;

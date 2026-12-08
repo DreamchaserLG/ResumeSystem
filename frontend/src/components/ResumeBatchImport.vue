@@ -4,16 +4,20 @@ import { CloudUploadOutline } from '@vicons/ionicons5'
 import { ElButton, ElDialog, ElSelect, ElOption, ElProgress, ElTag } from 'element-plus'
 import { api } from '@/api/client'
 import type { ImportedResume, Job } from '@/api/hr'
-import { fetchCatalog, type CatalogFolder } from '@/api/ftpCatalog'
+import type { JobDirectory } from '@/api/recruiting'
+import { fetchCatalog, uploadArchiveResume, type CatalogFolder } from '@/api/ftpCatalog'
 import FilePickerZone from './FilePickerZone.vue'
-type State = 'ready'|'sending'|'parsing'|'published'|'stored'|'failed'|'unsupported'
-type BatchItem = {key:string; file:File; path:string; state:State; message?:string; id?:number;version?:number;ftpJob?:number}
-const props=defineProps<{modelValue:boolean; mode:'single'|'batch'; jobs:Job[]; preferredJob?:number}>()
+type State = 'ready'|'sending'|'parsing'|'published'|'stored'|'archived'|'failed'|'unsupported'
+type BatchItem = {key:string; file:File; path:string; state:State; message?:string; id?:number;ftpJob?:number}
+const props=defineProps<{modelValue:boolean; mode:'single'|'batch'; jobs:Job[];
+  departments?:JobDirectory['filter_departments']; preferredJob?:number; archivePath?:string}>()
 const emit=defineEmits<{
   'update:modelValue':[value:boolean]; updated:[job:number]; uploading:[value:boolean]
   imported:[job:number,resumes:ImportedResume[]]; 'select-resume':[job:number,id:number]
+  archived:[folder:string]
 }>()
 const job=ref<number>()
+const department=ref<number>()
 const ftpJobs=ref(new Map<number,CatalogFolder>())
 const ftpLoading=ref(false)
 const ftpReady=ref(false)
@@ -22,22 +26,29 @@ const active=ref(false)
 const folder=ref<HTMLInputElement>()
 const files=ref<HTMLInputElement>()
 const fileError=ref('')
-const priorApplication=ref('')
 const single=computed(()=>props.mode==='single')
 const supported=/\.(pdf|docx?|png|jpe?g|webp)$/i
-const labels:Record<State,string>={ready:'待导入',sending:'上传中',parsing:'等待解析',published:'已完成',stored:'已上传 FTP',failed:'失败',unsupported:'已跳过'}
-const final=computed(()=>items.value.filter(row=>['published','failed','unsupported'].includes(row.state)).length)
+const labels:Record<State,string>={ready:'待导入',sending:'上传中',parsing:'等待解析',published:'已完成',stored:'已上传 FTP',archived:'已归档',failed:'失败',unsupported:'已跳过'}
+const final=computed(()=>items.value.filter(row=>['published','archived','failed','unsupported'].includes(row.state)).length)
 const ready=computed(()=>items.value.filter(row=>row.state==='ready').length)
-const openJobs=computed(()=>props.jobs.filter(row=>row.status==='open' && row.manageable))
-const activeJob=computed(()=>openJobs.value.find(row=>row.id===job.value))
-const ftpTarget=computed(()=>job.value ? ftpJobs.value.get(job.value) : undefined)
+const openJobs=computed(()=>{
+  const ids=new Set(props.departments?.map(row=>row.id))
+  return props.jobs.filter(row=>row.status==='open' && row.manageable && ids.has(row.department_id)
+    && ftpJobs.value.get(row.id)?.department_id===row.department_id)
+})
+const departmentJobs=computed(()=>openJobs.value.filter(row=>row.department_id===department.value))
+const activeJob=computed(()=>departmentJobs.value.find(row=>row.id===job.value))
 watch(()=>props.modelValue,async open=>{
   if (!open) return
+  if (props.archivePath) {
+    ftpReady.value=true
+    return
+  }
   ftpLoading.value=true
   ftpReady.value=false
   try {
     const catalog=await fetchCatalog()
-    ftpJobs.value=new Map(catalog.folders.flatMap(row=>row.job_id ? [[row.job_id,row]] : []))
+    ftpJobs.value=new Map(catalog.folders.flatMap(row=>row.job_id && !row.roster ? [[row.job_id,row]] : []))
     ftpReady.value=true
     fileError.value=''
   } catch (error) { fileError.value=(error as Error).message }
@@ -54,15 +65,18 @@ let poller:ReturnType<typeof setTimeout>|undefined
 let disposed=false
 let nextScan=0
 watch([()=>props.modelValue,openJobs],([open,jobs])=>{
-  if (open && !active.value && !items.value.some(row=>row.id) && !jobs.some(row=>row.id===job.value))
-    job.value=jobs.find(row=>row.id===props.preferredJob)?.id ?? jobs[0]?.id
+  if (!open || locked.value || activeJob.value || department.value!==undefined) return
+  const preferred=jobs.find(row=>row.id===props.preferredJob)
+  if (preferred) {
+    department.value=preferred.department_id
+    job.value=preferred.id
+  }
 })
 function pick(selection:File[]) {
   fileError.value=''
   if(!selection.length) return
   if(single.value && selection.length!==1){fileError.value='请选择一份简历。';return}
   if(selection.length>500){fileError.value='一次最多选择 500 个文件。请拆分文件夹后重试。';return}
-  if(single.value && items.value.some(row=>row.id)) priorApplication.value=''
   items.value=selection.map(file=>{
     const valid=supported.test(file.name) && file.size>0 && file.size<=20*1024*1024
     return {file,path:file.webkitRelativePath || file.name,key:requestId(),state:valid?'ready':'unsupported',
@@ -74,14 +88,9 @@ function pickInput(input:HTMLInputElement) {
   input.value=''
 }
 async function submit() {
-  const selected=job.value
-  if(disposed || !selected || active.value || !ready.value || !ftpReady.value) return
-  const toFtp=Boolean(ftpTarget.value)
-  const priorId=single.value && !toFtp ? priorApplication.value.trim() : ''
-  if(priorId && (!/^\d+$/.test(priorId) || !Number.isSafeInteger(Number(priorId)) || Number(priorId)<1)){
-    fileError.value='请输入有效的关联申请编号。'
-    return
-  }
+  const selected=activeJob.value?.id
+  const archivePath=props.archivePath
+  if(disposed || (!selected && !archivePath) || active.value || !ready.value || !ftpReady.value) return
   fileError.value=''
   active.value=true
   emit('uploading',true)
@@ -94,19 +103,15 @@ async function submit() {
       const body = new FormData()
       body.append('file',row.file)
       try {
-        if (toFtp) {
-          await api.upload('/job-catalog/jobs/'+selected+'/uploads?request_id='+row.key,body)
-          row.ftpJob=selected
-          row.state='stored'
-          row.message='等待登记和解析'
+        if (archivePath) {
+          await uploadArchiveResume(archivePath,body)
+          row.state='archived'
           continue
         }
-        const target=new URLSearchParams({job_id:String(selected),import_request:row.key})
-        if(priorId) target.set('candidate_application_id',priorId)
-        const result=await api.upload<{application_id:number;version_id:number;status:string}>('/applications?'+target,body)
-        row.id=result.application_id
-        row.version=result.version_id
-        row.state=result.status==='published'?'published':result.status==='failed'?'failed':'parsing'
+        await api.upload('/job-catalog/jobs/'+selected+'/uploads?request_id='+row.key,body)
+        row.ftpJob=selected
+        row.state='stored'
+        row.message='等待登记和解析'
       } catch(error) {
         row.state='failed';row.message=(error as Error).message
       }
@@ -116,11 +121,9 @@ async function submit() {
   active.value=false
   emit('uploading',false)
   if(!disposed) {
-    const first=queue.find(row=>row.id)
-    if(first?.id) {
-      emit('imported',selected,items.value.flatMap(row=>row.id ? [{id:row.id,filename:row.file.name}] : []))
-      if(!items.value.some(row=>row.state==='failed' || row.state==='unsupported')) emit('update:modelValue',false)
-      emit('select-resume',selected,first.id)
+    if (archivePath) {
+      if(queue.some(row=>row.state==='archived')) emit('archived',archivePath)
+      return
     }
     if(!poller && items.value.some(row=>row.state==='parsing' || row.state==='stored')) poller=setTimeout(poll,3000)
   }
@@ -136,13 +139,10 @@ async function poll() {
   let changed=false
   await Promise.all(batch.map(async row=>{
     try {
-      const endpoint=row.ftpJob
-        ? '/job-catalog/jobs/'+row.ftpJob+'/uploads/'+row.key
-        : '/applications/'+row.id+'/resumes/'+row.version
-      const data=await api.get<{status:string;fail_reason?:string|null;application_id?:number;version_id?:number}>(endpoint)
+      const endpoint='/job-catalog/jobs/'+row.ftpJob+'/uploads/'+row.key
+      const data=await api.get<{status:string;fail_reason?:string|null;application_id?:number}>(endpoint)
       if(data.application_id && !row.id){
         row.id=data.application_id
-        row.version=data.version_id
         row.state='parsing'
         row.message=undefined
         changed=true
@@ -155,17 +155,23 @@ async function poll() {
       }
     } catch { /* Leave the server-side parse in progress after transient network errors. */ }
   }))
-  if(changed && job.value && !disposed) emit('updated',job.value)
+  if(changed && !disposed) {
+    const imported=items.value.filter(row=>row.id && row.ftpJob)
+    for (const target of new Set(imported.map(row=>row.ftpJob!))) {
+      emit('updated',target)
+      emit('imported',target,imported.filter(row=>row.ftpJob===target).map(row=>({id:row.id!,filename:row.file.name})))
+    }
+  }
   if(!disposed && !poller && items.value.some(row=>row.state==='parsing' || row.state==='stored')) poller=setTimeout(poll,4200)
 }
 function retry(row:BatchItem) {
   if(active.value || row.state!=='failed' || row.id) return
   row.state='ready'
 }
-function selectResume(id:number) {
-  if(!job.value) return
+function selectResume(row:BatchItem) {
+  if(!row.id || !row.ftpJob) return
   emit('update:modelValue',false)
-  emit('select-resume',job.value,id)
+  emit('select-resume',row.ftpJob,row.id)
 }
 const locked=computed(()=>active.value || items.value.some(row=>row.state==='parsing' || row.state==='stored'))
 onBeforeUnmount(()=>{disposed=true;if(poller)clearTimeout(poller)})
@@ -174,12 +180,19 @@ onBeforeUnmount(()=>{disposed=true;if(poller)clearTimeout(poller)})
   <ElDialog :model-value="modelValue" :title="single?'单份导入简历':'批量导入简历'" width="min(640px, 95vw)" append-to-body align-center
     :close-on-click-modal="false" @update:model-value="emit('update:modelValue',$event)">
     <div class="batch-controls">
-      <label>导入岗位 <ElSelect v-model="job" placeholder="选择招聘中岗位" aria-label="导入岗位"
-        :disabled="locked || items.some(row=>row.id && row.state!=='unsupported')">
-        <ElOption v-for="row in openJobs" :key="row.id" :value="row.id"
-          :label="ftpJobs.get(row.id)?.path.replaceAll('/',' / ') ?? row.title"/>
-      </ElSelect></label>
-      <p v-if="ftpTarget" class="hire-muted">文件保存到所选 FTP 岗位目录，随后在后台登记和解析。</p>
+      <p v-if="archivePath" class="hire-muted">归档目录 {{ archivePath }} · 导入后在人才库标记为已入职</p>
+      <template v-else>
+        <label>部门 <ElSelect v-model="department" placeholder="选择部门" aria-label="导入部门"
+          :disabled="locked || ftpLoading" @change="job=undefined">
+          <ElOption v-for="dept in departments" :key="dept.id" :value="dept.id" :label="dept.name"/>
+        </ElSelect></label>
+        <label>导入岗位 <ElSelect v-model="job" :placeholder="department && !departmentJobs.length ? '该部门无可导入岗位' : '选择招聘中岗位'"
+          aria-label="导入岗位" :disabled="locked || ftpLoading || !department || !departmentJobs.length">
+          <ElOption v-for="row in departmentJobs" :key="row.id" :value="row.id"
+            :label="ftpJobs.get(row.id)?.path.replaceAll('/',' / ')"/>
+        </ElSelect></label>
+        <p v-if="activeJob" class="hire-muted">文件保存到所选 FTP 岗位目录，随后在后台登记和解析。</p>
+      </template>
       <FilePickerZone v-if="single" :title="items.length?'更换文件':'选择或拖入一份简历'"
         hint="PDF、Word、图片，单份不超过 20 MB" :disabled="locked" @browse="files?.click()" @drop="pick"/>
       <FilePickerZone v-else folder title="选择文件夹" hint="同时读取文件夹及子文件夹中的简历"
@@ -189,36 +202,26 @@ onBeforeUnmount(()=>{disposed=true;if(poller)clearTimeout(poller)})
         @change="pickInput($event.target as HTMLInputElement)">
       <div v-if="!single" class="batch-help"><span>PDF、Word、图片，单份不超过 20 MB</span>
         <ElButton text type="primary" :disabled="locked" @click="files?.click()">也可选择多个文件</ElButton></div>
-      <details v-if="single && !ftpTarget" class="link-application">
-        <summary>关联已有申请（可选）</summary>
-        <label>申请编号 <input v-model="priorApplication" type="text" inputmode="numeric" :disabled="locked || items.some(row=>!!row.id)"
-          placeholder="同一候选人已有的申请编号"></label>
-      </details>
       <p v-if="fileError" class="hire-error" role="alert">{{ fileError }}</p>
-      <p v-if="!openJobs.length" class="hire-muted">当前无可导入的招聘中岗位。</p>
+      <p v-if="!archivePath && ftpReady && !openJobs.length" class="hire-muted">当前无可导入的招聘中岗位。</p>
       <template v-if="items.length">
         <div v-if="!single" class="batch-progress"><span>已处理 {{ final }} / {{ items.length }}</span><ElProgress :percentage="Math.round(final/items.length*100)" /></div>
         <ul class="batch-list">
           <li v-for="row in items" :key="row.key">
             <div><strong :title="row.path">{{ row.path }}</strong><small v-if="row.message">{{ row.message }}</small></div>
-            <ElTag size="small" :type="row.state==='failed'?'danger':(row.state==='published'||row.state==='stored')?'success':'info'">{{ labels[row.state] }}</ElTag>
-            <ElButton v-if="row.id && !active" text type="primary" @click="selectResume(row.id)">查看简历</ElButton>
+          <ElTag size="small" :type="row.state==='failed'?'danger':['published','stored','archived'].includes(row.state)?'success':'info'">{{ labels[row.state] }}</ElTag>
+            <ElButton v-if="row.id && !active" text type="primary" @click="selectResume(row)">查看简历</ElButton>
             <ElButton v-if="row.state==='failed' && !row.id" text type="primary" @click="retry(row)">重试</ElButton>
           </li>
         </ul>
       </template>
     </div>
     <template #footer><ElButton @click="emit('update:modelValue',false)">{{ locked?'在后台处理':'关闭' }}</ElButton>
-      <ElButton v-if="ready || active" type="primary" :icon="CloudUploadOutline" :loading="active" :disabled="!activeJob || ftpLoading || !ftpReady" @click="submit">导入{{ !single && ready?' '+ready+' 份':'' }}</ElButton></template>
+      <ElButton v-if="ready || active" type="primary" :icon="CloudUploadOutline" :loading="active" :disabled="(!archivePath && !activeJob) || ftpLoading || !ftpReady" @click="submit">导入{{ !single && ready?' '+ready+' 份':'' }}</ElButton></template>
   </ElDialog>
 </template>
 <style scoped>
 .batch-controls {display:grid;gap:12px}.batch-controls label {display:grid;gap:6px}
-.link-application {font-size:13px;color:var(--hire-muted)}
-.link-application summary {cursor:pointer}
-.link-application label {margin-top:8px}
-.link-application input {padding:8px 10px;border:1px solid var(--rs-border-strong);border-radius:7px;color:var(--hire-ink);transition:border-color var(--rs-motion-fast),box-shadow var(--rs-motion-fast)}
-.link-application input:focus {outline:0;border-color:var(--hire-accent);box-shadow:0 0 0 3px rgba(13,137,126,.1)}
 .batch-help,.batch-progress {display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:var(--hire-muted)}
 .batch-progress :deep(.el-progress) {width:45%}
 .batch-list {max-height:210px;overflow:auto;list-style:none; border:1px solid var(--hire-line);border-radius:9px;background:#fbfdfd}

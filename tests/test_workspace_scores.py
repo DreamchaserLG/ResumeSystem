@@ -40,12 +40,26 @@ def test_workspace_scores_refreshes_only_missing_or_changed_inputs(monkeypatch):
     assert workspace_scores.refresh_scores(None, [1]) == 0
 
 
+def test_stored_job_ranking_uses_current_scores_only_for_complete_pool(monkeypatch):
+    rows = [score_input(1,"one"),score_input(2,"two")]
+    rows[0].payload = {"source":"title","score":{"total":65},"eligible":True}
+    rows[1].payload = {"source":"title","score":{"total":80},"eligible":True}
+    monkeypatch.setattr(workspace_scores,"score_inputs",lambda *_args,**_kw: rows)
+    monkeypatch.setattr(workspace_scores,"candidate_pool",lambda *_args: [
+        {"id":1,"indexed":True},{"id":2,"indexed":True},
+    ])
+    assert workspace_scores.stored_job_ranking(Mock(),[1],10)["order"] == [2,1]
+    rows[1].payload = None
+    assert workspace_scores.stored_job_ranking(Mock(),[1],10) is None
+
+
 def test_ST_S02_06_postgres_match_is_shared_by_cards_and_report_and_expires_after_jd_edit(monkeypatch):
     from fastapi.testclient import TestClient
     from sqlalchemy import text
 
     from app.api import hr as hr_api, uploads
     from app.core.db import owner_engine, rls_session
+    from app.core.job_candidate_snapshots import refresh_job_candidate_snapshots, snapshot_actor
     from app.core.vector_index import DEFINITION_VERSION, MODEL_VERSION, SLICE_VERSION
     from app.main import app
     from test_v1_workflow import docx_bytes, login
@@ -95,7 +109,9 @@ def test_ST_S02_06_postgres_match_is_shared_by_cards_and_report_and_expires_afte
         def no_recompute(*args, **kwargs):
             raise AssertionError("A stored score must be reused")
 
-        report_url = f"/api/v1/jobs/{job_id}/candidates/{app_id}/evidence"
+        candidate_url = f"/api/v1/jobs/{job_id}/candidates"
+        summary_url = candidate_url + "?view=summary"
+        report_url = f"{candidate_url}/{app_id}/evidence"
         talent_search = "/api/v1/talent/search"
         with monkeypatch.context() as isolated:
             isolated.setattr(workspace_scores, "retrieval", no_recompute)
@@ -103,8 +119,20 @@ def test_ST_S02_06_postgres_match_is_shared_by_cards_and_report_and_expires_afte
             assert cards.status_code == 200, cards.text
             assert [row["id"] for row in cards.json()["items"]] == [app_id]
             assert cards.json()["items"][0]["match_score"] == saved["score"]
-            candidates = client.get(f"/api/v1/jobs/{job_id}/candidates", headers=hr).json()
+            candidates = client.get(candidate_url, headers=hr).json()
             assert candidates["items"][0]["match_score"] == saved["score"]
+            pending_card = client.get(summary_url, headers=hr).json()["items"][0]
+            assert pending_card["id"] == app_id and pending_card["snapshot_pending"]
+            assert pending_card["match_score"] == saved["score"]
+            actor = snapshot_actor()
+            with rls_session(actor.departments, user_id=actor.user_id, repeatable_read=True) as session:
+                assert refresh_job_candidate_snapshots(session, actor) > 0
+            with rls_session(actor.departments, user_id=actor.user_id, repeatable_read=True) as session:
+                assert refresh_job_candidate_snapshots(session, actor) == 0
+            projected = client.get(summary_url, headers=hr).json()["items"][0]
+            assert projected["name"] == candidates["items"][0]["name"]
+            assert projected["match_score"] == saved["score"] and not projected["snapshot_pending"]
+            assert client.get(summary_url, headers=other).status_code == 404
             report = client.get(report_url, headers=hr)
             assert report.status_code == 200, report.text
             assert report.json()["score"] == saved["score"] and report.json()["requirements"] == saved["details"]
@@ -146,6 +174,9 @@ def test_ST_S02_06_postgres_match_is_shared_by_cards_and_report_and_expires_afte
         assert waiting["match_score"] == saved["score"]
         process_resume.run(params["version"])
         assert client.get(report_url, headers=hr).json()["score"] is None
+        pending_card = client.get(summary_url, headers=hr).json()["items"][0]
+        assert pending_card["version_id"] == params["version"] and pending_card["snapshot_pending"]
+        assert pending_card["match_pending"] and pending_card.get("match_score") is None
         with owner_engine.begin() as connection:
             assert "python" in connection.execute(text("""
                 SELECT body FROM resume_ability_input WHERE version_id=:version

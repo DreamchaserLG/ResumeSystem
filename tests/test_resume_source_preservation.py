@@ -4,7 +4,7 @@ from docx import Document
 from PIL import Image
 
 from app.core.extraction import extract_document
-from app.core.resume_text import join_resume_text, source_paragraph_text
+from app.core.resume_text import clean_resume_prose, clean_resume_title, join_resume_text, source_paragraph_text, valid_work_company
 from app.parsing.docx_parser import parse_docx
 from app.parsing.ir import ParsedDocument, Span
 from app.parsing.paragraphs import mark_page_paragraphs
@@ -63,6 +63,25 @@ def test_UT_S04_06_repeated_work_heading_and_duplicate_description():
     assert join_resume_text(src.value for src in work[0].sources["work.description"]) == (
         "负责库存核对，保障流程正常运行。每月独立核对采购与工单。"
     )
+
+
+def test_UT_S04_17_work_description_excludes_repeated_title_and_export_metadata():
+    assert clean_resume_title("[7年5个月") is None
+    assert clean_resume_title("总账会计") == "总账会计"
+    parts = ["会计\n会计", "个月]食品/饮料 | 50-150人 | 外资工作描述：负责经销商",
+             "应收核算。", "\n每月向业务部门汇报。", "每月向业务部门汇报。"]
+    expected = "负责经销商应收核算。\n每月向业务部门汇报。"
+    assert clean_resume_prose(parts,headers=("会计",),work=True) == expected
+    assert clean_resume_prose([expected],headers=("会计",),work=True,preserve_breaks=True) == expected
+
+
+def test_UT_S04_18_company_heading_fragment_and_duties_are_not_organization_names():
+    assert valid_work_company("香港中文大学（深圳）医院")
+    assert valid_work_company("华特力科(北京)商贸有限公司")
+    assert not valid_work_company("创业经历")
+    assert not valid_work_company("教育经历南京审计大学")
+    assert not valid_work_company("深圳)医院")
+    assert not valid_work_company("项目管理与成果转化 - 建立科研体系 - 促进了医院")
 
 
 def test_pdf_region_keeps_page_coordinates_and_native_layer(tmp_path, monkeypatch):

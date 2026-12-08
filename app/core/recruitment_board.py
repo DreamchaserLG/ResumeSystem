@@ -9,6 +9,7 @@ import psycopg
 from sqlalchemy import text
 
 from app.core.config import get_settings
+from app.core.ftp_structure import refresh_recruiting_structure
 from app.core.talent_status import STATUS_OPTIONS
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -35,17 +36,19 @@ def board_period(kind: str, anchor: date | None, today: date):
 def recruitment_board(session, kind, anchor, department_id, job_id, status=None, job_status=None):
     today = datetime.now(SHANGHAI).date()
     start, until, unit = board_period(kind, anchor, today)
-    options = session.execute(text("""
-        SELECT
-            (SELECT revision FROM recruitment_board_revision WHERE singleton) AS revision,
-            (SELECT coalesce(jsonb_agg(to_jsonb(d) ORDER BY d.name,d.id),'[]')
-             FROM (SELECT id,name FROM department WHERE status='active') d) AS departments,
-            (SELECT coalesce(jsonb_agg(to_jsonb(j) ORDER BY j.title,j.id),'[]')
-             FROM (SELECT job.id,job.title,job.department_id FROM job JOIN department d ON d.id=job.department_id
-                   WHERE NOT job.hidden AND d.status='active') j) AS jobs
-    """)).mappings().one()
-    department_names = {item["id"]:item["name"] for item in options["departments"]}
-    job_departments = {item["id"]:item["department_id"] for item in options["jobs"]}
+    structure = refresh_recruiting_structure()
+    departments = structure["departments"]
+    department_names = {item["id"]:item["name"] for item in departments}
+    directory_jobs = {folder["job_id"]:folder["department_id"] for folder in structure["folders"]
+                      if folder["job_id"] is not None and folder["department_id"] in department_names}
+    revision = session.execute(text("SELECT revision FROM recruitment_board_revision WHERE singleton")).scalar_one()
+    jobs = [dict(row) for row in session.execute(text("""
+        SELECT j.id,j.title,j.department_id FROM job j
+        JOIN unnest(CAST(:jobs AS bigint[]),CAST(:departments AS bigint[])) folder(id,department_id)
+          USING (id,department_id)
+        WHERE NOT j.hidden ORDER BY j.title,j.id
+    """), {"jobs":list(directory_jobs),"departments":list(directory_jobs.values())}).mappings()]
+    job_departments = {item["id"]:item["department_id"] for item in jobs}
     adjustments = []
     if job_id is not None:
         if job_id not in job_departments:
@@ -59,13 +62,15 @@ def recruitment_board(session, kind, anchor, department_id, job_id, status=None,
         adjustments.append("department_unavailable")
     counts = dict(session.execute(BOARD_QUERY, {
         "department":department_id,"job":job_id,"start":start,"until":until,"unit":unit,"monthly":kind!="week",
-        "status":status,"job_status":job_status,
+        "status":status,"job_status":job_status,"directory_departments":list(department_names),
+        "directory_names":list(department_names.values()),
+        "directory_jobs":list(job_departments),
     }).mappings().one())
     return {
         "period":{"kind":kind,"start":start,"end":until-timedelta(days=1),"unit":unit,"timezone":"Asia/Shanghai"},
         "scope":{"department_id":department_id,"job_id":job_id,"status":status,"job_status":job_status,"adjustments":adjustments},
-        "revision":str(options["revision"]),
-        "options":{"departments":options["departments"],"jobs":options["jobs"],"talent_statuses":STATUS_OPTIONS},
+        "revision":str(revision),
+        "options":{"departments":departments,"jobs":jobs,"talent_statuses":STATUS_OPTIONS},
         **counts,
     }
 
@@ -102,23 +107,25 @@ async def recruitment_board_updates(user_id: int):
 
 
 BOARD_QUERY = text("""
-    WITH active_departments AS MATERIALIZED (
-        SELECT id,name FROM department WHERE status='active'
+    WITH report_departments AS MATERIALIZED (
+        SELECT id,name
+        FROM unnest(CAST(:directory_departments AS bigint[]),CAST(:directory_names AS text[])) d(id,name)
     ), departments AS (
-        SELECT * FROM active_departments
+        SELECT * FROM report_departments
         WHERE CAST(:department AS bigint) IS NULL OR id=:department
     ), jobs AS MATERIALIZED (
         SELECT j.id,j.title,j.department_id,j.status,j.planned_headcount,d.name AS department
         FROM job j JOIN departments d ON d.id=j.department_id
-        WHERE NOT j.hidden AND (CAST(:job AS bigint) IS NULL OR j.id=:job)
+        WHERE NOT j.hidden AND j.id=ANY(CAST(:directory_jobs AS bigint[]))
+          AND (CAST(:job AS bigint) IS NULL OR j.id=:job)
     ), applications AS MATERIALIZED (
         SELECT a.id,a.candidate_id,current_scope.job_id,current_scope.department_id,a.submitted_at,a.active_version_id
         FROM application a
         LEFT JOIN job assignment ON assignment.id=a.job_id
-        LEFT JOIN active_departments owning ON owning.id=assignment.department_id
-        LEFT JOIN active_departments handling ON handling.id=a.handling_department_id
+        LEFT JOIN report_departments owning ON owning.id=assignment.department_id
+        LEFT JOIN report_departments handling ON handling.id=a.handling_department_id
         CROSS JOIN LATERAL (
-            SELECT CASE WHEN owning.id IS NOT NULL THEN assignment.id END AS job_id,
+            SELECT CASE WHEN assignment.id=ANY(CAST(:directory_jobs AS bigint[])) THEN assignment.id END AS job_id,
                    coalesce(owning.id,handling.id) AS department_id
         ) current_scope
         WHERE a.deleted_at IS NULL AND assignment.hidden IS NOT TRUE
@@ -135,6 +142,7 @@ BOARD_QUERY = text("""
               AND e.action='talent_status' AND e.result='ok' AND e.detail->>'status'='hired'
             ORDER BY e.id DESC LIMIT 1
         ) confirmed ON true
+        WHERE t.removed_at IS NULL
     ), hired_people AS MATERIALIZED (
         SELECT * FROM people WHERE status='hired'
     ), offer_events AS MATERIALIZED (
@@ -154,7 +162,7 @@ BOARD_QUERY = text("""
         GROUP BY candidate_id
     ), selected_candidates AS MATERIALIZED (
         SELECT a.id,a.candidate_id,a.job_id,a.active_version_id,coalesce(t.status,'unassigned') AS status
-        FROM applications_in_period a LEFT JOIN talent t USING (candidate_id)
+        FROM applications_in_period a LEFT JOIN talent t ON t.candidate_id=a.candidate_id AND t.removed_at IS NULL
         WHERE (CAST(:status AS text) IS NULL OR coalesce(t.status,'unassigned')=:status)
           AND (CAST(:job_status AS text) IS NULL OR EXISTS (
               SELECT 1 FROM jobs j WHERE j.id=a.job_id AND j.status=:job_status

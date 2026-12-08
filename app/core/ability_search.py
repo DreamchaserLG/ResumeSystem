@@ -72,7 +72,7 @@ def ability_lanes(session, departments, request, policy, *, talent_pool=False):
     value = norm(request.ability_query)
     if not value:
         return {}, {}, False
-    scope = "JOIN talent t ON t.source_application_id=a.id" if talent_pool else ""
+    scope = "JOIN talent t ON t.source_application_id=a.id AND t.removed_at IS NULL" if talent_pool else ""
     job_local = bool(request.job_id or request.job_ids)
     group_job = "a.job_id" if job_local else "NULL::bigint"
     rows = session.execute(text(f"""

@@ -91,6 +91,11 @@ services:
     command: ["celery", "-A", "worker.celery_app", "worker", "-Q", "resume_user,celery",
               "-n", "resume-user@%h", "-l", "info", "--concurrency=2", "--prefetch-multiplier=1",
               "--max-memory-per-child=2000000"]
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A worker.celery_app inspect ping -d resume-user@$$(hostname) -t 4 | grep -q pong"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
 
   worker-bulk:
     <<: *parse-worker

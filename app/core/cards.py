@@ -17,14 +17,18 @@ from app.core.cache import get_redis
 from app.core.extraction import norm
 from app.core.job_match_score import SCORE_VERSION
 from app.core.job_skills import catalog_for, job_skill_requirements
+from app.core.onboarding import TALENT_ONBOARDED_MONTH_SQL
+from app.core.resume_text import valid_work_company
 from app.core.recruitment import stage
-from app.core.screening import SearchInput, VISIBLE, _like, _months, _terms, _trusted
+from app.core.screening import SearchInput, VISIBLE, _cached_rank, _like, _months, _terms, _trusted
 from app.core.semantic_search import search_applications
 
 from app.core.vector_index import DEFINITION_VERSION, MODEL_VERSION, SLICE_VERSION
 from app.core.vector_retrieval import retrieval
+from app.core.workspace_scores import score_inputs
 
 SCHOOL_FILTERS = ("is_985", "is_211", "is_double_first_class", "study_abroad", "qs_top100")
+GRADUATING_JOB = re.compile(r"(?<![a-z0-9])ai[\s_-]*(?:coding(?![a-z])|编程)|管培生|管理培训生")
 WORKSPACE_SCORE_CACHE_SECONDS = 7 * 24 * 60 * 60
 SCORE_INDEX_JOINS = """
     JOIN job_retrieval_index j ON j.job_id=a.job_id AND j.model_version=:model AND j.definition_version=:definition
@@ -167,6 +171,13 @@ def _compute_workspace_matches(session, departments, applications, catalog):
 def workspace_matches(session, departments, applications, policy, allowed, end_month, *, defer=None):
     if not applications:
         return {}
+    stored = {row.id:row.payload for row in score_inputs(
+        session, departments, application_ids=[item.id for item in applications],
+    ) if row.payload is not None}
+    matches = {app_id:item for app_id,item in stored.items() if item["score"] is not None}
+    applications = [row for row in applications if row.id not in stored]
+    if not applications:
+        return matches
     catalog = catalog_for(session)
     inputs = [sorted(departments), policy, sorted(allowed), end_month, MODEL_VERSION, SLICE_VERSION,
               DEFINITION_VERSION, [(name, sid, sorted(aliases)) for name, (sid, aliases) in catalog.items()]]
@@ -180,9 +191,10 @@ def workspace_matches(session, departments, applications, policy, allowed, end_m
     except RedisError:
         if defer is not None:
             defer()
-            return {}
-        return _compute_workspace_matches(session, departments, applications, catalog)
-    matches, missing = {}, []
+        else:
+            matches.update(_compute_workspace_matches(session, departments, applications, catalog))
+        return matches
+    missing = []
     for row, key, value in zip(applications, keys, saved, strict=True):
         if value is not None:
             try:
@@ -262,6 +274,32 @@ def warm_transfer_match(session, departments, application_id, job_id) -> bool:
     return workspace_matches(session, departments, [row], policy, allowed, end_month()).get(application_id) is not None
 
 
+def is_graduating_job(title):
+    return bool(GRADUATING_JOB.search(norm(title)))
+
+
+def inferred_degrees(session, versions):
+    """仅对缺少明确学历的简历按有证据的院校数量推断。"""
+    if not versions:
+        return {}
+    return dict(session.execute(text(f"""
+        WITH schools AS (
+            SELECT edu.version_id,
+                nullif(lower(regexp_replace(normalize(coalesce(s.canonical_name,edu.school_raw),NFKC),
+                    '[[:space:]]','','g')),'') AS name
+            FROM resume_education edu LEFT JOIN school s ON s.id=edu.school_id
+            WHERE edu.version_id=ANY(CAST(:versions AS bigint[]))
+              AND {_trusted("edu","education.school_raw")}
+              AND NOT EXISTS (
+                  SELECT 1 FROM resume_education recorded
+                  WHERE recorded.version_id=edu.version_id AND recorded.degree_level IS NOT NULL
+              )
+        )
+        SELECT version_id, CASE count(DISTINCT name) WHEN 1 THEN 'bachelor' WHEN 2 THEN 'master' END AS degree
+        FROM schools GROUP BY version_id HAVING count(DISTINCT name) IN (1,2)
+    """), {"versions": versions}).all())
+
+
 def enrolled_versions(session, versions):
     """按可核验的教育时间区间判断当前在读。"""
     if not versions:
@@ -303,7 +341,7 @@ def enrolled_versions(session, versions):
 
 def cards(session, auth, request, *, show_match=False, card_matches=False, talent_pool=False, talent_status=None,
           talent_entered_month=None, talent_onboarded_month=None, talent_id=None,
-          ranked_ids=None, unassigned_only=False, compact=False, defer_matches=None):
+          ranked_ids=None, unassigned_only=False, compact=False, defer_matches=None, projection_ids=None):
     session.execute(text("SET LOCAL jit=off"))
     policy, allowed = card_policy(session)
     field_map = {"degree":"education.degree_level", "school":"education.school_tags",
@@ -347,7 +385,9 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
               "end_month": end_month(), "jobs":request.job_ids,"followup":request.followup,"application":request.application_id,
               "followup_values":request.followup_values}
     preview = lambda key: (key, "preview") in allowed
-    # 卡片只展示学历、能力与主语言，其他资料由选中候选人的详情提供。
+    if projection_ids is not None:
+        params["projection_ids"] = projection_ids
+    # 紧凑列表仅返回卡片所需信息。性别用于缺少照片时的头像回退。
     full = lambda key: not compact and preview(key)
     field = lambda key, expression: expression if preview(key) else "NULL::text"
     detail_field = lambda key, expression: expression if full(key) else "NULL::text"
@@ -400,7 +440,13 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
         AND {_trusted("w","work.company")}
         ORDER BY w.is_current DESC,coalesce(w.end_date,w.start_date) DESC NULLS LAST,w.record_no LIMIT 1)"""
     current_company = f"""(SELECT w.company FROM resume_work w WHERE w.version_id=a.version_id
-        AND w.is_current AND {_trusted("w","work.company")} ORDER BY w.start_date DESC NULLS LAST,w.record_no LIMIT 1)"""
+        AND w.is_current AND {_trusted("w","work.company")} AND {_trusted("w","work.period")}
+        AND NOT EXISTS (
+            SELECT 1 FROM resume_work verified JOIN resume_record source USING(version_id,record_no)
+            WHERE verified.version_id=w.version_id AND verified.start_date=w.start_date
+              AND normalize(verified.company,NFKC)=normalize(w.company,NFKC) AND verified.end_date IS NOT NULL
+              AND 'work.period'=ANY(source.moka_source_fields) AND {_trusted("verified","work.period")}
+        ) ORDER BY w.start_date DESC NULLS LAST,w.record_no LIMIT 1)"""
     rank = "NULL::bigint"
     requirement_count = 0
     job_id = request.job_id or (request.job_ids[0] if len(request.job_ids) == 1 else None)
@@ -427,20 +473,22 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
     if ranked_ids is not None:
         params["ranked_ids"] = ranked_ids
         sort = "array_position(CAST(:ranked_ids AS bigint[]),id) NULLS LAST, " + sort
-    talent_join = ("JOIN talent t ON t.source_application_id=a.id" if talent_pool
-                   else "LEFT JOIN talent t ON t.candidate_id=a.candidate_id")
+    talent_join = ("JOIN talent t ON t.source_application_id=a.id AND t.removed_at IS NULL" if talent_pool
+                   else "LEFT JOIN talent t ON t.candidate_id=a.candidate_id AND t.removed_at IS NULL")
     if talent_pool:
         sort = "talent_updated_at DESC,id DESC"
 
+    display_name = "coalesce(p.name,regexp_replace(a.archive_path,'^.*/',''))"
+    gender = "CASE WHEN private.gender IN ('male','female') THEN private.gender END" if compact else "private.gender"
     metadata = f"""
       SELECT a.*, CASE WHEN a.pending_version_id IS NULL AND a.version_id IS NOT NULL THEN v.status
                        ELSE (SELECT status FROM resume_version
                              WHERE id=coalesce(a.pending_version_id,a.submitted_version_id))
                   END AS parse_status,
-             {field("profile.name", "p.name")} AS name,
+             {field("profile.name", display_name)} AS name,
              {detail_field("profile.city", "p.city")} AS city,
              {field("profile.target_role", "p.target_role")} AS target_role,
-             {detail_field("profile.gender", "private.gender")} AS gender,
+             {field("profile.gender", gender)} AS gender,
              {detail_field("profile.address", "private.address")} AS address,
              {detail_field("contact.phone", "(SELECT c.value FROM resume_contact c WHERE c.version_id=a.version_id AND c.type='phone' AND NOT EXISTS (SELECT 1 FROM resume_field_issue i WHERE i.version_id=c.version_id AND i.record_no=c.record_no AND i.field_key='contact.phone') ORDER BY c.record_no LIMIT 1)")} AS phone,
              {"v.avatar_key IS NOT NULL" if preview("profile.avatar") else "false"} AS has_avatar,
@@ -457,9 +505,9 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
              {salary if full("profile.expected_salary") else "NULL::integer"} AS salary_midpoint,
              {f"({_months('a',lower_bound=True)})" if full("work.period") else "NULL::bigint"} AS work_months
       FROM {{source}} a
-      LEFT JOIN resume_version v ON v.id=a.version_id
-      LEFT JOIN resume_profile p ON p.version_id=a.version_id
-      {"LEFT JOIN resume_card_private private ON private.version_id=a.version_id" if not compact else ""}
+      LEFT JOIN resume_version v ON v.id=a.version_id AND v.id=ANY(ARRAY(SELECT version_id FROM slice))
+      LEFT JOIN resume_profile p ON p.version_id=a.version_id AND p.version_id=ANY(ARRAY(SELECT version_id FROM slice))
+      {"LEFT JOIN resume_card_private private ON private.version_id=a.version_id" if not compact or preview("profile.gender") else ""}
     """
     words = re.split(r"[\s,，;；]+", request.query.strip()) if request.query.strip() else []
     if len(words) > 8:
@@ -539,15 +587,16 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
                       AND status=:parse_status)
     """ if request.parse_status else ""
     talent_filters = []
-    if talent_pool and talent_entered_month is not None:
+    if talent_pool and talent_entered_month is not None and talent_status != "hired" and talent_onboarded_month is None:
         params["talent_entered_month"] = talent_entered_month
         talent_filters.append("""
+          AND t.status<>'hired' AND t.onboarding_source_path IS NULL
           AND t.entered_at >= (CAST(:talent_entered_month AS date)::timestamp AT TIME ZONE 'Asia/Shanghai')
           AND t.entered_at < ((CAST(:talent_entered_month AS date) + INTERVAL '1 month') AT TIME ZONE 'Asia/Shanghai')
         """)
     if talent_pool and talent_onboarded_month is not None:
         params["talent_onboarded_month"] = talent_onboarded_month
-        talent_filters.append("AND t.status='hired' AND t.onboarded_month=:talent_onboarded_month")
+        talent_filters.append(f"AND t.status='hired' AND ({TALENT_ONBOARDED_MONTH_SQL})=:talent_onboarded_month")
     if talent_pool and talent_id is not None:
         params["talent_id"] = talent_id
         talent_filters.append("AND t.id=:talent_id")
@@ -556,12 +605,13 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
                a.pending_version_id,a.submitted_version_id,a.workflow_version,a.recruitment_stage,a.interview_round_id,
                ir.name AS interview_round_name, recent.body AS latest_note, {rank} AS evidence_order,
                t.id IS NOT NULL AS in_talent,t.id AS talent_id,t.status AS talent_status,
-               t.status_label AS talent_status_label,t.updated_at AS talent_updated_at
+               t.status_label AS talent_status_label,t.updated_at AS talent_updated_at,NULL::text AS archive_path
         FROM application a LEFT JOIN job j ON j.id=a.job_id
         {talent_join}
         LEFT JOIN job_interview_round ir ON ir.id=a.interview_round_id
         LEFT JOIN LATERAL (SELECT body FROM application_followup n WHERE n.application_id=a.id ORDER BY id DESC LIMIT 1) recent ON true
         WHERE {VISIBLE} AND (CAST(:application AS bigint) IS NULL OR a.id=:application)
+          {"AND a.id=ANY(CAST(:projection_ids AS bigint[]))" if projection_ids is not None else ""}
           {"AND a.job_id IS NULL AND a.status<>'closed'" if unassigned_only else ""}
           AND (CAST(:job AS bigint) IS NULL OR a.job_id=:job)
           AND (cardinality(CAST(:jobs AS bigint[]))=0 OR a.job_id=ANY(CAST(:jobs AS bigint[])))
@@ -571,13 +621,30 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
           {parse_filter} {stage_filter} {" ".join(talent_filters)}
           {"AND recruitment_stalled(a.id)" if request.stalled else ""}
     """
+    if (talent_pool and auth.role=="super_admin" and not request.job_id and not request.job_ids
+            and not request.department_id and not request.stage_key and not request.stalled
+            and not request.application_id and not request.followup and not request.followup_values
+            and request.parse_status in (None,"published") and not norm(request.ability_query)):
+        scoped += f"""
+            UNION ALL
+            SELECT -t.id,t.candidate_id,t.active_version_id,NULL::bigint,'入职归档','closed',t.entered_at,
+                   NULL::bigint,t.active_version_id,1,'hired',NULL::bigint,NULL::text,NULL::text,NULL::bigint,
+                   true,t.id,t.status,t.status_label,t.updated_at,t.onboarding_source_path
+            FROM talent t
+            WHERE t.source_application_id IS NULL AND t.onboarding_source_path IS NOT NULL AND t.removed_at IS NULL
+              {" ".join(talent_filters)}
+        """
     sql = "WITH scoped AS (" + scoped + ")"
     source = "scoped"
     if norm(request.semantic_query):
         params["semantic_ids"], semantic_degraded = search_applications(
-            session, scoped, request.semantic_query, allowed, params,
+            session, f"SELECT * FROM ({scoped}) source WHERE archive_path IS NULL", request.semantic_query, allowed, params,
         )
-        where.append("q.id=ANY(CAST(:semantic_ids AS bigint[]))")
+        archive_lookup = ""
+        if talent_pool and ("profile.name","search") in allowed:
+            params["archive_name"] = _like(norm(request.semantic_query))
+            archive_lookup = " OR (q.archive_path IS NOT NULL AND lower(q.name) LIKE :archive_name ESCAPE '!')"
+        where.append(f"(q.id=ANY(CAST(:semantic_ids AS bigint[])){archive_lookup})")
     if where:
         categories = {tag.split(":", 1)[0] for tag in all_tags} | range_categories
         features = {
@@ -598,15 +665,26 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
         }
         projection = ",".join(f"{value} AS {key}" for key, value in features.items())
         sql += f""", conditions AS (
-            SELECT a.*,p.name,p.target_role,{projection}
+            SELECT a.*,{display_name} AS name,p.target_role,{projection}
             FROM scoped a LEFT JOIN resume_profile p ON p.version_id=a.version_id
         ),         matched AS (
             SELECT q.id,q.candidate_id,q.version_id,q.job_id,q.job_title,q.status,q.submitted_at,q.pending_version_id,q.submitted_version_id,
                    q.workflow_version,q.recruitment_stage,q.interview_round_id,q.interview_round_name,q.latest_note,q.evidence_order,
-                   q.in_talent,q.talent_id,q.talent_status,q.talent_status_label,q.talent_updated_at
+                   q.in_talent,q.talent_id,q.talent_status,q.talent_status_label,q.talent_updated_at,q.archive_path
             FROM conditions q WHERE {" AND ".join(where)}
         )"""
         source = "matched"
+        if groups and len(where)==len(groups) and not talent_pool and not request.followup and not request.followup_values:
+            revision = session.execute(text("SELECT search_revision FROM search_state WHERE singleton")).scalar_one()
+            fingerprint = hashlib.sha256(json.dumps([
+                auth.departments,unassigned_only,request.model_dump(mode="json",exclude={"page","size","sort"}),groups,
+            ],sort_keys=True).encode()).hexdigest()
+            cache_key = f"rs:card-keyword:{auth.user_id}:{auth.perm_version}:{revision}:{policy}:{fingerprint}"
+            ids, _ = _cached_rank(cache_key, lambda: list(session.execute(text(sql+" SELECT id FROM matched"),params).scalars()))
+            params["keyword_applications"] = ids
+            sql = f"""WITH scoped AS ({scoped}), matched AS (
+                SELECT * FROM scoped WHERE id=ANY(CAST(:keyword_applications AS bigint[]))
+            )"""
     ability_degraded = False
     if norm(request.ability_query):
         if ("skill.name", "filter") not in allowed:
@@ -664,17 +742,25 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
             JOIN LATERAL (SELECT a0.id,a0.job_id,a0.active_version_id AS version_id) a ON true
             {SCORE_INDEX_JOINS}
             WHERE a0.id=ANY(CAST(:page_ids AS bigint[])) AND a0.deleted_at IS NULL AND a0.status<>'closed'
-        """), {**score_params, "page_ids": [row["id"] for row in rows]}).all()
+        """), {**score_params, "page_ids": [row["id"] for row in rows if row["archive_path"] is None]}).all()
         scored = workspace_matches(session, auth.departments, applications, policy, allowed, params["end_month"])
     match_legacy = card_matches and not talent_pool and request.sort != "relevance"
     matches = _card_matches(session, rows, preview("skill.name")) if match_legacy and ("skill.name", "filter") in allowed else {}
     enrolled = set()
     if preview("education.period"):
-        versions = [row["version_id"] for row in rows if row["version_id"] is not None]
+        versions = [row["version_id"] for row in rows
+                    if row["version_id"] is not None and not is_graduating_job(row["job_title"])]
         enrolled = enrolled_versions(session, versions)
+    inferred = {}
+    if preview("education.degree_level") and preview("education.school_raw"):
+        inferred = inferred_degrees(session, [row["version_id"] for row in rows
+                                             if row["version_id"] is not None and not row["degrees"]])
     response = []
     for row in rows:
         item = dict(row)
+        for key in ("current_company","recent_company"):
+            if item.get(key) and not valid_work_company(item[key]):
+                item[key] = None
         item.pop("total", None)
         item.pop("submitted_version_id", None)
         item.pop("ability_rank", None)
@@ -691,8 +777,13 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
         item["stage"] = stage(item.pop("recruitment_stage"), item.pop("interview_round_id"), item.pop("interview_round_name"))
         item["page_count"] = item["page_count"] or int(item["legacy_preview"])
         item["tags"] = []
-        if item["version_id"] in enrolled:
-            item["tags"].append({"id":"student:enrolled","type":"student","value":"应届生","filterable":False})
+        campus_job = is_graduating_job(item["job_title"])
+        if campus_job or item["version_id"] in enrolled:
+            item["tags"].append({"id":"student:campus-job" if campus_job else "student:enrolled",
+                                 "type":"student","value":"应届生","filterable":False})
+        if degree := inferred.get(item["version_id"]):
+            item["tags"].append({"id":f"degree:inferred:{degree}", "type":"degree", "value":degree,
+                                 "filterable":False, "inferred":True})
         for category, column in (("degree","degrees"),("school","schools"),("domain","domains")):
             if preview(field_map[category]):
                 for value in item[column]:

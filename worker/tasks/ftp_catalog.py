@@ -8,6 +8,7 @@ from sqlalchemy import text
 
 from app.core import ftp_catalog, ftp_source
 from app.core.db import owner_engine
+from app.core.ftp_structure import refresh_recruiting_structure
 from worker.queues import BULK_PARSE, FTP_UPLOAD, USER_PARSE
 from worker.tasks.parse import process_resume
 
@@ -112,11 +113,23 @@ def sync_ftp_catalog(actor_id=None, *, verify_content=False):
         logger.error("FTP 目录入库失败，异常类型：%s", type(error).__name__)
         return {"status": "failed", "message": "目录入库失败，本次变更已回滚"}
     try:
+        refresh_recruiting_structure()
+    except Exception as error:
+        logger.warning("FTP 招聘目录快照待刷新，异常类型：%s", type(error).__name__)
+    try:
         result["queued"] = _queue_parses()
     except Exception as error:
         logger.error("FTP 简历进入解析队列失败，异常类型：%s", type(error).__name__)
         return {"status": "complete", **result, "message": "目录已同步，暂未提交简历解析，将在下次同步重试"}
     return {"status": "complete", **result}
+
+
+@shared_task(name="worker.sync_ftp_recruiting_folders", queue=QUEUE, ignore_result=True)
+def sync_ftp_recruiting_folders():
+    changed = ftp_catalog.synchronize_folders()
+    if changed is not None:
+        refresh_recruiting_structure()
+    return {"status":"complete" if changed is not None else "busy","folders_changed":changed}
 
 
 @shared_task(name="worker.sync_ftp_job_catalog_nightly", queue=QUEUE, bind=True,

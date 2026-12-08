@@ -7,6 +7,7 @@ import re
 import unicodedata
 
 from app.parsing.paragraphs import LIST_ITEM, SUBHEADING
+from app.core.resume_text import valid_work_company
 
 RULE_VERSION = "rules-v10"
 PRIVATE_LABEL = (
@@ -387,7 +388,11 @@ def _merge_repeated_work(records):
         if record.kind == "work":
             company = record.fields.get("work.company")
             period = record.fields.get("work.period")
-            if company and period:
+            if company and not valid_work_company(company):
+                sources = record.sources["work.company"]
+                record.issues["work.company"] = ("pending_review",sources[0].span if sources else None)
+                record.fields.pop("work.company")
+            elif company and period:
                 identity = (norm(company), period["start_date"] or period["start_period_raw"],
                             period["end_date"] or period["end_period_raw"], period["is_current"],
                             norm(record.fields.get("work.title", "")), record.fields.get("work.employment_type"))
@@ -423,6 +428,7 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
     current = profile
     section = "profile"
     seen_skills = {}
+    contacts = {}
     # Prefer longer overlapping aliases (e.g. qPCR over PCR, C++ over C).
     skill_patterns = [
         (alias, skill_id, re.compile(r"(?<![a-z0-9_])" + re.escape(alias) + r"(?![a-z0-9_])", re.I))
@@ -438,8 +444,18 @@ def extract_document(document, aliases, skills, schools, programming_languages=f
                 continue
             for hit in pattern.finditer(raw):
                 source = _source(span, hit.start(), hit.end())
+                identity = key, hit[0]
+                field_key = f"contact.{key}"
+                if identity in contacts:
+                    previous = contacts[identity]
+                    previous.sources[field_key].append(source)
+                    if source.confidence is None or source.confidence >= .90:
+                        previous.issues.pop(field_key, None)
+                    continue
                 contact = Record("contact")
-                contact.add(f"contact.{key}", hit[0], source)
+                contact.add(field_key, hit[0], source)
+                if field_key in contact.fields:
+                    contacts[identity] = contact
                 records.append(contact)
         safe = masked(raw)
         span.raw_text = safe if span.raw_text is not None else None

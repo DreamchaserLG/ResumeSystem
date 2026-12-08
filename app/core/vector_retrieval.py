@@ -417,6 +417,40 @@ def evidence_for_match(session, version, details):
     return full_record_evidence(session, version, records)
 
 
+def experience_content_lengths(session, versions):
+    if not versions:
+        return {}
+    return dict(session.execute(text("""
+        WITH parts AS MATERIALIZED (
+            SELECT DISTINCT src.version_id, src.record_no, src.part_no
+            FROM resume_retrieval_chunk c
+            JOIN search_state st ON st.singleton AND c.policy_version=st.policy_version
+            CROSS JOIN LATERAL (
+                SELECT src.version_id,src.record_no,src.part_no FROM resume_chunk_source src
+                WHERE src.chunk_id=c.id OFFSET 0
+            ) src
+            WHERE c.version_id=ANY(CAST(:versions AS bigint[])) AND c.slice_version=:slice
+        ), fragments AS (
+            SELECT DISTINCT parts.version_id, source.fragment
+            FROM parts
+            CROSS JOIN LATERAL (
+                SELECT lower(regexp_replace(normalize(substr(t.raw_text,p.start_offset+1,
+                    p.end_offset-p.start_offset),NFKC),'[^[:alnum:]]','','g')) AS fragment
+                FROM resume_record_source p
+                JOIN LATERAL (SELECT raw_text,is_sensitive FROM resume_source_span t
+                              WHERE (t.version_id,t.span_no)=(p.version_id,p.span_no) OFFSET 0) t ON true
+                WHERE (p.version_id,p.record_no,p.part_no)=(parts.version_id,parts.record_no,parts.part_no)
+                  AND p.field_key IN ('work.description','project.description')
+                  AND NOT t.is_sensitive AND p.start_offset>=0 AND p.end_offset<=char_length(t.raw_text)
+                OFFSET 0
+            ) source
+        )
+        SELECT version_id, sum(char_length(fragment))
+        FROM fragments WHERE char_length(fragment)>=8
+        GROUP BY version_id
+    """), {"versions": versions, "slice": SLICE_VERSION}).all())
+
+
 def retrieval(session, departments, job_id, application_id=None, *, unassigned=False, workspace_ids=None,
               skill_catalog=None, scores_only=False):
     source, requirements = current_job(session, job_id, skill_catalog)
@@ -453,6 +487,9 @@ def retrieval(session, departments, job_id, application_id=None, *, unassigned=F
     for (app_id, number), edge in lanes["vector"].items():
         evidence_by_app[app_id][number] = edge.get("type_scores") or {}
     skill_items = [item["requirement_no"] for item in requirements if item["kind"] == "skill"]
+    content_lengths = experience_content_lengths(
+        session, [row["version_id"] for row in eligible if row["indexed"]],
+    ) if semantic_items or skill_items else {}
     candidates = {}
     for row in pool:
         app_id = row["id"]
@@ -477,7 +514,8 @@ def retrieval(session, departments, job_id, application_id=None, *, unassigned=F
             degree_gap = (degree_target - row["degree_rank"] if education_status == "below_requirement"
                           and row.get("degree_rank") is not None else None)
             score = evidence_score(requirements, evidence_by_app[app_id], skill_scores, education_status,
-                                   degree_gap=degree_gap, work_months=row.get("work_months"))
+                                   degree_gap=degree_gap, work_months=row.get("work_months"),
+                                   experience_chars=content_lengths.get(row["version_id"], 0))
         candidates[app_id] = {"version_id": row["version_id"], "status": status, "score": score,
                               "has_evidence": app_id in evidence_ids, "in_recall_pool": app_id in recall_order,
                               "skill_coverage": score["skill_coverage"] if score and skill_items else None}

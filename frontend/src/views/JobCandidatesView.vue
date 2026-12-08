@@ -4,11 +4,12 @@ import { useRoute, useRouter } from 'vue-router'
 import { DocumentTextOutline } from '@vicons/ionicons5'
 import { ElButton, ElDialog, ElInput, ElMessage, ElOptionGroup, ElPagination, ElSelect, ElOption, ElTag, ElTooltip } from 'element-plus'
 import { api } from '@/api/client'
-import { jobStatusLabel, label, locationText, schoolTagLabels, targetRoleLabel, type JobCandidatePage,
+import { jobStatusLabel, locationText, resumeTagLabel, schoolTagLabels, targetRoleLabel, type JobCandidatePage,
   type JobEvidenceReport, type JobEvidenceSource, type ResumeCard, type TransferJob } from '@/api/hr'
 import JobMatchDetails from '@/components/JobMatchDetails.vue'
 import JobPostingDetails from '@/components/JobPostingDetails.vue'
 import ResumeBook from '@/components/ResumeBook.vue'
+import CandidateAvatar from '@/components/CandidateAvatar.vue'
 
 type CandidateRow = JobCandidatePage['items'][number]
 const route=useRoute()
@@ -22,32 +23,40 @@ const error=ref('')
 const selectedId=ref<number>()
 const reportVisible=ref(false)
 const jobId=computed(()=>String(route.params.jobId || ''))
-/* 头像按行加载：解析失败或无头像时回退为名字。 */
+/* 头像按行加载，由卡片在照片缺失时显示头像图标。 */
 const avatars=ref(new Map<number,string>())
 let avatarUrls:string[]=[]
 function releaseAvatars() {for(const url of avatarUrls) URL.revokeObjectURL(url);avatarUrls=[];avatars.value=new Map()}
 async function loadAvatars(items:CandidateRow[], seq:number) {
   const results=await Promise.allSettled(items.filter(item=>item.has_avatar && item.version_id)
     .map(async item=>[item.id,await api.get<Blob>('/hr/applications/'+item.id+'/avatar?version='+item.version_id)] as const))
-  if(seq!==requestSequence) return
+  if(seq!==avatarSequence) return
   const next=new Map<number,string>()
   for(const result of results) if(result.status==='fulfilled') next.set(result.value[0],URL.createObjectURL(result.value[1]))
   avatars.value=next;avatarUrls=[...next.values()]
 }
 let requestSequence=0
-async function load() {
+let avatarSequence=0
+function avatarKeys(items:CandidateRow[]) {
+  return items.filter(row=>row.has_avatar).map(row=>row.id+':'+row.version_id).sort().join(',')
+}
+async function load(background=false) {
   const seq=++requestSequence
-  error.value=''; loading.value=true
+  if (!background) {error.value=''; loading.value=true}
   try {
-    const result=await api.get<JobCandidatePage>('/jobs/'+encodeURIComponent(jobId.value)+'/candidates?'+new URLSearchParams({page:String(page.value),size:String(size.value),ranking:'hybrid',pool:pool.value}))
+    const result=await api.get<JobCandidatePage>('/jobs/'+encodeURIComponent(jobId.value)+'/candidates?'+new URLSearchParams({page:String(page.value),size:String(size.value),view:'summary',pool:pool.value}))
     if(seq!==requestSequence) return
+    const photosChanged=avatarKeys(data.value?.items ?? [])!==avatarKeys(result.items)
     data.value=result
-    selectedId.value=undefined; releaseAvatars()
-    void loadAvatars(result.items,seq)
+    if (!background) selectedId.value=undefined
+    if (photosChanged || !background) {
+      releaseAvatars()
+      void loadAvatars(result.items,++avatarSequence)
+    }
     /* 调剂目标列表进页直显：首个候选人可作 options 查询键（同页候选人同岗位，排除项一致）。 */
     if(!transferLoaded.value && !transferLoading.value && result.items.length) void ensureTransferJobs(result.items[0].id)
   } catch (cause) {
-    if(seq===requestSequence) {error.value=(cause as Error).message;data.value=undefined;releaseAvatars()}
+    if(seq===requestSequence && !background) {error.value=(cause as Error).message;data.value=undefined;++avatarSequence;releaseAvatars()}
   }
   finally {if(seq===requestSequence)loading.value=false}
 }
@@ -62,7 +71,7 @@ const selected=computed<CandidateRow|undefined>(()=>data.value?.items.find(item=
 function degreeLine(tags:ResumeCard['tags']) {
   const degree=tags.find(tag=>tag.type==='degree')
   const tiers=tags.filter(tag=>tag.type==='school' && schoolTagLabels[tag.value]).map(tag=>schoolTagLabels[tag.value])
-  const degreeText=degree?label(degree.value):''
+  const degreeText=degree?resumeTagLabel(degree):''
   return tiers.length ? (degreeText?degreeText+'（'+tiers.join('/')+'）':tiers.join('/')) : degreeText
 }
 function experienceText(tags:ResumeCard['tags']) {
@@ -262,7 +271,13 @@ function openEvidence(source:JobEvidenceSource) {
   previewPage.value=source.locator.page || 1
   previewVisible.value=true
 }
-onBeforeUnmount(()=>{requestSequence++;reportSequence++;releaseAvatars()})
+let refreshBusy=false
+const listTimer=setInterval(async ()=>{
+  if (!data.value || loading.value || refreshBusy || dragging || document.hidden) return
+  refreshBusy=true
+  try { await load(true) } finally { refreshBusy=false }
+},20000)
+onBeforeUnmount(()=>{clearInterval(listTimer);requestSequence++;avatarSequence++;reportSequence++;releaseAvatars()})
 </script>
 
 <template>
@@ -276,7 +291,7 @@ onBeforeUnmount(()=>{requestSequence++;reportSequence++;releaseAvatars()})
         <ElTag v-if="data" :type="data.job.status==='open'?'success':data.job.status==='paused'?'warning':'info'" effect="light">{{ jobStatusLabel(data.job.status) }}</ElTag>
       </div>
     </header>
-    <p v-if="error" class="hire-error" role="alert">{{ error }} <ElButton text type="primary" @click="load">重试</ElButton></p>
+    <p v-if="error" class="hire-error" role="alert">{{ error }} <ElButton text type="primary" @click="load()">重试</ElButton></p>
     <p v-else-if="!data" class="hire-muted" role="status">正在加载候选人…</p>
     <template v-if="data">
       <section class="candidate-workbench" :class="{ 'report-collapsed':!reportVisible }" :aria-busy="loading">
@@ -340,7 +355,9 @@ onBeforeUnmount(()=>{requestSequence++;reportSequence++;releaseAvatars()})
           <div v-if="data.items.length" class="candidate-rows" role="list" aria-label="关联候选人列表">
             <article v-for="row in data.items" :key="row.id" class="candidate-row" :class="{selected:row.id===selected?.id,'drag-enabled':pool==='linked'}" role="listitem" tabindex="0" :draggable="pool==='linked'" @dragstart="onDragStart($event,row)" @dragend="onDragEnd" @click="selectCandidate(row)" @keydown.enter="selectCandidate(row)">
               <div class="candidate-person">
-                <span class="candidate-avatar" aria-hidden="true"><img v-if="avatars.get(row.id)" :src="avatars.get(row.id)" alt=""><i v-else>{{ (row.name || '申').slice(0,2) }}</i></span>
+                <CandidateAvatar class="candidate-avatar" :src="avatars.get(row.id)" :gender="row.gender">
+                  <span>{{ (row.name || '简历').slice(0,2) }}</span>
+                </CandidateAvatar>
                 <div class="candidate-person-info">
                   <div class="candidate-name-line">
                     <button type="button" class="candidate-name" @click.stop="openProfile(row.id)">{{ row.name || '申请 #'+row.id }}</button>
@@ -355,7 +372,7 @@ onBeforeUnmount(()=>{requestSequence++;reportSequence++;releaseAvatars()})
                   <small v-if="row.match_score.missing_required_skills.length">缺失必备技能 {{ row.match_score.missing_required_skills.length }} 项</small>
                 </template>
                 <span v-else-if="row.retrieval_status">{{ retrievalLabels[row.retrieval_status] }}</span>
-                <span v-else class="progress-empty">待评分</span>
+                <span v-else class="progress-empty">{{ row.match_pending ? '待匹配' : '待评分' }}</span>
                 <button v-if="pool==='linked'" type="button" class="candidate-transfer" :aria-label="'调整 '+(row.name||'申请 #'+row.id)+' 到其他岗位'" @click.stop="openTransfer(row)">调整到…</button>
               </div>
             </article>
@@ -407,7 +424,8 @@ onBeforeUnmount(()=>{requestSequence++;reportSequence++;releaseAvatars()})
         </aside>
       </section>
       <ElDialog v-model="previewVisible" title="简历原文" width="min(840px, 96vw)" destroy-on-close>
-        <ResumeBook v-if="selected && previewVisible" class="evidence-preview" :resume="selected" :initial-page="previewPage" embedded/>
+        <ResumeBook v-if="selected && previewVisible" class="evidence-preview" :resume="selected"
+          :avatar-url="avatars.get(selected.id)" :initial-page="previewPage" embedded/>
       </ElDialog>
       <ElDialog v-model="transferDialog" title="调整候选人到其他岗位" width="min(460px, 94vw)" destroy-on-close>
         <div v-if="transferApp" class="transfer-form">
@@ -473,7 +491,6 @@ onBeforeUnmount(()=>{requestSequence++;reportSequence++;releaseAvatars()})
 .candidate-row.selected { background:#eff8f6;box-shadow:inset 3px 0 var(--hire-accent); }
 .candidate-person,.candidate-name-line { display:flex;align-items:center;gap:7px;min-width:0;flex-wrap:wrap; }
 .candidate-avatar { display:grid;place-items:center;width:38px;height:38px;flex:none;border-radius:50%;overflow:hidden;background:var(--hire-soft);color:var(--hire-accent-dark);font-size:13px; }
-.candidate-avatar img { width:100%;height:100%;object-fit:cover; }
 .candidate-name { border:0;padding:0;background:none;color:var(--hire-ink);font-weight:650;cursor:pointer; }
 .candidate-name:hover { color:var(--hire-accent-dark); }
 .degree-inline { padding:2px 7px;border-radius:20px;background:#f0f7f5;color:var(--hire-accent-dark);font-size:11px; }

@@ -14,6 +14,7 @@ COPY app/ app/
 COPY worker/ worker/
 COPY migrations/ migrations/
 COPY scripts/showcase_dataset.py scripts/init_lan_admin.py scripts/
+RUN python -c "import app.main"
 USER resume
 EXPOSE 8000
 CMD ["uvicorn","app.main:app","--host","0.0.0.0","--port","8000"]
@@ -29,5 +30,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 ENV PYTHONPATH=/opt/resume-cv
 COPY app/ app/
 COPY worker/ worker/
+RUN python -c 'from worker.celery_app import celery_app; assert {"worker.process_resume","worker.sync_ftp_job_catalog"}.issubset(celery_app.tasks)'
 USER resume
 CMD ["celery","-A","worker.celery_app","worker","-Q","celery,resume_user,resume_bulk","-l","info","--concurrency","1","--prefetch-multiplier=1"]

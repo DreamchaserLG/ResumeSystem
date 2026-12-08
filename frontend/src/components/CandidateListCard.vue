@@ -1,12 +1,31 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-import { label, targetRoleLabel, type ResumeCard } from '@/api/hr'
+import { computed, ref, watch } from 'vue'
+import { api } from '@/api/client'
+import { label, resumeTagLabel, targetRoleLabel, type ResumeCard } from '@/api/hr'
+import CandidateAvatar from './CandidateAvatar.vue'
 
 const props = defineProps<{ row:ResumeCard; active:boolean; statusLabel:string; statusColor:string;
   appearance:'resume'|'talent' }>()
 const emit = defineEmits<{ select:[] }>()
 const name = computed(() => props.row.name?.trim() || '')
 const initial = computed(() => props.row.name?.trim().slice(0, 2) || '简历')
+const avatar = ref('')
+watch([()=>props.row.id,()=>props.row.version_id,()=>props.row.has_avatar],
+  ([id,version,hasAvatar],_,onCleanup)=>{
+    avatar.value=''
+    if(id<=0 || !version || !hasAvatar) return
+    const request=new AbortController()
+    let url=''
+    onCleanup(()=>{
+      request.abort()
+      if(url) URL.revokeObjectURL(url)
+    })
+    void api.get<Blob>(`/hr/applications/${id}/avatar?version=${version}`,request.signal).then(photo=>{
+      if(request.signal.aborted) return
+      url=URL.createObjectURL(photo)
+      avatar.value=url
+    }).catch(()=>{})
+  },{immediate:true})
 const position = computed(() => props.row.job_id ? props.row.job_title : targetRoleLabel(props.row.target_role) || '来自简历库')
 const tags = computed(() => props.row.tags.filter(tag=>['student','degree','capability','language'].includes(tag.type)).slice(0,3))
 const score = computed(() => props.appearance === 'resume' ? props.row.match_percent : null)
@@ -18,13 +37,15 @@ const parseStatus = computed(() => ['failed','parsed','parsing'].includes(props.
     :aria-current="active || undefined" :style="{'--status-color': statusColor}" @click="emit('select')">
     <span v-if="score!=null" class="workbench-card-track" role="progressbar" :aria-label="name+' 岗位匹配度'"
       :aria-valuenow="score" aria-valuemin="0" aria-valuemax="100"><i :style="{width:score+'%'}"></i></span>
-    <span class="workbench-card-initial" aria-hidden="true">{{ initial }}</span>
+    <CandidateAvatar class="workbench-card-initial" :src="avatar" :gender="row.gender">
+      <span class="workbench-card-fallback">{{ appearance==='resume' ? name || '简历' : initial }}</span>
+    </CandidateAvatar>
     <span class="workbench-card-name"><strong :title="name">{{ name }}</strong><span :title="position">{{ position }}</span></span>
     <strong v-if="score!=null" class="workbench-card-score" title="岗位匹配度">{{ score.toFixed(2) }}<small>%</small></strong>
     <span class="workbench-card-footer">
       <span class="workbench-card-tags">
         <span v-if="parseStatus">{{ parseStatus }}</span>
-        <span v-for="tag in tags" :key="tag.id" :title="label(tag.value)">{{ label(tag.value) }}</span>
+        <span v-for="tag in tags" :key="tag.id" :title="resumeTagLabel(tag)">{{ resumeTagLabel(tag) }}</span>
       </span>
       <span class="workbench-card-status" :title="statusLabel">{{ statusLabel }}</span>
     </span>
@@ -40,6 +61,7 @@ const parseStatus = computed(() => ['failed','parsed','parsing'].includes(props.
   transition:background var(--rs-motion-fast),border-color var(--rs-motion-fast),box-shadow var(--rs-motion-fast)
 }
 .workbench-card--talent {--card-accent:#3e618a;--card-tint:#edf3fa;padding-left:14px}
+.workbench-card--resume {grid-template-columns:58px minmax(0,1fr) auto}
 .workbench-card--talent::before {content:'';position:absolute;inset:0 auto 0 0;width:3px;background:var(--status-color)}
 .workbench-card:hover,.workbench-card[aria-current=true] {border-color:color-mix(in srgb,var(--card-accent) 52%,white)}
 .workbench-card[aria-current=true] {background:color-mix(in srgb,var(--card-tint) 55%,white);box-shadow:0 2px 7px color-mix(in srgb,var(--card-accent) 12%,transparent)}
@@ -47,6 +69,8 @@ const parseStatus = computed(() => ['failed','parsed','parsing'].includes(props.
 .workbench-card-track {position:absolute;inset:0 0 auto;height:3px;background:var(--card-tint)}
 .workbench-card-track i {display:block;height:100%;background:var(--card-accent);border-radius:0 2px 2px 0}
 .workbench-card-initial {display:grid;place-items:center;width:36px;height:36px;border-radius:9px;background:var(--card-tint);color:var(--card-accent);font-size:12px;font-weight:700}
+.workbench-card--resume .workbench-card-initial {width:44px;height:44px;justify-self:center}
+.workbench-card--resume .workbench-card-initial:has(.workbench-card-fallback) {width:100%;height:auto;min-height:36px;padding:4px;box-sizing:border-box;text-align:center;white-space:normal;overflow-wrap:anywhere;line-height:1.25}
 .workbench-card-name {min-width:0;display:grid;gap:2px}
 .workbench-card-name strong,.workbench-card-name>span {overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .workbench-card-name strong {font-size:14px;line-height:1.45}

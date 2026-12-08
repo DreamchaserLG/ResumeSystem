@@ -6,6 +6,7 @@ from sqlalchemy import text
 
 from app.core.config import get_settings
 from app.core.db import rls_session
+from app.core.job_candidate_snapshots import refresh_job_candidate_snapshots, snapshot_actor
 from app.core.workspace_scores import refresh_scores
 
 RECONCILE_INTERVAL = 30
@@ -20,12 +21,21 @@ def main():
         listener.execute("LISTEN workspace_score_refresh")
         logger.info("Listening for workspace score updates")
         while True:
+            snapshots = 0
+            actor = snapshot_actor()
+            if actor:
+                with rls_session(departments=actor.departments,user_id=actor.user_id,repeatable_read=True) as session:
+                    snapshots = refresh_job_candidate_snapshots(session,actor)
+                if snapshots:
+                    logger.info("Stored %s job candidate snapshots",snapshots)
             with rls_session(repeatable_read=True) as lookup:
                 departments = lookup.execute(text("SELECT id FROM department ORDER BY id")).scalars().all()
             with rls_session(departments=departments, repeatable_read=True) as session:
                 updated = refresh_scores(session, departments)
             if updated:
                 logger.info("Stored %s workspace scores", updated)
+            if snapshots==250:
+                continue
             # Periodic reconciliation covers missed notifications and month-based experience gates.
             next(listener.notifies(timeout=RECONCILE_INTERVAL, stop_after=1), None)
 

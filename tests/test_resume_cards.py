@@ -7,10 +7,21 @@ import pymupdf
 from sqlalchemy import text
 
 from app.api import uploads
+from app.core.cards import is_graduating_job
 from app.core.db import owner_engine
 from app.main import app
 from conftest import sign_in
 from worker.tasks.parse import process_resume
+
+
+def test_graduating_job_matches_coding_and_trainees():
+    assert is_graduating_job("ＡＩ Coding实习生")
+    assert is_graduating_job("AI 编程／AI应用实习生")
+    assert is_graduating_job("财务管培生")
+    assert is_graduating_job("管理培训生")
+    assert not is_graduating_job("接待员")
+    assert not is_graduating_job("秘书")
+    assert not is_graduating_job("AI 应用工程师")
 
 
 def pdf_resume():
@@ -103,7 +114,8 @@ def test_resume_cards_scope_filter_pagination_and_preview(monkeypatch):
                                   json={"query":"Resume QA","size":1,"sort":"relevance"}).json()
             assert compact["total"] == 1
             card = compact["items"][0]
-            assert card["id"] == app_id and card["gender"] is None
+            assert card["id"] == app_id and card["gender"] == "female"
+            assert card["phone"] is None and card["address"] is None
             assert card["tags"] == [tag for tag in row["tags"] if tag["type"] in {"degree","language","capability"}]
             detail = client.get(base+"?include_card=true",headers=hr).json()
             assert detail["card_profile"] == {key: row[key] for key in (
@@ -124,6 +136,30 @@ def test_resume_cards_scope_filter_pagination_and_preview(monkeypatch):
             without_photo = client.get(base+f"/preview?page=1&version={version}", headers=hr)
             assert without_photo.status_code == 200 and without_photo.content != image1.content
             assert client.get(base+"/avatar", headers=hr).status_code == 404
+            assert client.post(policy_path, headers=admin, json={
+                "field_key":"profile.gender","purpose":"preview","allowed":False,"reason":"验证候选人图标遵守性别预览权限",
+            }).status_code == 200
+            restricted = client.post(path+"?workspace_view=true", headers=hr, json={"application_id":app_id}).json()["items"][0]
+            assert restricted["gender"] is None and restricted["has_avatar"] is False
+            talent_path = "/api/v1/talent"
+            add = client.post(talent_path, headers=hr, json={"application_id":app_id})
+            assert add.status_code == 201
+            talent_id = add.json()["id"]
+            record = f"{talent_path}/{talent_id}"
+            followup = client.post(record+"/followups", headers=hr, json={"content":"保留合成跟进"})
+            assert followup.status_code == 201
+            assert client.delete(record, headers=other).status_code == 404
+            for _ in range(2):
+                removed = client.delete(record, headers=hr)
+                assert removed.status_code == 200 and removed.json()["removed"]
+            assert client.get(record, headers=hr).status_code == 404
+            assert client.post(talent_path+f"/search?talent_id={talent_id}", headers=hr, json={}).json()["total"] == 0
+            resume_card = client.post(path, headers=hr, json={"application_id":app_id}).json()["items"][0]
+            assert resume_card["in_talent"] is False
+            restored = client.post(talent_path, headers=hr, json={"application_id":app_id})
+            assert restored.json() == {"id":talent_id,"duplicate":False}
+            history = client.get(record+"/followups", headers=hr).json()["items"]
+            assert history[0]["id"] == followup.json()["id"]
             assert client.post(base+"/purge", headers=hr, json={"reason":"清理合成测试"}).json()["cleanup_pending"] == 0
         finally:
             for field in keys:

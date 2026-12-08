@@ -8,7 +8,7 @@ from app.core.db import owner_engine
 from app.core.job_match_score import SCORE_VERSION
 from app.core.screening import VISIBLE
 from app.core.vector_index import DEFINITION_VERSION, MODEL_VERSION, SLICE_VERSION
-from app.core.vector_retrieval import retrieval
+from app.core.vector_retrieval import candidate_pool, retrieval
 
 BATCH_SIZE = 48
 SCORE_STAMP = """
@@ -38,7 +38,8 @@ def score_joins(target_job):
     """
 
 
-def score_inputs(session, departments, *, application_id=None, job_id=None, include_unassigned=False, pending_only=False):
+def score_inputs(session, departments, *, application_id=None, application_ids=None, job_id=None,
+                 include_unassigned=False, pending_only=False):
     if include_unassigned:
         target = "target.id"
         jobs = """JOIN job target ON target.id=a.job_id OR
@@ -53,18 +54,44 @@ def score_inputs(session, departments, *, application_id=None, job_id=None, incl
             FROM application a
             WHERE {VISIBLE} AND a.status<>'closed' AND a.active_version_id IS NOT NULL
               AND (CAST(:application AS bigint) IS NULL OR a.id=:application)
+              AND (CAST(:applications AS bigint[]) IS NULL OR a.id=ANY(CAST(:applications AS bigint[])))
         )
         SELECT a.id,{target} AS job_id,a.version_id,st.policy_version,a.job_id IS NULL AS unassigned,
                ({SCORE_STAMP}) AS stamp,saved.payload
         FROM scoped a {jobs} {score_joins(target)}
         WHERE {target} IS NOT NULL AND (CAST(:job AS bigint) IS NULL OR {target}=:job) {pending}
         ORDER BY a.id,{target}
-    """), {**score_parameters(), "deps": departments, "application": application_id, "job": job_id}).all()
+    """), {**score_parameters(), "deps": departments, "application": application_id,
+            "applications":application_ids, "job": job_id}).all()
 
 
 def stored_match(session, departments, job_id, application_id, *, unassigned=False):
     rows = score_inputs(session, departments, job_id=job_id, application_id=application_id, include_unassigned=unassigned)
     return rows[0].payload if rows else None
+
+
+def stored_job_ranking(session, departments, job_id, *, unassigned=False):
+    session.execute(text("SET LOCAL jit=off"))
+    inputs = score_inputs(session, departments, job_id=job_id, include_unassigned=unassigned)
+    stored = {row.id:row.payload for row in inputs if row.unassigned==unassigned and row.payload is not None}
+    if not stored:
+        return None
+    pool = candidate_pool(session, {"deps":departments,"job":job_id,"unassigned":unassigned,
+                                   "model":MODEL_VERSION,"slice":SLICE_VERSION}, [], None)
+    candidates = {row["id"]:stored[row["id"]] for row in pool if row["id"] in stored}
+    if not candidates or len(candidates)!=len(pool):
+        return None
+    source = next(iter(candidates.values())).get("source")
+    if not source or source=="pending":
+        return None
+    order = sorted(candidates,key=lambda key:(
+        candidates[key]["score"] is None,
+        -(candidates[key]["score"] or {}).get("total",0),
+        -key,
+    ))
+    return {"source":source,"order":order,"candidates":candidates,
+            "indexed":sum(row["indexed"] for row in pool),
+            "eligible":sum(item.get("eligible",False) for item in candidates.values())}
 
 
 def write_scores(rows):

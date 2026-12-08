@@ -6,7 +6,7 @@ from app.core.extraction import degree_value, norm
 
 DUTY_KINDS = ("duty", "role")
 SEMANTIC_KINDS = (*DUTY_KINDS, "qualification")
-SCORE_VERSION = "evidence-v3"
+SCORE_VERSION = "evidence-v4-content-cap"
 SEMANTIC_WEIGHT = .65
 STRUCTURED_WEIGHT = .35
 SKILL_PENALTY = .4
@@ -15,6 +15,7 @@ FAMILY_WEIGHTS = {"work": .35, "project": .30}
 FAMILIES = {"work": "work", "internship": "work", "project": "project", "campus_project": "project"}
 # Fixed evidence anchors, independent of the current candidate pool.
 SEMANTIC_ANCHORS = ((.30, 0), (.50, .45), (.60, .76), (.70, .95), (.82, 1))
+CONTENT_ANCHORS = ((0, 15), (30, 25), (80, 40), (150, 60), (260, 82), (420, 100))
 CLAUSE_BOUNDARY = re.compile(r"[。！？；;，,\n]")
 NEGATION = re.compile(r"(?:未(?:曾|能|有)?|没有|不(?:会|具备|熟悉|掌握|擅长|要求|需要)|无)"
                       r"[^。！？；;，,\n]{0,8}$|\b(?:no|not|without|never)\s+(?:\w+\s+){0,3}$", re.I)
@@ -94,7 +95,15 @@ def semantic_breakdown(requirements, type_scores):
     }
 
 
-def evidence_score(requirements, type_scores, skill_evidence, education_status, *, degree_gap=None, work_months=None):
+def content_score_cap(experience_chars):
+    for (start, low), (end, high) in zip(CONTENT_ANCHORS, CONTENT_ANCHORS[1:]):
+        if experience_chars <= end:
+            return round(low + (high - low) * (experience_chars - start) / (end - start), 2)
+    return 100
+
+
+def evidence_score(requirements, type_scores, skill_evidence, education_status, *,
+                   degree_gap=None, work_months=None, experience_chars=None):
     semantic, _, families = semantic_breakdown(requirements, type_scores)
     skills = [item for item in requirements if item["kind"] == "skill"]
     missing = [item for item in skills if item["mandatory"] and not skill_evidence.get(item["requirement_no"])]
@@ -118,8 +127,13 @@ def evidence_score(requirements, type_scores, skill_evidence, education_status, 
     weights = {key: STRUCTURED_WEIGHTS[key] / weight_sum if value is not None else 0
                for key, value in components.items()}
     structured = sum(weights[key] * value for key, value in components.items() if value is not None)
+    base_total = round(100 * (SEMANTIC_WEIGHT * semantic + STRUCTURED_WEIGHT * structured), 2)
+    content_cap = content_score_cap(experience_chars) if experience_chars is not None else 100
     return {
-        "total": round(100 * (SEMANTIC_WEIGHT * semantic + STRUCTURED_WEIGHT * structured), 2),
+        "total": min(base_total, content_cap),
+        "total_before_content_cap": base_total,
+        "content_cap": content_cap,
+        "content_experience_chars": experience_chars,
         "semantic": round(100 * semantic, 2),
         "structured": round(100 * structured, 2),
         "semantic_weight": SEMANTIC_WEIGHT,

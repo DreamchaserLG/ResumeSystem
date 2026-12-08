@@ -19,7 +19,8 @@ const overrides: GlobalThemeOverrides = {
     fontFamily: 'var(--rs-font-family)',
   },
   Card: { borderRadius: '14px' },
-  Button: { borderRadiusMedium: '9px' },
+  Button: { borderRadiusMedium: '9px', textColorPrimary:'#fff', textColorHoverPrimary:'#fff',
+    textColorPressedPrimary:'#fff', textColorFocusPrimary:'#fff', textColorDisabledPrimary:'#fff' },
   Input: { borderRadius: '9px' },
   Message: { colorSuccess: '#e3f5ed', textColorSuccess: '#14533f', iconColorSuccess: '#187653' },
 }

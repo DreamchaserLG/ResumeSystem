@@ -10,9 +10,10 @@ from sqlalchemy import text
 
 from app.api import ftp_catalog as api
 from app.core import ftp_catalog as catalog, ftp_source as ftp, workflow
-from app.core.auth import AuthContext, require_auth
+from app.core.auth import AuthContext, require_auth, require_recruitment_access
 from app.core.config import Settings
 from app.core.db import owner_engine
+from app.core.onboarding import archive_level, archive_month_date
 from app.main import app
 from worker.celery_app import celery_app
 from worker.tasks.ftp_catalog import delete_ftp_catalog_file
@@ -67,6 +68,96 @@ def test_file_mime_skips_markdown():
     assert ftp.file_mime("简历.PDF") == "application/pdf"
     assert ftp.file_mime("简历.docx") == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     assert ftp.file_mime("说明.txt") is None
+
+
+def test_archive_permissions_and_provisioned_three_level_folders():
+    admin = AuthContext(1, "", "", "super_admin", 1)
+    hr = AuthContext(2, "", "", "dept_hr", 1)
+    assert archive_level("2025入职") == archive_level("2027年入职") == "year"
+    assert archive_level("入职人员") == "root"
+    assert archive_level("入职人员/2026年") == "year"
+    assert archive_level("入职人员/2026年/12月") == "month"
+    assert archive_level("入职人员/2026年/13月") is None
+    assert archive_level("入职人员/2026年/1月/明细") is None
+    assert archive_level("其他部门/1月") is None
+    assert archive_month_date("2026入职/01月") is None
+    assert archive_month_date("入职人员/2000年/1月").isoformat() == "2000-01-01"
+    with pytest.raises(api.HTTPException) as rejected:
+        catalog.create_folder("入职人员/2026年", "1月", None, admin)
+    assert rejected.value.status_code == 422
+    with pytest.raises(api.HTTPException) as rejected:
+        catalog.create_folder("入职人员/2026年", "1月", None, hr)
+    assert rejected.value.status_code == 403
+    with pytest.raises(api.HTTPException) as rejected:
+        catalog.upload_archive_resume("入职人员/2026年", "样本.pdf", b"%PDF-sample", admin)
+    assert rejected.value.status_code == 422
+
+
+def test_provision_onboarding_tree_keeps_all_months_and_existing_content(monkeypatch):
+    source = MemorySource()
+    source.mkdir("入职人员")
+    source.mkdir("入职人员/2000年")
+    source.mkdir("入职人员/2000年/1月")
+    source.upload("入职人员/2000年/1月","既有简历.pdf",b"%PDF-existing")
+    recorded = set()
+    monkeypatch.setattr(catalog,"current_archive_year",lambda:2026)
+    monkeypatch.setattr(catalog,"_write_folder",lambda _db,folder,_old: recorded.add(folder.path))
+    for _ in range(2):
+        catalog._provision_onboarding_tree(None,source,{},2000)
+    assert len(recorded) == 1 + 27 + 27*12
+    assert source.folders["入职人员/2000年/1月"] == {"既有简历.pdf":b"%PDF-existing"}
+    assert set(source.folders["入职人员/2026年"]) == {f"{month}月" for month in range(1,13)}
+
+
+def test_ST_S04_07_create_archive_folder_idempotently(monkeypatch):
+    source = MemorySource()
+    source.mkdir("入职人员")
+    source.mkdir("入职人员/2000年")
+    source.mkdir("入职人员/2000年/1月")
+    source.upload("入职人员/2000年/1月", "既有简历.pdf", b"%PDF-existing")
+    admin = AuthContext(1, "", "", "super_admin", 1)
+    actor = [admin]
+    recorded = set()
+
+    @contextmanager
+    def transaction():
+        yield SimpleNamespace(execute=lambda *_: SimpleNamespace(mappings=list))
+
+    @contextmanager
+    def open_source():
+        yield source
+
+    monkeypatch.setattr(catalog, "owner_engine", SimpleNamespace(begin=transaction))
+    monkeypatch.setattr(catalog, "lock_catalog", lambda _: True)
+    monkeypatch.setattr(catalog, "fresh_departments", lambda *_: [])
+    monkeypatch.setattr(catalog, "_write_folder", lambda _, folder, old: recorded.add(folder.path))
+    monkeypatch.setattr(ftp, "open_source", open_source)
+    monkeypatch.setattr(ftp, "enabled", lambda: True)
+    monkeypatch.setitem(app.dependency_overrides, require_recruitment_access, lambda: actor[0])
+    with TestClient(app) as client:
+        url = "/api/v1/job-catalog/archives/folders"
+        for _ in range(2):
+            response = client.post(url, json={"year":2000,"month":2})
+            assert response.status_code == 201, response.text
+            assert response.json() == {"path":"入职人员/2000年/2月"}
+        assert set(source.folders["入职人员/2000年"]) == {f"{month}月" for month in range(1,13)}
+        assert source.folders["入职人员/2000年/1月"] == {"既有简历.pdf":b"%PDF-existing"}
+        assert recorded == set(source.folders) - {""}
+        assert client.post(url, json={"year":2000,"month":13}).status_code == 422
+        assert client.post(url, json={"year":9999,"month":2}).status_code == 422
+        actor[0] = AuthContext(2, "", "", "dept_hr", 1)
+        assert client.post(url, json={"year":2000,"month":2}).status_code == 403
+
+
+def test_recruiting_folders_detect_empty_jobs_and_keep_existing_groups():
+    source = MemorySource()
+    for path in ("财务中心", "财务中心/新增岗位", "财务中心/现有分类", "财务中心/岗位组", "财务中心/岗位组/子岗位",
+                 "2026入职", "2026入职/财务中心"):
+        source.mkdir(path)
+    previous = {"财务中心/现有分类":{"job_id":None,"department_id":1}}
+    folders = catalog.snapshot(source,{1:"财务中心"},previous)
+    assert {folder.path for folder in folders if folder.job} == {"财务中心/新增岗位","财务中心/岗位组/子岗位"}
+    assert not source.downloads
 
 
 def test_windows_listing_fallback_and_filename_rules():
@@ -327,7 +418,7 @@ def test_sync_discovers_ftp_departments_and_nested_jobs(monkeypatch, tmp_path):
         """), {"paths": [root, category, job, empty]}).mappings().all()
         found = {row["path"]: (row["parent_path"], row["depth"], row["kind"], row["department"]) for row in rows}
         assert found == {root: (None, 1, "department", root), category: (root, 2, "folder", root),
-                         empty: (root, 2, "folder", root), job: (category, 3, "job", root)}
+                         empty: (root, 2, "job", root), job: (category, 3, "job", root)}
         assert connection.execute(text("""
             SELECT count(*) FROM department_admin da JOIN department d ON d.id=da.department_id WHERE d.name=:name
         """), {"name": root}).scalar_one() == 0

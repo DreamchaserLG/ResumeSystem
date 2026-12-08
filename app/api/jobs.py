@@ -8,9 +8,12 @@ from app.core.auth import AuthContext, require_auth, require_recruitment_access
 from app.core.cards import CardQuery, cards
 from app.core.db import rls_session, owner_engine
 from app.core.ftp_source import matches_folder_prefix
+from app.core.ftp_structure import refresh_recruiting_structure
+from app.core.job_candidate_snapshots import job_candidate_summary
 from app.core.screening import VISIBLE
 from app.core.vector_retrieval import JOB_CANDIDATE_SCOPE, retrieval
 from app.core.workflow import audit
+from app.core.workspace_scores import stored_job_ranking
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 REFERENCE_COLUMNS = """
@@ -92,7 +95,14 @@ def list_jobs(auth: AuthContext = Depends(require_auth)):
             JOIN department d ON d.id=da.department_id
             WHERE u.status='active' AND NOT u.directory_hidden GROUP BY u.id ORDER BY u.display_name,u.id
         """)).mappings()] if admin else []
+    structure = refresh_recruiting_structure()
+    folder_jobs = {folder["job_id"]:folder["department_id"] for folder in structure["folders"]
+                   if folder["job_id"] is not None}
+    filter_jobs = [row for row in rows if folder_jobs.get(row["id"]) == row["department_id"]]
+    visible_departments = {row["department_id"] for row in filter_jobs}
     return {"items": [dict(row) for row in rows], "scope": auth.role,
+            "filter_departments":[d for d in structure["departments"] if admin or d["id"] in visible_departments],
+            "filter_job_ids":[row["id"] for row in filter_jobs],
             "departments":[dict(row) for row in departments], "companies":companies,
             "recruiters":recruiters}
 
@@ -132,11 +142,23 @@ def _visible_job(session, auth, job_id):
 def job_candidates(job_id: int, page: int = Query(1, ge=1, le=10000), size: int = Query(20, ge=1, le=100),
                    ranking: Literal["sql", "hybrid"] = "hybrid",
                    pool: Literal["linked", "unassigned"] = "linked",
+                   view: Literal["full","summary"] = "full",
                    auth: AuthContext = Depends(require_recruitment_access)):
-    with rls_session(departments=auth.departments, user_id=auth.user_id) as session:
+    with rls_session(departments=auth.departments, user_id=auth.user_id, repeatable_read=True) as session:
         job = _visible_job(session, auth, job_id)
         unassigned = pool == "unassigned"
-        match = retrieval(session, auth.departments, job_id, unassigned=unassigned) if ranking == "hybrid" else None
+        if view == "summary" and ranking == "hybrid":
+            result = job_candidate_summary(session,auth,job,page,size,unassigned=unassigned)
+            result["unassigned_total"] = result["total"] if unassigned else session.execute(text(f"""
+                SELECT count(*) FROM application a WHERE {VISIBLE} AND a.job_id IS NULL
+                  AND a.status<>'closed' AND a.handling_department_id=:department
+            """), {"deps":auth.departments,"department":job["department_id"]}).scalar_one()
+            return {"job":job,**result}
+        match = None
+        if ranking == "hybrid":
+            match = stored_job_ranking(session,auth.departments,job_id,unassigned=unassigned)
+            if match is None:
+                match = retrieval(session, auth.departments, job_id, unassigned=unassigned)
         indexed = match is not None and match["source"] != "pending"
         request = CardQuery(job_id=None if unassigned else job_id,
                             department_id=job["department_id"] if unassigned else None,

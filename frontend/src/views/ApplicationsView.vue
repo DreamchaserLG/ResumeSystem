@@ -1,22 +1,23 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { RefreshOutline, ChevronBackOutline, DocumentTextOutline, EllipsisHorizontal, GitNetworkOutline, CloudUploadOutline, FolderOpenOutline, PersonOutline } from '@vicons/ionicons5'
+import { RefreshOutline, ChevronBackOutline, DocumentTextOutline, EllipsisHorizontal, GitNetworkOutline, CloudUploadOutline, FolderOpenOutline } from '@vicons/ionicons5'
 import { ElButton, ElDialog, ElInput, ElDropdown, ElDropdownMenu, ElDropdownItem, ElPagination, ElTag, ElMessage } from 'element-plus'
 import { api } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
 import { readResumeView, saveResumeView } from '@/api/session'
-import { dateLabel, label, locationText, schoolTagLabels, targetRoleLabel, type Detail, type ImportedResume, type Job, type ResumeCard, type ResumeCardPage } from '@/api/hr'
-import { jobDirectory } from '@/api/recruiting'
+import { dateLabel, label, locationText, resumeTagLabel, schoolTagLabels, targetRoleLabel, type Detail, type ImportedResume, type ResumeCard, type ResumeCardPage } from '@/api/hr'
+import { useJobFilters } from '@/composables/useJobFilters'
 import { addTalent, talentStatusOptions, type TalentStatusOption } from '@/api/talent'
 import ResumeBook from '@/components/ResumeBook.vue'
 import ResumeBatchImport from '@/components/ResumeBatchImport.vue'
 import CandidateFilterMenu from '@/components/CandidateFilterMenu.vue'
 import CandidateListCard from '@/components/CandidateListCard.vue'
+import CandidateAvatar from '@/components/CandidateAvatar.vue'
 import JobMatchDetails from '@/components/JobMatchDetails.vue'
 import ResumeHistory from '@/components/ResumeHistory.vue'
 import { filterSearchBody, type FilterSelection } from '@/components/ResumeFilters.vue'
-import { formatResumeText, resumeExperiences, resumeFieldGroups } from '@/resumeDisplay'
+import { formatResumeText, resumeExperiences, resumeFieldGroups, resumeNarratives } from '@/resumeDisplay'
 
 const route=useRoute(), router=useRouter()
 const auth=useAuthStore()
@@ -34,8 +35,7 @@ let restored:SavedView|undefined
 try {
   restored=JSON.parse(readResumeView() || 'null') ?? undefined
 } catch { /* Invalid browser state falls back to the route defaults. */ }
-const directoryDepartments=ref<{id:number;name:string}[]>([])
-const jobs=ref<Job[]>([])
+const {jobs,departments:directoryDepartments}=useJobFilters(cause=>{error.value=cause.message})
 const singleImportOpen=ref(false)
 const batchImportOpen=ref(false)
 const latestBatch=ref<{job:number;resumes:ImportedResume[]}>()
@@ -60,7 +60,8 @@ const naming=ref<{id:number; version:number; record:number}>()
 const nameDraft=ref('')
 const nameError=ref('')
 const nameSaving=ref(false)
-const evidenceGroups=computed(()=>resumeFieldGroups(details.value?.evidence ?? []))
+const narratives=computed(()=>resumeNarratives(details.value?.evidence ?? []))
+const evidenceGroups=computed(()=>resumeFieldGroups(details.value?.evidence ?? [],narratives.value.extraText))
 const experienceSections=computed(()=>[
   {title:'工作经历', records:resumeExperiences(details.value?.evidence ?? [],'work')},
   {title:'项目经历', records:resumeExperiences(details.value?.evidence ?? [],'project')},
@@ -72,17 +73,17 @@ const candidateOverview=computed(()=>{
   const profile=details.value?.card_profile ?? row
   const evidence=details.value?.evidence ?? []
   const valueFor=(key:string,record?:number)=>evidence.find(item=>item.field_key===key && (record==null || item.record_no===record))?.text
-  const highest=row.tags.find(item=>item.type==='degree')?.value
+  const highest=profile.tags.find(item=>item.type==='degree')
   const schools=details.value?.education ?? []
-  const education=schools.find(item=>item.degree===highest) ?? schools[0]
+  const education=schools.find(item=>item.degree===highest?.value) ?? schools[0]
   const skills=[...new Set(evidence.filter(item=>item.field_key==='skill.name')
     .map(item=>item.text.trim()).filter(Boolean))]
   return {
-    education,degree:highest?label(highest):'',major:education&&valueFor('education.major',education.record_no),
-    role:targetRoleLabel(row.target_role), summary:formatResumeText(evidence.filter(item=>item.field_key==='profile.summary')),
+    education,degree:highest?resumeTagLabel(highest):'',major:education&&valueFor('education.major',education.record_no),
+    role:targetRoleLabel(row.target_role), summary:narratives.value.summary,
     tags:profile.tags.filter(item=>['student','language','capability','domain'].includes(item.type)),skills,profile,
     skillText:formatResumeText(evidence.filter(item=>item.field_key==='skill.description')),
-    extraText:formatResumeText(evidence.filter(item=>item.field_key==='source.unassigned')),
+    extraText:narratives.value.extraText,
   }
 })
 const bounded=(value:number|undefined,min:number,max:number,fallback:number)=>Math.min(max,Math.max(min,value ?? fallback))
@@ -267,11 +268,6 @@ watch([listWidth,detailWidth,widthTuned],()=>{
 },{flush:'post'})
 onMounted(()=>{
   void load(incomingCandidate.value)
-  jobDirectory().then(result=>{
-    jobs.value=result.items
-    const departments=new Map(result.items.map(job=>[job.department_id,{id:job.department_id,name:job.department_name}]))
-    directoryDepartments.value=[...departments.values()].sort((a,b)=>a.id-b.id)
-  }).catch(cause=>{error.value=(cause as Error).message})
   talentStatusOptions().then(result=>{statuses.value=result}).catch(cause=>{error.value=(cause as Error).message})
   if(candidateWorkspace.value) {
     workspaceObserver=new ResizeObserver(([entry])=>{
@@ -443,11 +439,11 @@ function tagValue(tag:ResumeCard['tags'][number]) {
               <div class="candidate-context-top">
                 <header class="candidate-detail-header">
                   <button v-if="mobileDetails" type="button" class="aside-toggle mobile-back" aria-label="返回候选列表" @click="mobileDetails=false"><ChevronBackOutline/></button>
-                  <span class="candidate-avatar"><img v-if="avatar" :src="avatar" alt="候选人头像"><PersonOutline v-else aria-hidden="true"/></span>
+                  <CandidateAvatar class="candidate-avatar" :src="avatar" :gender="candidateOverview?.profile.gender"/>
                   <div class="candidate-identity"><h2 v-if="displayName(current) || current.in_talent">{{ displayName(current) }}
                     <span v-if="current.in_talent" class="talent-badge">已入人才库</span></h2>
                     <ElButton v-if="auth.isSuperAdmin && !displayName(current) && details?.name_record_no"
-                      text type="primary" @click="openNameForm">补录姓名</ElButton>
+                      class="unnamed-name-action" type="primary" @click="openNameForm">补录姓名</ElButton>
                     <p>{{ current.job_title }} <span>· 申请 #{{ current.id }}</span></p></div>
                   <div class="hire-toolbar candidate-action">
                     <ElButton type="primary" :icon="GitNetworkOutline" :loading="talentAdding" :disabled="current.in_talent || !current.version_id" @click="putInTalent">
@@ -479,7 +475,7 @@ function tagValue(tag:ResumeCard['tags'][number]) {
                     <div v-if="candidateOverview.profile.gender"><dt>性别</dt><dd>{{ genderLabels[candidateOverview.profile.gender] || candidateOverview.profile.gender }}</dd></div>
                     <div v-if="candidateOverview.degree"><dt>最高学历</dt><dd>{{ candidateOverview.degree }}</dd></div>
                     <div v-if="candidateOverview.profile.tags.some(tag=>tag.type==='experience')"><dt>工作经验</dt><dd>{{ candidateOverview.profile.tags.filter(tag=>tag.type==='experience').map(tagValue).join('') }}</dd></div>
-                    <div v-if="candidateOverview.profile.current_company || candidateOverview.profile.recent_company"><dt>当前公司</dt><dd>{{ candidateOverview.profile.current_company || candidateOverview.profile.recent_company }}</dd></div>
+                    <div v-if="candidateOverview.profile.current_company"><dt>当前公司</dt><dd>{{ candidateOverview.profile.current_company }}</dd></div>
                     <div v-if="candidateOverview.profile.salary_midpoint!=null"><dt>期望月薪</dt><dd>约 {{ candidateOverview.profile.salary_midpoint.toLocaleString('zh-CN') }} 元</dd></div>
                     <div v-if="candidateOverview.education"><dt>毕业院校 / 院校信息</dt><dd>{{ candidateOverview.education.school }}</dd></div>
                     <div v-if="candidateOverview.major"><dt>所学专业</dt><dd>{{ candidateOverview.major }}</dd></div>
@@ -547,9 +543,9 @@ function tagValue(tag:ResumeCard['tags'][number]) {
         </div>
       </form>
     </ElDialog>
-    <ResumeBatchImport v-model="singleImportOpen" mode="single" :jobs="jobs" :preferred-job="preferredImportJob"
+    <ResumeBatchImport v-model="singleImportOpen" mode="single" :jobs="jobs" :departments="directoryDepartments" :preferred-job="preferredImportJob"
       @select-resume="openImportedResume" @updated="load()"/>
-    <ResumeBatchImport v-model="batchImportOpen" mode="batch" :jobs="jobs" :preferred-job="preferredImportJob"
+    <ResumeBatchImport v-model="batchImportOpen" mode="batch" :jobs="jobs" :departments="directoryDepartments" :preferred-job="preferredImportJob"
       @imported="recordBatch" @select-resume="openImportedResume" @updated="load()"/>
   </main>
 </template>
@@ -585,8 +581,9 @@ function tagValue(tag:ResumeCard['tags'][number]) {
 .candidate-details {min-width:0;min-height:0;display:grid;grid-template-rows:minmax(0,1fr)}
 .candidate-detail-header {padding:11px 14px 8px;display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:8px 10px}
 .candidate-avatar{display:grid;place-items:center;width:42px;height:42px;background:linear-gradient(135deg,var(--hire-soft),#eef0ff);color:var(--hire-accent-dark);border:1px solid #d3e7e3;border-radius:50%;overflow:hidden;flex:none;box-shadow:0 5px 13px rgba(23,75,78,.08)}
-.candidate-avatar img{width:100%;height:100%;object-fit:cover}.candidate-avatar svg{width:23px;height:23px}.candidate-avatar .avatar-fallback{font-style:normal;font-size:14px;font-weight:650;letter-spacing:.5px}.candidate-identity{min-width:0}
+.candidate-identity{min-width:0}
 .candidate-identity h2{font-size:18px;line-height:1.3}.candidate-identity p{font-size:12px;color:var(--hire-muted);overflow-wrap:anywhere}
+.candidate-identity .unnamed-name-action{--el-button-text-color:#fff;--el-button-hover-text-color:#fff;--el-button-active-text-color:#fff;color:#fff}
 .candidate-action {grid-column:1/-1;justify-content:flex-start;gap:7px;padding-top:3px}
 .candidate-action .el-button {min-width:0;margin:0}
 .candidate-action .el-dropdown {margin-inline-start:auto}

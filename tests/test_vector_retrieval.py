@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 from app.core import vector_retrieval
 from app.core.job_match_score import (
-    education_criterion, evidence_score, experience_criterion, semantic_breakdown, semantic_evidence,
+    content_score_cap, education_criterion, evidence_score, experience_criterion, semantic_breakdown, semantic_evidence,
     semantic_support, skill_pattern, verified_mention,
 )
 from app.core.job_skills import infer_duty_skills
@@ -157,6 +157,7 @@ def test_evidence_outside_recall_is_not_reported_missing(monkeypatch):
     monkeypatch.setattr(vector_retrieval, "current_job", lambda *_: ("jd", requirements))
     monkeypatch.setattr(vector_retrieval, "candidate_pool", lambda *_: pool)
     monkeypatch.setattr(vector_retrieval, "skill_hits", lambda *_: {})
+    monkeypatch.setattr(vector_retrieval, "experience_content_lengths", lambda *_: {1: 16, 2: 420})
     monkeypatch.setattr(vector_retrieval, "RECALL_DEPTH", 1)
     session = Mock()
     session.execute.return_value.mappings.return_value = [
@@ -165,8 +166,21 @@ def test_evidence_outside_recall_is_not_reported_missing(monkeypatch):
         for ident, score in ((1, .9), (2, .8), (3, -.2))
     ]
     result = vector_retrieval.retrieval(session, [1], 1)
-    assert result["order"] == [1, 2, 3]
+    assert result["order"] == [2, 1, 3]
     candidates = result["candidates"]
+    assert candidates[1]["score"]["total"] == 20.33
+    assert candidates[2]["score"]["total"] == candidates[2]["score"]["total_before_content_cap"]
     assert candidates[2]["status"] == "evidence_outside_recall"
     assert candidates[2]["has_evidence"] and not candidates[2]["in_recall_pool"]
     assert candidates[3]["status"] == "no_evidence" and not candidates[3]["has_evidence"]
+
+
+def test_content_ceiling_does_not_raise_weak_matches_or_change_components():
+    requirements = [{"requirement_no": 1, "kind": "role", "weight": 1}]
+    full = evidence_score(requirements, {1: {"project": .9}}, {}, "not_required", experience_chars=420)
+    sparse = evidence_score(requirements, {1: {"project": .9}}, {}, "not_required", experience_chars=39)
+    low = evidence_score(requirements, {}, {}, "not_required", experience_chars=80)
+    assert full["total"] == full["total_before_content_cap"]
+    assert sparse["total"] == 27.7 and sparse["semantic"] == full["semantic"]
+    assert low["total"] == 35 and low["content_cap"] == 40
+    assert [content_score_cap(chars) for chars in (0, 30, 80, 150, 260, 420, 700)] == [15, 25, 40, 60, 82, 100, 100]

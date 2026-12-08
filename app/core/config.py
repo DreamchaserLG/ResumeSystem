@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     resume_ftp_encoding: str = "utf-8"
     resume_ftp_timezone: str = "Asia/Shanghai"
     resume_ftp_sync_minutes: int = Field(default=30, ge=1, le=1440)
+    resume_ftp_directory_sync_seconds: int = Field(default=30, ge=15, le=600)
     resume_ftp_sync_hour: int | None = Field(default=None, ge=0, le=23)
     resume_ftp_sync_minute: int = Field(default=0, ge=0, le=59)
     resume_ocr_cpu_threads: int = Field(default=2, ge=1, le=8)

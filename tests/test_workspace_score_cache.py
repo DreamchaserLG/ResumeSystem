@@ -14,6 +14,7 @@ def test_workspace_score_cache_respects_changes_and_reuses_missing_scores(monkey
     pipeline.set.side_effect = lambda key, value, **_: saved.update({key: value})
     monkeypatch.setattr(cards, "get_redis", lambda: redis)
     monkeypatch.setattr(cards, "catalog_for", lambda _: {})
+    monkeypatch.setattr(cards, "score_inputs", lambda *_, **__: [])
 
     def score_first(_session, _departments, job_id, *, workspace_ids, skill_catalog, scores_only):
         return {"candidates": {
@@ -52,6 +53,7 @@ def test_workspace_score_cache_defers_missing_scores_without_changing_cached_sco
     cache.mget.return_value = ['{"version_id":6,"score":{"total":60},"match_skills":[]}', None, 'null']
     monkeypatch.setattr(cards, "get_redis", lambda: cache)
     monkeypatch.setattr(cards, "catalog_for", lambda _: {})
+    monkeypatch.setattr(cards, "score_inputs", lambda *_, **__: [])
     compute = MagicMock()
     monkeypatch.setattr(cards, "_compute_workspace_matches", compute)
     refresh = MagicMock()
@@ -76,3 +78,21 @@ def test_workspace_score_cache_defers_missing_scores_without_changing_cached_sco
     assert fetch() == {}
     refresh.assert_called_once_with()
     compute.assert_not_called()
+
+
+def test_workspace_uses_current_stored_scores_when_cache_is_unavailable(monkeypatch):
+    score = {"version_id": 6, "score": {"total": 27.7}, "match_skills": []}
+    stored = MagicMock(return_value=[SimpleNamespace(id=1,payload=score),
+                                    SimpleNamespace(id=2,payload={"score":None})])
+    monkeypatch.setattr(cards, "score_inputs", stored)
+    monkeypatch.setattr(cards, "catalog_for", lambda _: {})
+    cache = MagicMock()
+    cache.mget.side_effect = RedisError()
+    monkeypatch.setattr(cards, "get_redis", lambda: cache)
+    refresh = MagicMock()
+    rows = [SimpleNamespace(id=app_id,job_id=2,version_id=6,job_revision="3",resume_revision="4")
+            for app_id in (1,2,3)]
+    assert cards.workspace_matches(None,[1],rows,1,set(),2026*12+12,defer=refresh) == {1:score}
+    stored.assert_called_once_with(None,[1],application_ids=[1,2,3])
+    assert len(cache.mget.call_args.args[0]) == 1
+    refresh.assert_called_once_with()

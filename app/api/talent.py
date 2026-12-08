@@ -4,6 +4,7 @@ from typing import Annotated
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
@@ -11,9 +12,10 @@ from app.core.auth import AuthContext, require_recruitment_access
 from app.core.cards import CardQuery, cards
 from app.core.db import owner_engine, rls_session
 from app.core.extraction import masked
-from app.core.onboarding import MONTH_PATTERN, onboarding_month_from_folders
+from app.core.onboarding import MONTH_PATTERN, TALENT_ONBOARDED_MONTH_SQL, archive_month_date, onboarding_month_from_folders
 from app.core.recruitment import rounds_for
 from app.core.screening import VISIBLE, _trusted
+from app.core.storage import open_file
 from app.core.talent_status import STATUS_OPTIONS, Status
 from app.core.workflow import audit, fresh_departments
 
@@ -28,10 +30,11 @@ SKILL_TAG = f"""SELECT DISTINCT cg.code,cg.display_order
     WHERE k.version_id=v.id AND {_trusted("k", "skill.name")}"""
 
 CARD = f"""
-    SELECT t.id,t.candidate_id,t.status,t.status_label,t.entered_at,t.updated_at,t.onboarded_month,
-           a.id AS application_id,j.title AS job_title,
+    SELECT t.id,t.candidate_id,t.status,t.status_label,t.entered_at,t.updated_at,
+           ({TALENT_ONBOARDED_MONTH_SQL}) AS onboarded_month,
+           a.id AS application_id,j.title AS job_title,t.onboarding_source_path AS archive_path,
            d.id AS department_id,d.name AS department_name,
-           CASE WHEN flags.name THEN p.name END AS name,
+           CASE WHEN flags.name THEN coalesce(p.name,regexp_replace(t.onboarding_source_path,'^.*/','')) END AS name,
            CASE WHEN flags.city THEN p.city END AS city,
            CASE WHEN flags.role THEN p.target_role END AS target_role,
            v.id AS version_id,v.status AS parse_status,
@@ -39,9 +42,10 @@ CARD = f"""
                SELECT c.code FROM ({SKILL_TAG}) c ORDER BY c.display_order,c.code
            ) ELSE ARRAY[]::text[] END AS capabilities
     FROM talent t
-    JOIN application a ON a.id=t.source_application_id AND a.deleted_at IS NULL
-    JOIN department d ON d.id=a.handling_department_id
-    JOIN resume_version v ON v.id=a.active_version_id
+    LEFT JOIN application a ON a.id=t.source_application_id AND a.deleted_at IS NULL
+    LEFT JOIN department d ON d.id=a.handling_department_id
+    JOIN resume_version v ON v.id=coalesce(a.active_version_id,
+        CASE WHEN t.onboarding_source_path IS NOT NULL THEN t.active_version_id END)
     LEFT JOIN resume_profile p ON p.version_id=v.id
     LEFT JOIN job j ON j.id=a.job_id
     CROSS JOIN LATERAL (
@@ -57,22 +61,31 @@ CARD = f"""
 """
 
 
-def _lock_talent(connection, talent_id, auth):
+def _lock_talent(connection, talent_id, auth, *, include_removed=False):
     departments = fresh_departments(connection, auth)
     row = connection.execute(text("""
-        SELECT t.status,t.status_label,t.onboarded_month,t.onboarding_folders
+        SELECT t.status,t.status_label,t.onboarded_month,t.onboarding_folders,t.removed_at,t.onboarding_source_path
         FROM application a JOIN talent t ON t.source_application_id=a.id
         WHERE t.id=:id AND a.deleted_at IS NULL AND a.handling_department_id=ANY(CAST(:deps AS bigint[]))
           AND (:admin OR t.status<>'hired')
+          AND (:include_removed OR t.removed_at IS NULL)
         FOR UPDATE OF a,t
-    """), {"id":talent_id,"deps":departments,"admin":auth.role=="super_admin"}).mappings().one_or_none()
+    """), {"id":talent_id,"deps":departments,"admin":auth.role=="super_admin",
+            "include_removed":include_removed}).mappings().one_or_none()
+    if row is None and auth.role=="super_admin":
+        row = connection.execute(text(f"""
+            SELECT t.status,t.status_label,({TALENT_ONBOARDED_MONTH_SQL}) AS onboarded_month,
+                   t.onboarding_folders,t.removed_at,t.onboarding_source_path
+            FROM talent t WHERE t.id=:id AND t.onboarding_source_path IS NOT NULL
+              AND (:include_removed OR t.removed_at IS NULL) FOR UPDATE
+        """), {"id":talent_id,"include_removed":include_removed}).mappings().one_or_none()
     if row is None:
         raise HTTPException(404, "人才不存在")
     return row
 
 
 def _ensure_visible(session, talent_id):
-    if not session.execute(text("SELECT 1 FROM talent WHERE id=:id"), {"id":talent_id}).first():
+    if not session.execute(text("SELECT 1 FROM talent WHERE id=:id AND removed_at IS NULL"), {"id":talent_id}).first():
         raise HTTPException(404, "人才不存在")
 
 
@@ -100,19 +113,19 @@ def list_talent(
         _require_onboarding_access(auth)
     if department_id is not None and auth.role != "super_admin":
         raise HTTPException(403, "部门筛选仅供超级管理员使用")
-    where = []
+    where = ["t.removed_at IS NULL"]
     params = {"status":status,"limit":limit,"offset":offset}
     if department_id is not None:
         where.append("a.handling_department_id=:department")
         params["department"] = department_id
     if query.strip():
-        where.append("""(strpos(lower(CASE WHEN flags.name THEN p.name ELSE '' END),lower(:q))>0
+        where.append("""(strpos(lower(CASE WHEN flags.name THEN coalesce(p.name,regexp_replace(t.onboarding_source_path,'^.*/','')) ELSE '' END),lower(:q))>0
             OR strpos(lower(CASE WHEN flags.role THEN p.target_role ELSE '' END),lower(:q))>0)""")
         params["q"] = query.strip()
     if capability:
         where.append(f"flags.filter_skills AND EXISTS (SELECT 1 FROM ({SKILL_TAG}) cap WHERE cap.code=:cap)")
         params["cap"] = capability
-    filters = (" WHERE " + " AND ".join(where)) if where else ""
+    filters = " WHERE " + " AND ".join(where)
     with rls_session(departments=auth.departments, user_id=auth.user_id) as session:
         rows = session.execute(text(f"""
             WITH filtered AS MATERIALIZED ({CARD}{filters}),
@@ -165,7 +178,7 @@ def _followup_page(session, talent_id, before=None):
 @router.get("/{talent_id}")
 def talent_detail(talent_id: int, auth: AuthContext = Depends(require_recruitment_access)):
     with rls_session(departments=auth.departments, user_id=auth.user_id) as session:
-        row = session.execute(text(CARD + " WHERE t.id=:id"), {"id":talent_id}).mappings().one_or_none()
+        row = session.execute(text(CARD + " WHERE t.id=:id AND t.removed_at IS NULL"), {"id":talent_id}).mappings().one_or_none()
         if row is None:
             raise HTTPException(404, "人才不存在")
         return dict(row, interviews=_interviews(session, talent_id))
@@ -175,11 +188,15 @@ def talent_detail(talent_id: int, auth: AuthContext = Depends(require_recruitmen
 def talent_workspace(talent_id: int, auth: AuthContext = Depends(require_recruitment_access)):
     with rls_session(departments=auth.departments, user_id=auth.user_id) as session:
         row = session.execute(text(f"""
-            SELECT a.id,a.active_version_id AS version_id,a.job_id,d.mime_type,t.onboarded_month
-            FROM talent t JOIN application a ON a.id=t.source_application_id
-            LEFT JOIN resume_version v ON v.id=a.active_version_id
+            SELECT a.id,v.id AS version_id,a.job_id,d.mime_type,
+                   ({TALENT_ONBOARDED_MONTH_SQL}) AS onboarded_month,t.onboarding_source_path
+            FROM talent t LEFT JOIN application a ON a.id=t.source_application_id
+            LEFT JOIN resume_version v ON v.id=coalesce(a.active_version_id,
+                CASE WHEN t.onboarding_source_path IS NOT NULL THEN t.active_version_id END)
             LEFT JOIN resume_document d ON d.id=v.document_id
-            WHERE t.id=:id AND {VISIBLE}
+            WHERE t.id=:id AND t.removed_at IS NULL AND
+                ((a.id IS NOT NULL AND {VISIBLE}) OR
+                 (t.onboarding_source_path IS NOT NULL AND app_is_super_admin()))
         """), {"id":talent_id,"deps":auth.departments}).mappings().one_or_none()
         if row is None:
             raise HTTPException(404, "人才不存在")
@@ -187,8 +204,32 @@ def talent_workspace(talent_id: int, auth: AuthContext = Depends(require_recruit
         result = {"version_id":row["version_id"],"original_mime_type":row["mime_type"],"rounds":rounds,
                   "onboarded_month":row["onboarded_month"],
                   "interviews":_interviews(session, talent_id),"followups":_followup_page(session, talent_id)}
-        audit(session, auth.user_id, "view_resume_detail", row["id"], {"version_id":row["version_id"]})
+        if row["onboarding_source_path"]:
+            audit(session,auth.user_id,"view_resume_detail",talent_id,{"version_id":row["version_id"]},target_type="talent")
+        else:
+            audit(session,auth.user_id,"view_resume_detail",row["id"],{"version_id":row["version_id"]})
     return result
+
+
+@router.get("/{talent_id}/archive-original")
+def archive_original(talent_id: int, auth: AuthContext = Depends(require_recruitment_access)):
+    _require_onboarding_access(auth)
+    with rls_session(departments=auth.departments,user_id=auth.user_id) as session:
+        document = session.execute(text("""
+            SELECT d.object_key,d.original_filename,d.mime_type
+            FROM talent t JOIN resume_version v ON v.id=t.active_version_id
+            JOIN resume_document d ON d.id=v.document_id
+            WHERE t.id=:id AND t.removed_at IS NULL AND t.onboarding_source_path IS NOT NULL
+        """), {"id":talent_id}).mappings().one_or_none()
+        if document is None:
+            raise HTTPException(404,"归档简历不存在")
+        try:
+            path = open_file(document["object_key"])
+        except FileNotFoundError:
+            raise HTTPException(404,"归档原件不可用") from None
+        audit(session,auth.user_id,"view_resume_original",talent_id,target_type="talent")
+    return FileResponse(path,media_type=document["mime_type"],filename=document["original_filename"],
+                        headers={"Cache-Control":"private, no-store","X-Content-Type-Options":"nosniff"})
 
 
 class TalentIn(BaseModel):
@@ -212,12 +253,19 @@ def _ensure_talent(connection, application_id, auth):
     talent_id = connection.execute(text("""
         INSERT INTO talent(candidate_id,active_version_id,source_application_id,entered_by)
         VALUES(:candidate,:version,:application,:actor)
-        ON CONFLICT(candidate_id) DO NOTHING RETURNING id
+        ON CONFLICT(candidate_id) DO UPDATE SET removed_at=NULL,updated_at=now()
+        WHERE talent.removed_at IS NOT NULL AND (:admin OR talent.status<>'hired')
+          AND EXISTS (
+              SELECT 1 FROM application origin
+              WHERE origin.id=talent.source_application_id AND origin.deleted_at IS NULL
+                AND origin.handling_department_id=ANY(CAST(:deps AS bigint[]))
+          )
+        RETURNING id
     """), params).scalar_one_or_none()
     if talent_id is None:
         existing = connection.execute(text("""
             SELECT t.id FROM talent t JOIN application a ON a.id=t.source_application_id
-            WHERE t.candidate_id=:candidate AND a.deleted_at IS NULL
+            WHERE t.candidate_id=:candidate AND t.removed_at IS NULL AND a.deleted_at IS NULL
               AND a.handling_department_id=ANY(CAST(:deps AS bigint[]))
               AND (:admin OR t.status<>'hired')
         """), params).scalar_one_or_none()
@@ -232,6 +280,16 @@ def _ensure_talent(connection, application_id, auth):
 def add_talent(body: TalentIn, auth: AuthContext = Depends(require_recruitment_access)):
     with owner_engine.begin() as connection:
         return _ensure_talent(connection, body.application_id, auth)
+
+
+@router.delete("/{talent_id}")
+def remove_talent(talent_id: int, auth: AuthContext = Depends(require_recruitment_access)):
+    with owner_engine.begin() as connection:
+        current = _lock_talent(connection, talent_id, auth, include_removed=True)
+        if current["removed_at"] is None:
+            connection.execute(text("UPDATE talent SET removed_at=now(),updated_at=now() WHERE id=:id"), {"id":talent_id})
+            audit(connection, auth.user_id, "talent_remove", talent_id, {}, target_type="talent")
+    return {"removed": True}
 
 
 class StatusChange(BaseModel):
@@ -266,6 +324,13 @@ def _onboarding_details(change, current, auth):
     _require_onboarding_access(auth)
     folders = change.onboarding_folders
     month = date.fromisoformat(change.onboarded_month + "-01") if change.onboarded_month else None
+    if current.get("onboarding_source_path"):
+        path = current["onboarding_source_path"].rpartition("/")[0]
+        archive_month = archive_month_date(path)
+        archive_folders = path.split("/")
+        if archive_month is None or (month is not None and month != archive_month) or (folders and folders != archive_folders):
+            raise HTTPException(422, "入职月份须与 FTP 归档目录一致")
+        return archive_month, archive_folders
     if folders:
         try:
             archive_month = onboarding_month_from_folders(folders)

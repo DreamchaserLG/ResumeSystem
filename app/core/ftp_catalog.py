@@ -2,7 +2,7 @@
 import hashlib
 import re
 from collections import defaultdict
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from ftplib import Error
 from pathlib import Path, PurePosixPath
@@ -15,9 +15,11 @@ from app.api.uploads import validate_upload
 from app.core import ftp_source as ftp
 from app.core import ftp_job_description as description
 from app.core.db import owner_engine
+from app.core.onboarding import ARCHIVE_FIRST_YEAR, ARCHIVE_ROOT, archive_month_date, current_archive_year
 from app.core.recruitment import DEFAULT_ROUNDS, RoundInput, save_rounds
 from app.core.resume_pipeline import bump_search
 from app.core.storage import open_file, save_original
+from app.core.talent_onboarding import register_archive_resume
 from app.core.workflow import audit, fresh_departments
 
 LOCK = 2316748309
@@ -40,6 +42,7 @@ class Folder:
     job: bool
     files: list[ftp.Entry]
     explicit_job: bool = False
+    leaf: bool = False
 
 
 def lock_catalog(connection):
@@ -58,13 +61,16 @@ def department_names(active):
     return names
 
 
-def snapshot(source, active, previous, *, keep_unassigned=False):
+def snapshot(source, active, previous, *, keep_unassigned=False, skip_archive_files=False):
     names = department_names(active)
     folders = []
 
-    def scan(path, inherited, depth, roster=False):
+    def scan(path, inherited, depth, roster=False, inside_job=False):
         if depth > ftp.MAX_DEPTH or len(path.encode()) > 1000:
             raise ftp.CatalogError("FTP 目录层级或路径超出限制")
+        if skip_archive_files and archive_month_date(path):
+            folders.append(Folder(path,None,False,[]))
+            return
         entries = source.list(path)
         if not path:
             ftp.check_root(entries)
@@ -89,7 +95,7 @@ def snapshot(source, active, previous, *, keep_unassigned=False):
                     raise ftp.CatalogError("FTP 岗位的部门标记无效或与上级部门不符")
             folders.append(Folder(path, department, department is not None, files, explicit_job=True))
             for name in children:
-                scan(ftp.join(path, name), department, depth + 1)
+                scan(ftp.join(path, name), department, depth + 1, inside_job=True)
             return
         if path:
             name = path.rsplit("/", 1)[-1]
@@ -102,13 +108,16 @@ def snapshot(source, active, previous, *, keep_unassigned=False):
             else:
                 department = inherited or names.get(name.casefold())
                 candidate = inherited or old_dept
-                is_job = bool(depth >= 2 and candidate and (files or old_dept))
+                new_leaf = not children and not inside_job and old is None
+                is_job = bool(depth >= 2 and candidate and (files or old_dept or new_leaf))
             folders.append(Folder(path, candidate if is_job else department, is_job,
-                                  files if is_job or keep_unassigned else []))
+                                  files if is_job or keep_unassigned else [],
+                                  leaf=not children and not inside_job and old is None))
             inherited = department
+            inside_job = inside_job or is_job
         for name in children:
             scan(ftp.join(path, name), inherited, depth + 1,
-                 roster or depth == 0 and roster_directory(name))
+                 roster or depth == 0 and roster_directory(name), inside_job)
 
     scan("", None, 0)
     return folders
@@ -121,7 +130,7 @@ def _register_source_departments(connection, folders, actor_id):
     for name, branch in branches.items():
         if len(name) > 80 or roster_directory(name) or any(folder.department is not None for folder in branch):
             continue
-        jobs = [folder for folder in branch if "/" in folder.path and (folder.files or folder.explicit_job)]
+        jobs = [folder for folder in branch if "/" in folder.path and (folder.files or folder.explicit_job or folder.leaf)]
         if not jobs:
             continue
         if connection.execute(text("SELECT 1 FROM department WHERE lower(name)=lower(:name)"), {"name": name}).first():
@@ -330,6 +339,116 @@ def finish_removed_file(connection, source, row, entry):
     return status
 
 
+def _mark_missing_folders(connection, previous, seen):
+    removed = [path for path, row in previous.items() if row["present"] and path not in seen]
+    if removed:
+        params = {"paths": removed}
+        connection.execute(text("""
+            UPDATE job SET hidden=true,updated_at=now() WHERE id IN (
+                SELECT job_id FROM ftp_catalog_folder WHERE managed_job AND path=ANY(CAST(:paths AS text[]))
+            )
+        """), params)
+        connection.execute(text("UPDATE ftp_catalog_folder SET present=false WHERE path=ANY(CAST(:paths AS text[]))"), params)
+    return len(removed)
+
+
+def _provision_onboarding_tree(connection, source, previous, first_year, last_year=None):
+    def ensure(parent, name, entries):
+        path = ftp.join(parent,name)
+        entry = next((entry for entry in entries if entry.name.casefold()==name.casefold()),None)
+        if entry is None:
+            source.mkdir(path)
+        elif not entry.directory:
+            raise ftp.CatalogError("入职归档路径存在同名文件")
+        _write_folder(connection,Folder(path,None,False,[]),previous.get(path))
+        return path
+
+    root_entries = source.list("")
+    ftp.check_root(root_entries)
+    root = ensure("",ARCHIVE_ROOT,root_entries)
+    years = source.list(root)
+    end_year = current_archive_year() if last_year is None else last_year
+    for year in range(first_year,end_year+1):
+        parent = ensure(root,f"{year}年",years)
+        months = source.list(parent)
+        for month in range(1,13):
+            ensure(parent,f"{month}月",months)
+
+
+def provision_onboarding_tree():
+    with owner_engine.begin() as connection:
+        if not lock_catalog(connection):
+            raise CatalogBusy("目录正在同步")
+        previous = {row["path"]:row for row in connection.execute(text("SELECT * FROM ftp_catalog_folder")).mappings()}
+        with ftp.open_source() as source:
+            _provision_onboarding_tree(connection,source,previous,ARCHIVE_FIRST_YEAR)
+
+
+def ensure_onboarding_month(year, month, auth):
+    if auth.role != "super_admin":
+        raise HTTPException(403, "仅超级管理员可管理入职归档")
+    path = f"{ARCHIVE_ROOT}/{year}年/{month}月"
+    if archive_month_date(path) is None:
+        raise HTTPException(422, "请选择 2000 年至当前年份的有效月份")
+    with owner_engine.begin() as connection:
+        if not lock_catalog(connection):
+            raise HTTPException(409, "目录正在同步，请稍后重试")
+        fresh_departments(connection, auth)
+        parent = path.rpartition("/")[0]
+        previous = {row["path"]:row for row in connection.execute(text("""
+            SELECT * FROM ftp_catalog_folder
+            WHERE path IN (:root,:parent) OR parent_path=:parent
+        """), {"root":ARCHIVE_ROOT,"parent":parent}).mappings()}
+        with ftp.open_source() as source:
+            _provision_onboarding_tree(connection,source,previous,year,last_year=year)
+    return path
+
+
+def synchronize_folders():
+    """扫描目录和岗位标记，仅更新目录投影。"""
+    with owner_engine.begin() as connection:
+        if not lock_catalog(connection):
+            return None
+        previous = {row["path"]:row for row in connection.execute(text("SELECT * FROM ftp_catalog_folder")).mappings()}
+        with ftp.open_source() as source:
+            year = current_archive_year()
+            if not previous.get(f"{ARCHIVE_ROOT}/{year}年/12月",{}).get("present"):
+                _provision_onboarding_tree(connection,source,previous,year)
+            folders = snapshot(source, departments(connection), previous, keep_unassigned=True,skip_archive_files=True)
+        _register_source_departments(connection, folders, None)
+        changed = sum(_write_folder(connection, folder, previous.get(folder.path))[1] for folder in folders)
+        changed += _mark_missing_folders(connection, previous, {folder.path for folder in folders})
+        if changed:
+            bump_search(connection)
+        return changed
+
+
+def _write_archive_file(connection, source, folder, entry, previous, created_objects, actor_id, *, verify_content):
+    path = ftp.join(folder.path,entry.name)
+    size, modified = source.fingerprint(path,entry)
+    if (not verify_content and previous and previous["present"] and previous["version_id"]
+            and previous["file_size"] == size
+            and ftp.modified_minute(previous["modified"]) == ftp.modified_minute(modified)):
+        return "unchanged"
+    if not 0 < size <= ftp.MAX_FILE:
+        return "skipped"
+    data = source.read(path,size,modified)
+    try:
+        _validate_resume_file(entry.name,data)
+    except HTTPException:
+        return "skipped"
+    _, version, changed = register_archive_resume(connection,path,entry.name,ftp.file_mime(entry.name),data,
+                                                  archive_month_date(folder.path),actor_id,created_objects)
+    connection.execute(text("""
+        INSERT INTO ftp_catalog_file(path,folder_path,file_size,modified,sha256,version_id)
+        VALUES (:path,:folder,:size,:modified,:sha,:version)
+        ON CONFLICT(path) DO UPDATE SET file_size=excluded.file_size,modified=excluded.modified,
+            sha256=excluded.sha256,version_id=excluded.version_id,present=true
+    """), {"path":path,"folder":folder.path,"size":size,"modified":modified,
+            "sha":hashlib.sha256(data).hexdigest(),"version":version})
+    return ("updated" if previous else "added") if changed else "unchanged"
+
+
 def _apply(connection, source, actor_id, created_objects, *, verify_content=False):
     old_folders = {row["path"]: row for row in connection.execute(text("SELECT * FROM ftp_catalog_folder")).mappings()}
     old_files = {row["path"]: row for row in connection.execute(text("SELECT * FROM ftp_catalog_file")).mappings()}
@@ -343,6 +462,14 @@ def _apply(connection, source, actor_id, created_objects, *, verify_content=Fals
         seen_folders.add(folder.path)
         job_id, changed = _write_folder(connection, folder, old_folders.get(folder.path))
         result["folders"] += int(changed)
+        if archive_month_date(folder.path):
+            for entry in folder.files:
+                path = ftp.join(folder.path,entry.name)
+                seen_files.add(path)
+                status = _write_archive_file(connection,source,folder,entry,old_files.get(path),created_objects,actor_id,
+                                             verify_content=verify_content)
+                result[status] += 1
+            continue
         if not folder.job:
             result["unassigned"] += len(folder.files)
             continue
@@ -368,17 +495,8 @@ def _apply(connection, source, actor_id, created_objects, *, verify_content=Fals
             if stale:
                 stale_ids.add(stale)
 
-    removed_folders = [path for path, row in old_folders.items() if row["present"] and path not in seen_folders]
     removed_files = [path for path, row in old_files.items() if row["present"] and path not in seen_files]
-    if removed_folders:
-        params = {"paths": removed_folders}
-        connection.execute(text("""
-            UPDATE job SET hidden=true,updated_at=now() WHERE id IN (
-                SELECT job_id FROM ftp_catalog_folder WHERE managed_job AND path=ANY(CAST(:paths AS text[]))
-            )
-        """), params)
-        connection.execute(text("UPDATE ftp_catalog_folder SET present=false WHERE path=ANY(CAST(:paths AS text[]))"), params)
-        result["folders"] += len(removed_folders)
+    result["folders"] += _mark_missing_folders(connection, old_folders, seen_folders)
     if removed_files:
         ids = connection.execute(text("""
             UPDATE ftp_catalog_file SET present=false, removed_at=NULL WHERE path=ANY(CAST(:paths AS text[]))
@@ -423,12 +541,15 @@ def create_folder(parent, name, department, auth, details=None):
     path = ftp.join(parent, name)
     if len(path.encode()) > 1000 or path.count("/") >= ftp.MAX_DEPTH:
         raise HTTPException(422, "目录层级或路径超出限制")
+    roster = roster_directory(path.split("/", 1)[0])
+    if roster:
+        if auth.role != "super_admin":
+            raise HTTPException(403, "仅超级管理员可管理入职归档")
+        raise HTTPException(422, "入职年度和月份目录由系统自动创建")
     if details is not None and department is None:
         raise HTTPException(422, "岗位资料需要指定所属部门")
     if department and (not parent or len(name) > 120):
         raise HTTPException(422, "岗位必须建在子目录中，名称最多 120 个字符")
-    if department and parent and roster_directory(parent.split("/", 1)[0]):
-        raise HTTPException(422, "名单类目录（含入职或年份）是入职人员名单，不能创建岗位")
     with owner_engine.begin() as connection:
         if not lock_catalog(connection):
             raise HTTPException(409, "目录正在同步，请稍后重试")
@@ -542,7 +663,7 @@ def create_department_folder(name, auth):
     return {"path": name, "department_id": department_id, "job_id": None}
 
 
-def upload_resume(job_id, name, request_id, data, auth):
+def _validate_resume_file(name, data):
     mime = ftp.file_mime(name)
     if not ftp.valid_name(name) or name.startswith(".") or not mime:
         raise HTTPException(422, "请选择文件名有效的 PDF、Word 或图片简历")
@@ -551,6 +672,56 @@ def upload_resume(job_id, name, request_id, data, auth):
     if len(data) > ftp.MAX_FILE:
         raise HTTPException(413, "单份简历不能超过 20 MB")
     validate_upload(mime, data)
+
+
+@contextmanager
+def _archive_month_source(folder, auth):
+    if auth.role != "super_admin":
+        raise HTTPException(403, "仅超级管理员可管理入职归档")
+    if archive_month_date(folder) is None:
+        raise HTTPException(422, "请选择「入职人员」下的年份和月份")
+    with owner_engine.begin() as connection:
+        fresh_departments(connection, auth)
+        exists = connection.execute(text("""
+            SELECT 1 FROM ftp_catalog_folder WHERE path=:path AND present
+              AND department_id IS NULL AND job_id IS NULL
+        """), {"path":folder}).first()
+        if not exists:
+            raise HTTPException(404, "归档月份目录不存在，请先创建或同步")
+        with ftp.open_source() as source:
+            ftp.check_root(source.list(""))
+            yield connection, source
+
+
+def archive_files(folder, auth):
+    with _archive_month_source(folder, auth) as (_, source):
+        files = [{"filename":entry.name,"size":entry.size} for entry in source.list(folder)
+                 if not entry.directory and not entry.name.startswith(".") and ftp.file_mime(entry.name)]
+    return sorted(files,key=lambda item:item["filename"].casefold())
+
+
+def upload_archive_resume(folder, name, data, auth):
+    _validate_resume_file(name, data)
+    created_objects = []
+    try:
+        with _archive_month_source(folder, auth) as (connection, source):
+            lock = f"ftp-archive-upload:{ftp.join(folder,name).casefold()}"
+            connection.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:lock,0))"), {"lock":lock})
+            existing = next((entry for entry in source.list(folder) if entry.name.casefold()==name.casefold()),None)
+            source.upload(folder,name,data,existing=existing,listed=True)
+            filename = existing.name if existing else name
+            talent, _, _ = register_archive_resume(connection,ftp.join(folder,filename),filename,ftp.file_mime(filename),
+                                                   data,archive_month_date(folder),auth.user_id,created_objects)
+            return {"filename":filename,"size":len(data),"talent_id":talent}
+    except Exception:
+        for key in created_objects:
+            with suppress(OSError):
+                Path(open_file(key)).unlink()
+        raise
+
+
+def upload_resume(job_id, name, request_id, data, auth):
+    _validate_resume_file(name, data)
     filename = PurePosixPath(name)
     stored_name = f"{filename.stem[:80]}-{request_id.hex}{filename.suffix}"
     with owner_engine.begin() as connection:
@@ -558,10 +729,10 @@ def upload_resume(job_id, name, request_id, data, auth):
         row = connection.execute(text("""
             SELECT f.path,f.department_id FROM ftp_catalog_folder f
             JOIN job j ON j.id=f.job_id JOIN department d ON d.id=j.department_id
-            WHERE f.job_id=:job AND f.present AND NOT j.hidden AND j.status='open'
+            WHERE f.job_id=:job AND f.department_id=j.department_id AND f.present AND NOT j.hidden AND j.status='open'
               AND d.status='active' AND j.department_id=ANY(CAST(:scope AS bigint[]))
         """), {"job": job_id, "scope": scope}).mappings().one_or_none()
-        if row is None or (auth.role != "super_admin" and auth.folder_prefixes
+        if row is None or roster_directory(row["path"].split("/",1)[0]) or (auth.role != "super_admin" and auth.folder_prefixes
                            and not ftp.matches_folder_prefix(row["path"], auth.folder_prefixes)):
             raise HTTPException(404, "招聘中的 FTP 岗位不存在或超出当前权限")
         digest = hashlib.sha256(data).hexdigest()

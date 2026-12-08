@@ -15,6 +15,7 @@ from sqlalchemy import text
 from app.parsing.watermark import export_lines_at, strip_export_text
 from app.core.cache import get_redis
 from app.core.extraction import NARRATIVE_FIELDS, norm
+from app.core.resume_text import valid_work_company
 
 Status = Literal["match", "review", "reject", "no_text"]
 LEVELS = ("high_school", "associate", "bachelor", "master", "phd")
@@ -143,14 +144,16 @@ def _rank(session, auth, inputs, policy, groups):
         params["degree"] = LEVELS.index(inputs.degree) + 1
         ranks = "array_position(ARRAY['high_school','associate','bachelor','master','phd'],e.degree_level)"
         trust = _trusted("e", "education.degree_level")
-        criteria.append(f"""CASE WHEN EXISTS (SELECT 1 FROM resume_education e WHERE e.version_id=a.version_id
-                       AND {ranks} >= :degree AND {trust}) THEN 1
+        meets = f"""CASE WHEN EXISTS (SELECT 1 FROM resume_education e WHERE e.version_id=a.version_id
+                       AND {ranks} >= :degree AND {trust} OFFSET 0) THEN 1"""
+        insufficient = "" if inputs.status == "match" else f"""
              WHEN EXISTS (SELECT 1 FROM resume_education e WHERE e.version_id=a.version_id
                        AND {ranks} < :degree AND {trust})
                   AND NOT EXISTS (SELECT 1 FROM resume_field_issue i WHERE i.version_id=a.version_id
                       AND i.field_key IN ('education.degree_level','education.school_raw'))
                   AND NOT EXISTS (SELECT 1 FROM resume_education e WHERE e.version_id=a.version_id
-                      AND ({ranks} IS NULL OR NOT ({trust}))) THEN -1 ELSE 0 END""")
+                      AND ({ranks} IS NULL OR NOT ({trust}))) THEN -1"""
+        criteria.append(meets + insufficient + " ELSE 0 END")
     if inputs.city:
         params["city"] = norm(inputs.city)
         trust = _trusted("p", "profile.city")
@@ -206,13 +209,15 @@ def _rank(session, auth, inputs, policy, groups):
         for rule, column in experience:
             match_conditions.append(rule.format(record=f" AND {column}=p.record_no"))
     if groups:
+        joins = ("JOIN resume_record r USING(version_id,record_no) LEFT JOIN resume_work w USING(version_id,record_no)"
+                 if inputs.section else "")
+        section = ("AND CASE WHEN w.employment_type='internship' THEN 'internship' ELSE r.kind END=:section"
+                   if inputs.section else "")
         best = f"""LEFT JOIN LATERAL (
             SELECT p.record_no, {'+'.join(scoring)} AS score
-            FROM resume_search_record p JOIN resume_record r USING(version_id,record_no)
-            LEFT JOIN resume_work w USING(version_id,record_no)
+            FROM resume_search_record p {joins}
             WHERE a.hard=1 AND p.version_id=a.version_id AND p.policy_version=:policy
-              AND (CAST(:section AS text) IS NULL OR
-                CASE WHEN w.employment_type='internship' THEN 'internship' ELSE r.kind END=:section)
+              {section}
               AND {' AND '.join(match_conditions)}
             ORDER BY score DESC,p.record_no LIMIT 1
         ) hit ON true"""
@@ -223,7 +228,9 @@ def _rank(session, auth, inputs, policy, groups):
     query = f"""
         WITH scoped AS (
             SELECT a.id,a.candidate_id,a.submitted_at,a.active_version_id AS version_id,v.extractor_version
-            FROM application a LEFT JOIN resume_version v ON v.id=a.active_version_id
+            FROM application a LEFT JOIN LATERAL (
+                SELECT extractor_version FROM resume_version v WHERE v.id=a.active_version_id OFFSET 0
+            ) v ON true
             WHERE {VISIBLE} AND (CAST(:job AS bigint) IS NULL OR a.job_id=:job)
         ), hard AS MATERIALIZED (
             SELECT a.*, CASE WHEN a.extractor_version IS NULL THEN 0 ELSE {hard} END AS hard FROM scoped a
@@ -276,6 +283,8 @@ def read_evidence(session, version, policy, record=None, *, display=False, legac
         lines = export_lines_at(legacy_exports, row["locator"]) if row["extraction_method"] == "pdf_text" else ()
         source = strip_export_text(row["source_text"] or "", preserve_offsets=True, marked_lines=lines)
         value = source[row["start_offset"]:row["end_offset"]]
+        if display and row["field_key"] == "work.company" and not valid_work_company(value):
+            continue
         if value.strip() and ("█" not in value or display and row["field_key"] in NARRATIVE_FIELDS.values()):
             entry = dict(row)
             del entry["source_text"], entry["end_offset"]
@@ -305,7 +314,8 @@ def read_evidence(session, version, policy, record=None, *, display=False, legac
         """), {"p":policy,"v":version,"r":record}).mappings()
         result.extend({"record_no":row["record_no"],"field_key":row["field_key"],"text":row["value"],
                        "extraction_method":"moka","span_no":0,"reading_order":0,"start_offset":0,
-                       "locator":{},"ocr_confidence":None} for row in source_fields)
+                       "locator":{},"ocr_confidence":None} for row in source_fields
+                      if row["field_key"] != "work.company" or valid_work_company(row["value"]))
     return result
 
 

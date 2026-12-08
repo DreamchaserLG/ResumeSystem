@@ -14,6 +14,7 @@ from sqlalchemy import text
 
 from app.parsing.watermark import export_lines_at, strip_export_text
 from app.core.cache import get_redis
+from app.core.db import owner_engine
 from app.core.extraction import NARRATIVE_FIELDS, norm
 from app.core.resume_text import valid_work_company
 
@@ -208,25 +209,37 @@ def _rank(session, auth, inputs, policy, groups):
     if groups and inputs.same_experience:
         for rule, column in experience:
             match_conditions.append(rule.format(record=f" AND {column}=p.record_no"))
-    matched = ""
     if groups:
         joins = ("JOIN resume_record r USING(version_id,record_no) LEFT JOIN resume_work w USING(version_id,record_no)"
                  if inputs.section else "")
         section = ("AND CASE WHEN w.employment_type='internship' THEN 'internship' ELSE r.kind END=:section"
                    if inputs.section else "")
-        # 一次性扫出所有命中记录，再按 version 取最优；避免对每条申请执行一次相关子查询。
-        matched = f"""matched AS MATERIALIZED (
-            SELECT p.version_id, p.record_no, {'+'.join(scoring)} AS score
-            FROM resume_search_record p {joins}
-            WHERE p.policy_version=:policy
-              {section}
-              AND {' AND '.join(match_conditions)}
-        ), best_hit AS MATERIALIZED (
-            SELECT DISTINCT ON (version_id) version_id, record_no, score
-            FROM matched
-            ORDER BY version_id, score DESC, record_no
-        )"""
-        best = "LEFT JOIN best_hit hit ON hit.version_id=a.version_id AND a.hard=1"
+        # resume_search_record 的 RLS 会逐行调用 app_can_read_resume_version，
+        # 全表扫描时代价随行数线性放大（实测 89k 行约 22s）。这里先用受 RLS 约束的
+        # version 集合限定范围，再用 owner 连接一次性投影命中记录并去重取最优；
+        # 只读取有权限的 version，不改变任何可见性判定。
+        versions = session.execute(text(f"""
+            SELECT DISTINCT a.active_version_id FROM application a
+            WHERE {VISIBLE} AND (CAST(:job AS bigint) IS NULL OR a.job_id=:job)
+              AND a.active_version_id IS NOT NULL
+        """), params).scalars().all()
+        hits = []
+        if versions:
+            with owner_engine.connect() as cn:
+                hits = [dict(row) for row in cn.execute(text(f"""
+                    SELECT DISTINCT ON (p.version_id) p.version_id AS version_id,
+                           p.record_no AS record_no, {scoring} AS score
+                    FROM resume_search_record p {joins}
+                    WHERE p.policy_version=:policy
+                      AND p.version_id=ANY(CAST(:versions AS bigint[]))
+                      {section}
+                      AND {' AND '.join(match_conditions)}
+                    ORDER BY p.version_id, score DESC, p.record_no
+                """), {**params, "versions": list(versions)}).mappings().all()]
+        params["hits"] = json.dumps(hits, ensure_ascii=False)
+        best = """LEFT JOIN jsonb_to_recordset(CAST(:hits AS jsonb))
+            AS hit(version_id bigint, record_no integer, score double precision)
+            ON hit.version_id=a.version_id AND a.hard=1"""
         no_text = "WHEN hit.record_no IS NULL THEN 'no_text'"
     else:
         best = "CROSS JOIN (SELECT NULL::integer AS record_no,0 AS score) hit"
@@ -240,7 +253,7 @@ def _rank(session, auth, inputs, policy, groups):
             WHERE {VISIBLE} AND (CAST(:job AS bigint) IS NULL OR a.job_id=:job)
         ), hard AS MATERIALIZED (
             SELECT a.*, CASE WHEN a.extractor_version IS NULL THEN 0 ELSE {hard} END AS hard FROM scoped a
-        ){', ' + matched if matched else ''}, ranked AS (
+        ), ranked AS (
             SELECT a.*, hit.record_no,coalesce(hit.score,0) AS score,
                    CASE WHEN a.hard=-1 THEN 'reject' WHEN a.hard=0 THEN 'review'
                      {no_text} ELSE 'match' END AS result FROM hard a {best}

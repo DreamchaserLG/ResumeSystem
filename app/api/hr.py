@@ -684,7 +684,7 @@ def purge(application_id: int, body: Reason, auth: AuthContext = Depends(require
 
 @router.post("/search")
 def search_candidates(body: SearchInput, auth: AuthContext = Depends(require_recruitment_access)):
-    with _scope(auth) as session:
+    with rls_session(departments=auth.departments,user_id=auth.user_id,repeatable_read=True) as session:
         return search(session, auth, body)
 
 

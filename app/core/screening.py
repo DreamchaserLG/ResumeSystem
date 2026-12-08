@@ -14,7 +14,7 @@ from sqlalchemy import text
 
 from app.parsing.watermark import export_lines_at, strip_export_text
 from app.core.cache import get_redis
-from app.core.db import owner_engine
+from app.core.db import authorized_version_ids, owner_engine, prefilter_snapshot
 from app.core.extraction import NARRATIVE_FIELDS, norm
 from app.core.resume_text import valid_work_company
 
@@ -24,6 +24,13 @@ LIMIT_FALLBACK = BoundedSemaphore(4)
 CACHE_WAIT_SECONDS = 3
 UNLOCK = "if redis.call('GET',KEYS[1]) == ARGV[1] then return redis.call('DEL',KEYS[1]) end"
 VISIBLE = "a.deleted_at IS NULL AND a.handling_department_id=ANY(CAST(:deps AS bigint[]))"
+RANK_SCOPE = f"""
+    SELECT a.id,a.candidate_id,a.submitted_at,a.active_version_id AS version_id
+    FROM application a WHERE {VISIBLE} AND (CAST(:job AS bigint) IS NULL OR a.job_id=:job)
+"""
+SEARCH_REVISION = text("""
+    SELECT policy_version,search_revision,workspace_score_revision FROM search_state WHERE singleton
+""")
 
 
 class SearchInput(BaseModel):
@@ -142,6 +149,7 @@ def _rank(session, auth, inputs, policy, groups):
     }
     criteria = []
     experience = []
+    necessary = []
     if inputs.degree:
         params["degree"] = LEVELS.index(inputs.degree) + 1
         ranks = "array_position(ARRAY['high_school','associate','bachelor','master','phd'],e.degree_level)"
@@ -163,11 +171,18 @@ def _rank(session, auth, inputs, policy, groups):
                         WHERE p.version_id=a.version_id AND p.city IS NOT NULL AND {trust} LIMIT 1),0)""")
     if inputs.company:
         params["company"] = norm(inputs.company)
-        company = f"""EXISTS (SELECT 1 FROM resume_work w WHERE w.version_id={{version}}
-                   AND lower(w.company)=:company AND {_trusted("w","work.company")}{{record}})"""
+        company_source = "FROM resume_work w WHERE w.version_id={version} AND lower(w.company)=:company"
+        company = f"""EXISTS (SELECT 1 {company_source} AND {_trusted("w","work.company")}{{record}})"""
         experience.append((company, "w.record_no"))
+        necessary.append("""
+            SELECT w.version_id FROM resume_work w WHERE lower(w.company)=:company
+              AND w.version_id=ANY(CAST(:versions AS bigint[]))
+        """)
     if inputs.skill:
-        params["skill"] = norm(inputs.skill)
+        params["skill_ids"] = session.execute(text("""
+            SELECT id FROM skill WHERE lower(name)=:skill
+            UNION SELECT skill_id FROM skill_alias WHERE alias_normalized=:skill
+        """), {"skill":norm(inputs.skill)}).scalars().all()
         restrict = ""
         if inputs.section in {"work", "internship", "project"}:
             restrict = """AND EXISTS (
@@ -177,11 +192,14 @@ def _rank(session, auth, inputs, policy, groups):
                     OR (:section='work' AND p.kind='work' AND w.employment_type IS DISTINCT FROM 'internship')
                     OR (:section='internship' AND p.kind='work' AND w.employment_type='internship')
                 ))"""
-        skill = f"""EXISTS (SELECT 1 FROM resume_skill k JOIN skill sk ON sk.id=k.skill_id
-                 WHERE k.version_id={{version}} AND (lower(sk.name)=:skill OR EXISTS (
-                   SELECT 1 FROM skill_alias sa WHERE sa.skill_id=k.skill_id AND sa.alias_normalized=:skill))
-                 AND {_trusted("k","skill.name")} {restrict}{{record}})"""
+        skill_source = """FROM resume_skill k WHERE k.version_id={version}
+                          AND k.skill_id=ANY(CAST(:skill_ids AS bigint[]))"""
+        skill = f"""EXISTS (SELECT 1 {skill_source} AND {_trusted("k","skill.name")} {restrict}{{record}})"""
         experience.append((skill, "k.parent_record_no"))
+        necessary.append("""
+            SELECT k.version_id FROM resume_skill k WHERE k.skill_id=ANY(CAST(:skill_ids AS bigint[]))
+              AND k.version_id=ANY(CAST(:versions AS bigint[]))
+        """)
     if experience and inputs.same_experience and (len(experience) > 1 or groups):
         conditions = " AND ".join(rule.format(version="p.version_id", record=f" AND {column}=p.record_no")
                                   for rule, column in experience)
@@ -222,14 +240,10 @@ def _rank(session, auth, inputs, policy, groups):
         # 全表扫描时代价随行数线性放大（实测 89k 行约 22s）。这里先用受 RLS 约束的
         # version 集合限定范围，再用 owner 连接一次性投影命中记录并去重取最优；
         # 只读取有权限的 version，不改变任何可见性判定。
-        versions = session.execute(text(f"""
-            SELECT DISTINCT a.active_version_id FROM application a
-            WHERE {VISIBLE} AND (CAST(:job AS bigint) IS NULL OR a.job_id=:job)
-              AND a.active_version_id IS NOT NULL
-        """), params).scalars().all()
+        versions = authorized_version_ids(session, RANK_SCOPE, params)
         hits = []
         if versions:
-            with owner_engine.connect() as cn:
+            with prefilter_snapshot(session) as cn:
                 hits = [dict(row) for row in cn.execute(text(f"""
                     SELECT DISTINCT ON (p.version_id) p.version_id AS version_id,
                            p.record_no AS record_no, {'+'.join(scoring)} AS score
@@ -254,22 +268,26 @@ def _rank(session, auth, inputs, policy, groups):
     else:
         best = "CROSS JOIN (SELECT NULL::integer AS record_no,0 AS score) hit"
         no_text = ""
+        if necessary and inputs.status == "match":
+            # 先用已有申请和版本权限限定范围。可信字段与同经历条件仍由下方 RLS 查询校验。
+            versions = authorized_version_ids(session, RANK_SCOPE, params)
+            candidates_sql = " INTERSECT ".join(necessary)
+            with prefilter_snapshot(session) as cn:
+                params["experience_hits"] = cn.execute(text(f"""
+                    SELECT DISTINCT version_id FROM ({candidates_sql}) hits
+                """), {**params, "versions": versions}).scalars().all()
+            hit_filter = "AND a.active_version_id=ANY(CAST(:experience_hits AS bigint[]))"
     # resume_version 也有逐行 RLS（app_can_read_resume_version），在 scoped 里做
     # 3997 次 LATERAL 会放大成秒级。改为用 owner 连接预取"无解析版本"的集合，
     # 空集合时等价于恒 false，语义仍是"没有解析版本则 hard=0"。
-    with owner_engine.connect() as cn:
+    with prefilter_snapshot(session) as cn:
         no_extractor = cn.execute(text(
             "SELECT id FROM resume_version WHERE extractor_version IS NULL"
         )).scalars().all()
     params["no_extractor"] = list(no_extractor)
     no_version = "a.version_id IS NULL OR a.version_id=ANY(CAST(:no_extractor AS bigint[]))"
     query = f"""
-        WITH scoped AS (
-            SELECT a.id,a.candidate_id,a.submitted_at,a.active_version_id AS version_id
-            FROM application a
-            WHERE {VISIBLE} AND (CAST(:job AS bigint) IS NULL OR a.job_id=:job)
-              {hit_filter}
-        ), hard AS MATERIALIZED (
+        WITH scoped AS ({RANK_SCOPE} {hit_filter}), hard AS MATERIALIZED (
             SELECT a.*, CASE WHEN {no_version} THEN 0 ELSE {hard} END AS hard FROM scoped a
         ), ranked AS (
             SELECT a.*, hit.record_no,coalesce(hit.score,0) AS score,
@@ -449,14 +467,23 @@ def _cached_rank(key, compute):
             pass
 
 
+def _check_search_revision(expected):
+    with owner_engine.connect() as connection:
+        current = connection.execute(SEARCH_REVISION).one()
+    if tuple(current) != expected:
+        raise HTTPException(409, "简历或字段策略已变化，请重新查询")
+
+
 def search(session, auth, inputs):
-    policy, revision = session.execute(text("SELECT policy_version,search_revision FROM search_state WHERE singleton")).one()
+    expected = tuple(session.execute(SEARCH_REVISION).one())
+    policy, revision, score_revision = expected
     _check_permissions(session, inputs, policy)
     dictionary, groups = _terms(session, inputs)
     fingerprint = hashlib.sha256(json.dumps([auth.departments, dictionary, inputs.model_dump(mode="json")], sort_keys=True).encode()).hexdigest()
-    key = f"rs:search:v2:{auth.user_id}:{auth.perm_version}:{revision}:{policy}:{fingerprint}"
+    key = f"rs:search:v3:{auth.user_id}:{auth.perm_version}:{revision}:{policy}:{score_revision}:{fingerprint}"
     (ranks, total), hit = _cached_rank(key, lambda: _rank(session, auth, inputs, policy, groups))
     if not ranks:
+        _check_search_revision(expected)
         return {"items": [], "total": total, "cached": hit, "status": inputs.status}
     rows = {r["id"]: dict(r) for r in session.execute(text(f"""
         SELECT a.id,a.candidate_id,a.active_version_id AS version_id,j.title AS job_title,
@@ -466,9 +493,6 @@ def search(session, auth, inputs):
                     AND {_trusted("p","profile.name")} LIMIT 1) END AS name
         FROM application a JOIN job j ON j.id=a.job_id WHERE {VISIBLE} AND a.id=ANY(CAST(:ids AS bigint[]))
     """), {"ids": [row[0] for row in ranks], "deps": auth.departments, "policy": policy}).mappings()}
-    current = session.execute(text("SELECT policy_version,search_revision FROM search_state WHERE singleton")).one()
-    if tuple(current) != (policy, revision):
-        raise HTTPException(409, "简历或字段策略已变化，请重新查询")
     evidence_map = read_evidence_batch(
         session, [(version, record) for _, version, record in ranks], policy,
     )
@@ -481,4 +505,5 @@ def search(session, auth, inputs):
         evidence = list(evidence_map.get((version, record), [])) if record is not None else []
         evidence.sort(key=lambda entry: -sum(term in norm(entry["text"]) for term in needles))
         items.append({**row, "record_no": record, "evidence": evidence[:5]})
+    _check_search_revision(expected)
     return {"items": items, "total": total, "cached": hit, "status": inputs.status}

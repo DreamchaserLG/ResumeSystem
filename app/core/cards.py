@@ -636,12 +636,12 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
         """
     sql = "WITH scoped AS (" + scoped + ")"
     source = "scoped"
+    archive_lookup = ""
     if norm(request.semantic_query):
         params["semantic_ids"], semantic_degraded = search_applications(
             session, f"SELECT * FROM ({scoped}) source WHERE archive_path IS NULL", request.semantic_query, allowed, params,
             prefilter=compact and not talent_pool,
         )
-        archive_lookup = ""
         if talent_pool and ("profile.name","search") in allowed:
             params["archive_name"] = _like(norm(request.semantic_query))
             archive_lookup = " OR (q.archive_path IS NOT NULL AND lower(q.name) LIKE :archive_name ESCAPE '!')"
@@ -665,9 +665,12 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
             "salary_midpoint": salary if "salary" in categories else "NULL::integer",
         }
         projection = ",".join(f"{value} AS {key}" for key, value in features.items())
+        requires_profile = request.missing_name or candidate_name or groups or archive_lookup
+        profile_details = f"{display_name} AS name,p.target_role," if requires_profile else ""
+        profile_join = "LEFT JOIN resume_profile p ON p.version_id=a.version_id" if requires_profile else ""
         sql += f""", conditions AS (
-            SELECT a.*,{display_name} AS name,p.target_role,{projection}
-            FROM scoped a LEFT JOIN resume_profile p ON p.version_id=a.version_id
+            SELECT a.*,{profile_details}{projection}
+            FROM scoped a {profile_join}
         ),         matched AS (
             SELECT q.id,q.candidate_id,q.version_id,q.job_id,q.job_title,q.status,q.submitted_at,q.pending_version_id,q.submitted_version_id,
                    q.workflow_version,q.recruitment_stage,q.interview_round_id,q.interview_round_name,q.latest_note,q.evidence_order,
@@ -676,11 +679,13 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
         )"""
         source = "matched"
         if groups and len(where)==len(groups) and not talent_pool and not request.followup and not request.followup_values:
-            revision = session.execute(text("SELECT search_revision FROM search_state WHERE singleton")).scalar_one()
+            revision, score_revision = session.execute(text("""
+                SELECT search_revision,workspace_score_revision FROM search_state WHERE singleton
+            """)).one()
             fingerprint = hashlib.sha256(json.dumps([
                 auth.departments,unassigned_only,request.model_dump(mode="json",exclude={"page","size","sort"}),groups,
             ],sort_keys=True).encode()).hexdigest()
-            cache_key = f"rs:card-keyword:{auth.user_id}:{auth.perm_version}:{revision}:{policy}:{fingerprint}"
+            cache_key = f"rs:card-keyword:v2:{auth.user_id}:{auth.perm_version}:{revision}:{policy}:{score_revision}:{fingerprint}"
             ids, _ = _cached_rank(cache_key, lambda: list(session.execute(text(sql+" SELECT id FROM matched"),params).scalars()))
             params["keyword_applications"] = ids
             sql = f"""WITH scoped AS ({scoped}), matched AS (

@@ -71,6 +71,16 @@ def test_ST_S02_09_workflow_with_real_docx(monkeypatch):
                               json={**query, "company":"示例科技有限公司"})
         assert company.status_code == 200, company.text
         assert [row["id"] for row in company.json()["items"]] == [application_id]
+        screening = "/api/v1/hr/search"
+        company_only = {"job_id":1, "company":"示例科技有限公司"}
+        for extra in ({}, {"skill":"Go"}, {"skill":"Java","same_experience":False}):
+            filtered = client.post(screening, headers=hr, json={**company_only, **extra})
+            assert filtered.status_code == 200, filtered.text
+            assert [row["id"] for row in filtered.json()["items"]] == [application_id]
+        cross_experience = client.post(screening, headers=hr, json={**company_only,"skill":"Java"})
+        assert cross_experience.status_code == 200 and cross_experience.json()["total"] == 0
+        restricted = client.post(screening, headers=other, json=company_only)
+        assert restricted.status_code == 200 and restricted.json()["total"] == 0
         wrong = client.post("/api/v1/hr/search", headers=hr, json={**query, "skill":"Java", "status":"review"})
         assert wrong.status_code == 200, wrong.text
         assert application_id in [row["id"] for row in wrong.json()["items"]]
@@ -115,6 +125,8 @@ def test_ST_S02_09_workflow_with_real_docx(monkeypatch):
         assert stage.status_code == 200, stage.text
         assert stage.json()["stage"]["label"] == "一面"
         assert client.get(base, headers=hr).json()["status"] == "active"
+        assert client.post(screening, headers=hr, json=company_only).json()["total"] == 1
+        assert client.post(screening, headers=hr, json=company_only).json()["cached"] is True
         assert client.post(base + "/transfer", headers=hr, json={
             "job_id":3,"workflow_version":stage.json()["workflow_version"],"reason":"交由其他部门跟进",
         }).status_code == 200
@@ -124,7 +136,14 @@ def test_ST_S02_09_workflow_with_real_docx(monkeypatch):
         assert moved.json()["job_id"] == 3 and moved.json()["submitted_job_id"] == 1
         assert moved.json()["stage"]["label"] == "待审核"
         assert moved.json()["active_version_id"] == new_version
+        after_transfer = client.post(screening, headers=hr, json=company_only).json()
+        assert after_transfer["items"] == [] and after_transfer["total"] == 0 and not after_transfer["cached"]
+        target_filter = {**company_only,"job_id":3}
+        assert client.post(screening, headers=other, json=target_filter).json()["total"] == 1
+        assert client.post(screening, headers=other, json=target_filter).json()["cached"] is True
         deleted = client.post(base + "/purge", headers=other, json={"reason":"验收样本清理"})
         assert deleted.status_code == 200, deleted.text
         assert deleted.json()["cleanup_pending"] == 0
         assert client.get(base, headers=other).status_code == 404
+        after_delete = client.post(screening, headers=other, json=target_filter).json()
+        assert after_delete["items"] == [] and after_delete["total"] == 0 and not after_delete["cached"]

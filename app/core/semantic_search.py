@@ -1,13 +1,12 @@
 """Bilingual resume search and vector matching against curated capabilities."""
 import json
 import re
-from contextlib import contextmanager
 from functools import lru_cache
 from time import monotonic
 
 from sqlalchemy import text
 
-from app.core.db import owner_engine
+from app.core.db import authorized_version_ids, prefilter_snapshot
 from app.core.extraction import norm
 from app.core.query_embedding import EmbeddingUnavailable, encode_queries
 from app.core.screening import _like, _trusted
@@ -49,18 +48,6 @@ def role_pattern(value):
     return "|".join(alternatives)
 
 
-@contextmanager
-def _prefilter_snapshot(session):
-    # 预筛选只返回候选主键，并与校验权限的事务共享一致的数据库快照。
-    snapshot = session.execute(text("SELECT pg_export_snapshot()")).scalar_one()
-    if not re.fullmatch(r"[0-9A-Fa-f]+-[0-9A-Fa-f]+-[0-9]+", snapshot):
-        raise ValueError("无效的 PostgreSQL 快照编号")
-    with owner_engine.connect() as connection:
-        connection.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
-        connection.exec_driver_sql(f"SET TRANSACTION SNAPSHOT '{snapshot}'")
-        yield connection
-
-
 def _prefilter_titles(connection, comparison, allow_name, allowed, params):
     lookups = []
     if allow_name:
@@ -91,22 +78,8 @@ def search_applications(session, scoped_sql, value, allowed, params, *, prefilte
     if not value:
         return [], False
     if prefilter:
-        versions = session.execute(text(f"""
-            WITH active AS MATERIALIZED (
-                SELECT visible.id,visible.version_id FROM ({scoped_sql}) visible
-                WHERE visible.version_id IS NOT NULL
-            ), authorized AS MATERIALIZED (
-                SELECT DISTINCT a.version_id FROM active a JOIN application_version_history h
-                  ON h.application_id=a.id AND h.version_id=a.version_id
-            ), remaining AS MATERIALIZED (
-                SELECT DISTINCT a.version_id FROM active a
-                WHERE NOT EXISTS (SELECT 1 FROM authorized v WHERE v.version_id=a.version_id)
-            )
-            SELECT version_id FROM authorized
-            UNION ALL
-            SELECT version_id FROM remaining WHERE app_can_read_resume_version(version_id)
-        """), params).scalars().all()
-        with _prefilter_snapshot(session) as projection:
+        versions = authorized_version_ids(session, scoped_sql, params)
+        with prefilter_snapshot(session) as projection:
             return _search_applications(session, scoped_sql, value, allowed,
                                         {**params, "visible_versions": versions}, projection)
     return _search_applications(session, scoped_sql, value, allowed, params, None)
@@ -162,6 +135,14 @@ def _search_applications(session, scoped_sql, value, allowed, params, projection
                   search_model=MODEL_VERSION, search_slice=SLICE_VERSION, lexical=lexical)
     chunk_scope = ""
     if scoped_titles:
+        if lexical:
+            remaining_versions = session.execute(text(f"""
+                {scope}
+                SELECT DISTINCT version_id FROM scoped
+                WHERE version_id=ANY(CAST(:visible_versions AS bigint[]))
+                  AND NOT id=ANY(CAST(:lexical AS bigint[]))
+            """), params).scalars().all()
+            params["visible_versions"] = remaining_versions
         params["chunk_hits"] = projection.execute(text("""
             SELECT c.id FROM resume_retrieval_chunk c
             JOIN resume_chunk_embedding e ON e.chunk_id=c.id AND e.model_version=:search_model

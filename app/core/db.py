@@ -5,6 +5,7 @@ RLS 约定（02 §2.2）：业务查询在一个显式事务内，先 set_config
 """
 from collections.abc import Iterator
 from contextlib import contextmanager
+import re
 from typing import Any
 
 from sqlalchemy import create_engine, text
@@ -30,6 +31,36 @@ def build_engine(url: str | None = None):
 engine = build_engine()  # rs_app：非 owner 角色，RLS 生效
 owner_engine = build_engine(get_settings().database_url)  # 迁移/种子专用
 SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+
+
+@contextmanager
+def prefilter_snapshot(session):
+    """让受限范围的预筛选与权限查询读取同一数据库快照。"""
+    snapshot = session.execute(text("SELECT pg_export_snapshot()")).scalar_one()
+    if not re.fullmatch(r"[0-9A-Fa-f]+-[0-9A-Fa-f]+-[0-9]+", snapshot):
+        raise ValueError("无效的 PostgreSQL 快照编号")
+    with owner_engine.connect() as connection:
+        connection.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+        connection.exec_driver_sql(f"SET TRANSACTION SNAPSHOT '{snapshot}'")
+        yield connection
+
+
+def authorized_version_ids(session, scoped_sql, params):
+    return session.execute(text(f"""
+        WITH active AS MATERIALIZED (
+            SELECT visible.id,visible.version_id FROM ({scoped_sql}) visible
+            WHERE visible.version_id IS NOT NULL
+        ), authorized AS MATERIALIZED (
+            SELECT DISTINCT a.version_id FROM active a JOIN application_version_history h
+              ON h.application_id=a.id AND h.version_id=a.version_id
+        ), remaining AS MATERIALIZED (
+            SELECT DISTINCT a.version_id FROM active a
+            WHERE NOT EXISTS (SELECT 1 FROM authorized v WHERE v.version_id=a.version_id)
+        )
+        SELECT version_id FROM authorized
+        UNION ALL
+        SELECT version_id FROM remaining WHERE app_can_read_resume_version(version_id)
+    """), params).scalars().all()
 
 
 @contextmanager

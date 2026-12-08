@@ -7,7 +7,7 @@ from sqlalchemy import text
 from app.core.config import get_settings
 from app.core.db import rls_session
 from app.core.job_candidate_snapshots import refresh_job_candidate_snapshots, snapshot_actor
-from app.core.workspace_scores import refresh_scores
+from app.core.workspace_scores import refresh_rank_cache, refresh_scores
 
 RECONCILE_INTERVAL = 30
 logger = logging.getLogger(__name__)
@@ -34,6 +34,7 @@ def main():
                 updated = refresh_scores(session, departments)
             if updated:
                 logger.info("Stored %s workspace scores", updated)
+            refresh_rank_cache()
             if snapshots==250:
                 continue
             # Periodic reconciliation covers missed notifications and month-based experience gates.

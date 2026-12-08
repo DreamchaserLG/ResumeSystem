@@ -2,8 +2,10 @@
 import json
 from collections import defaultdict
 
+from redis.exceptions import RedisError
 from sqlalchemy import text
 
+from app.core.cache import get_redis
 from app.core.db import owner_engine
 from app.core.job_match_score import SCORE_VERSION
 from app.core.screening import VISIBLE
@@ -11,6 +13,8 @@ from app.core.vector_index import DEFINITION_VERSION, MODEL_VERSION, SLICE_VERSI
 from app.core.vector_retrieval import candidate_pool, retrieval
 
 BATCH_SIZE = 48
+RANK_CACHE_KEY = f"rs:workspace-ranks:{SCORE_VERSION}"
+RANK_CACHE_SECONDS = 180
 SCORE_STAMP = """
     CASE WHEN jidx.cache_generation IS NOT NULL AND ridx.cache_generation IS NOT NULL THEN
         concat_ws(':',jidx.job_id,a.version_id,jidx.cache_generation,ridx.cache_generation,
@@ -24,17 +28,77 @@ def score_parameters():
             "score_version": SCORE_VERSION}
 
 
-def score_joins(target_job):
+def score_index_joins(target_job):
     return f"""
         JOIN search_state st ON st.singleton
         LEFT JOIN job_retrieval_index jidx ON jidx.job_id={target_job} AND jidx.model_version=:score_model
           AND jidx.definition_version=:score_definition
         LEFT JOIN resume_retrieval_index ridx ON ridx.version_id=a.version_id AND ridx.model_version=:score_model
           AND ridx.slice_version=:score_slice AND ridx.policy_version=st.policy_version
-        LEFT JOIN workspace_job_score saved ON saved.application_id=a.id AND saved.job_id={target_job}
+    """
+
+
+def score_condition(target_job):
+    return f"""
+          saved.application_id=a.id AND saved.job_id={target_job}
           AND saved.version_id=a.version_id AND saved.policy_version=st.policy_version
           AND saved.score_version=:score_version AND saved.input_stamp=({SCORE_STAMP})
           AND a.status<>'closed'
+    """
+
+
+def score_joins(target_job):
+    return f"""{score_index_joins(target_job)}
+        LEFT JOIN workspace_job_score saved ON {score_condition(target_job)}
+    """
+
+
+def refresh_rank_cache():
+    """把有效的已评分申请投影为 Redis 中的排序值，详情继续留在数据库。"""
+    with owner_engine.connect() as connection:
+        rows = connection.execute(text(f"""
+            SELECT a.id AS application_id,saved.input_stamp,saved.match_total
+            FROM (
+                SELECT id,job_id,active_version_id AS version_id,status
+                FROM application WHERE deleted_at IS NULL AND job_id IS NOT NULL
+                  AND active_version_id IS NOT NULL AND status<>'closed'
+            ) a {score_joins('a.job_id')}
+            WHERE saved.application_id IS NOT NULL ORDER BY a.id
+        """), score_parameters()).mappings().all()
+    value = json.dumps([dict(row) for row in rows], separators=(",", ":"))
+    try:
+        cache = get_redis()
+        if cache.get(RANK_CACHE_KEY) == value:
+            if cache.expire(RANK_CACHE_KEY, RANK_CACHE_SECONDS):
+                return len(rows)
+        cache.set(RANK_CACHE_KEY, value, ex=RANK_CACHE_SECONDS)
+    except RedisError:
+        return None
+    return len(rows)
+
+
+def cached_rank_values():
+    try:
+        return get_redis().get(RANK_CACHE_KEY) or "[]"
+    except RedisError:
+        return "[]"
+
+
+def workspace_rank_sql(source):
+    return f"""
+        SELECT a.*,coalesce(cache.match_total,saved.match_total) AS relevance_score,
+               a.status<>'closed' AND app_client_id() IS NULL AND ({SCORE_STAMP}) IS NOT NULL
+                 AND cache.application_id IS NULL AND saved.input_stamp IS NULL AS waiting_for_score
+        FROM {source} a {score_index_joins('a.job_id')}
+        LEFT JOIN jsonb_to_recordset(CAST(:workspace_ranks AS jsonb))
+          AS cache(application_id bigint,input_stamp text,match_total double precision)
+          ON cache.application_id=a.id AND cache.input_stamp=({SCORE_STAMP})
+             AND a.status<>'closed' AND app_client_id() IS NULL
+        LEFT JOIN LATERAL (
+            SELECT saved.input_stamp,saved.match_total FROM workspace_job_score saved
+            WHERE cache.application_id IS NULL AND {score_condition('a.job_id')}
+            OFFSET 0
+        ) saved ON true
     """
 
 

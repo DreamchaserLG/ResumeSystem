@@ -58,6 +58,7 @@ def test_ST_S02_06_postgres_match_is_shared_by_cards_and_report_and_expires_afte
     from sqlalchemy import text
 
     from app.api import hr as hr_api, uploads
+    from app.core import cards as card_module
     from app.core.db import owner_engine, rls_session
     from app.core.job_candidate_snapshots import refresh_job_candidate_snapshots, snapshot_actor
     from app.core.vector_index import DEFINITION_VERSION, MODEL_VERSION, SLICE_VERSION
@@ -119,6 +120,18 @@ def test_ST_S02_06_postgres_match_is_shared_by_cards_and_report_and_expires_afte
             assert cards.status_code == 200, cards.text
             assert [row["id"] for row in cards.json()["items"]] == [app_id]
             assert cards.json()["items"][0]["match_score"] == saved["score"]
+            assert workspace_scores.refresh_rank_cache() > 0
+            assert f'"application_id":{app_id},' in workspace_scores.cached_rank_values()
+            workspace_search = "/api/v1/hr/resume-cards/search?workspace_view=true"
+            search_body = {"semantic_query":"林验", "sort":"relevance", "job_id":job_id}
+            cached = client.post(workspace_search, headers=hr, json=search_body).json()
+            assert [row["id"] for row in cached["items"]] == [app_id]
+            assert cached["items"][0]["match_score"] == saved["score"]
+            assert client.post(workspace_search, headers=other, json=search_body).json()["items"] == []
+            with monkeypatch.context() as no_cache:
+                no_cache.setattr(card_module,"cached_rank_values",lambda: "[]")
+                fallback = client.post(workspace_search, headers=hr, json=search_body).json()
+            assert fallback == cached
             candidates = client.get(candidate_url, headers=hr).json()
             assert candidates["items"][0]["match_score"] == saved["score"]
             pending_card = client.get(summary_url, headers=hr).json()["items"][0]
@@ -196,6 +209,8 @@ def test_ST_S02_06_postgres_match_is_shared_by_cards_and_report_and_expires_afte
 
         with owner_engine.begin() as connection:
             connection.execute(text("UPDATE job SET jd='岗位职责已更改' WHERE id=:job"), params)
+        stale = client.post(workspace_search, headers=hr, json=search_body).json()["items"][0]
+        assert stale.get("match_score") is None
         pending = client.get(f"/api/v1/jobs/{job_id}/candidates", headers=hr).json()
         # 分数失效后：序列化省略 match_score 键（None 不落响应）；过期语义由下方 evidence 报告 score=None 权威钉住
         assert pending["items"][0].get("match_score") is None

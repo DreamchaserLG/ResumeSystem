@@ -25,7 +25,7 @@ from app.core.semantic_search import search_applications
 
 from app.core.vector_index import DEFINITION_VERSION, MODEL_VERSION, SLICE_VERSION
 from app.core.vector_retrieval import retrieval
-from app.core.workspace_scores import score_inputs
+from app.core.workspace_scores import cached_rank_values, score_inputs, score_parameters, workspace_rank_sql
 
 SCHOOL_FILTERS = ("is_985", "is_211", "is_double_first_class", "study_abroad", "qs_top100")
 GRADUATING_JOB = re.compile(r"(?<![a-z0-9])ai[\s_-]*(?:coding(?![a-z])|编程)|管培生|管理培训生")
@@ -706,7 +706,13 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
             params["talent_status"] = talent_status
     scored = {}
     score_params = {**params, **SCORE_INDEX_PARAMS}
-    if request.sort == "relevance" and not talent_pool:
+    cached_order = compact and request.sort == "relevance" and not talent_pool
+    if cached_order:
+        params.update(score_parameters(), workspace_ranks=cached_rank_values())
+        sql += f", scored AS ({workspace_rank_sql(source)})"
+        source = "scored"
+        sort = "relevance_score DESC NULLS LAST,id DESC"
+    elif request.sort == "relevance" and not talent_pool:
         applications = session.execute(text(sql + f"""
             SELECT {SCORE_INDEX_COLUMNS} FROM {source} a {SCORE_INDEX_JOINS}
             WHERE a.status<>'closed'
@@ -726,15 +732,22 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
         sort = "relevance_score DESC NULLS LAST,id DESC"
     if "ability_versions" in params:
         sort = "ability_rank, " + sort
-    sql += f", slice AS (SELECT *,count(*) OVER() AS total FROM {source} {status_filter} ORDER BY {sort} LIMIT :size OFFSET :offset)"
+    pending_column = ",bool_or(waiting_for_score) OVER() AS matches_pending" if cached_order else ""
+    sql += f", slice AS (SELECT *,count(*) OVER() AS total{pending_column} FROM {source} {status_filter} ORDER BY {sort} LIMIT :size OFFSET :offset)"
     # Qualify the ID used by the optional semantic order after the metadata joins.
     sql += metadata.replace("{source}","slice") + " ORDER BY " + sort.replace(",id) NULLS LAST", ",a.id) NULLS LAST")
     rows = session.execute(text(sql), params).mappings().all()
+    matches_pending = bool(cached_order and rows and rows[0]["matches_pending"])
     total = rows[0]["total"] if rows else 0
     if talent_pool:
         total = counts.get(talent_status, 0) if talent_status else sum(counts.values())
     elif not rows and request.page > 1:
         total = session.execute(text(sql.rsplit(", slice AS (", 1)[0] + f" SELECT count(*) FROM {source}"), params).scalar_one()
+    if cached_order and card_matches:
+        page_ids = [row["id"] for row in rows if row["relevance_score"] is not None]
+        if page_ids:
+            scored = {row.id:row.payload for row in score_inputs(session, auth.departments, application_ids=page_ids)
+                      if row.payload is not None and row.payload["score"] is not None}
     if talent_pool and card_matches and rows:
         applications = session.execute(text(f"""
             SELECT {SCORE_INDEX_COLUMNS}
@@ -764,6 +777,8 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
         item.pop("total", None)
         item.pop("submitted_version_id", None)
         item.pop("ability_rank", None)
+        item.pop("waiting_for_score", None)
+        item.pop("matches_pending", None)
         hits = item.pop("evidence_order", None)
         if show_match:
             item["match_percent"] = round(100 * hits / requirement_count) if hits is not None and requirement_count else None
@@ -813,4 +828,5 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
             "items":response,"total":total,"page":request.page,"size":request.size,
             "available_facets":[category for category in facet_options if (field_map[category],"filter") in allowed],
             "school_filters": ("education.school_tags", "filter") in allowed,
-            "semantic_degraded": semantic_degraded, "ability_degraded": ability_degraded}
+            "semantic_degraded": semantic_degraded, "ability_degraded": ability_degraded,
+            **({"matches_pending": True} if matches_pending else {})}

@@ -251,16 +251,23 @@ def _rank(session, auth, inputs, policy, groups):
     else:
         best = "CROSS JOIN (SELECT NULL::integer AS record_no,0 AS score) hit"
         no_text = ""
+    # resume_version 也有逐行 RLS（app_can_read_resume_version），在 scoped 里做
+    # 3997 次 LATERAL 会放大成秒级。改为用 owner 连接预取"无解析版本"的集合，
+    # 空集合时等价于恒 false，语义仍是"没有解析版本则 hard=0"。
+    with owner_engine.connect() as cn:
+        no_extractor = cn.execute(text(
+            "SELECT id FROM resume_version WHERE extractor_version IS NULL"
+        )).scalars().all()
+    params["no_extractor"] = list(no_extractor)
+    no_version = "a.version_id IS NULL OR a.version_id=ANY(CAST(:no_extractor AS bigint[]))"
     query = f"""
         WITH scoped AS (
-            SELECT a.id,a.candidate_id,a.submitted_at,a.active_version_id AS version_id,v.extractor_version
-            FROM application a LEFT JOIN LATERAL (
-                SELECT extractor_version FROM resume_version v WHERE v.id=a.active_version_id OFFSET 0
-            ) v ON true
+            SELECT a.id,a.candidate_id,a.submitted_at,a.active_version_id AS version_id
+            FROM application a
             WHERE {VISIBLE} AND (CAST(:job AS bigint) IS NULL OR a.job_id=:job)
               {hit_filter}
         ), hard AS MATERIALIZED (
-            SELECT a.*, CASE WHEN a.extractor_version IS NULL THEN 0 ELSE {hard} END AS hard FROM scoped a
+            SELECT a.*, CASE WHEN {no_version} THEN 0 ELSE {hard} END AS hard FROM scoped a
         ), ranked AS (
             SELECT a.*, hit.record_no,coalesce(hit.score,0) AS score,
                    CASE WHEN a.hard=-1 THEN 'reject' WHEN a.hard=0 THEN 'review'

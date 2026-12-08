@@ -346,6 +346,48 @@ def read_evidence(session, version, policy, record=None, *, display=False, legac
     return result
 
 
+def read_evidence_batch(session, targets, policy):
+    """一次取回多个 (version, record) 的证据，避免逐条查询。
+
+    仅覆盖检索结果使用的非 display 口径，返回 {(version, record): [entry, ...]}。
+    与 read_evidence 的差异只在批量：可见性、字段策略、偏移校验完全一致。
+    """
+    wanted = {(int(version), int(record)) for version, record in targets
+              if version is not None and record is not None}
+    if not wanted:
+        return {}
+    versions = sorted({version for version, _ in wanted})
+    rows = session.execute(text("""
+        SELECT e.version_id, e.record_no,e.field_key,e.span_no,s.reading_order,e.start_offset AS start_offset,
+            s.locator,s.extraction_method,s.ocr_confidence,
+            s.raw_text AS source_text,e.end_offset AS end_offset
+        FROM resume_evidence_link e JOIN resume_source_span s USING(version_id,span_no)
+        JOIN field_usage_policy p ON p.field_key=e.field_key AND p.purpose='preview' AND p.policy_version=:p AND p.allowed
+        JOIN field_definition f ON f.field_key=e.field_key AND f.status='active'
+        WHERE e.version_id=ANY(CAST(:versions AS bigint[])) AND NOT s.is_sensitive AND s.span_kind<>'photo'
+          AND e.start_offset >= 0 AND e.end_offset > e.start_offset
+          AND e.end_offset <= char_length(s.raw_text)
+          AND (e.field_key<>'skill.description' OR EXISTS (
+            SELECT 1 FROM field_usage_policy skill JOIN field_definition d USING(field_key)
+            WHERE skill.field_key='skill.name' AND skill.purpose='preview' AND skill.policy_version=:p
+              AND skill.allowed AND d.status='active'
+          ))
+        ORDER BY e.version_id,e.record_no,s.reading_order,e.span_no,e.start_offset,e.field_key
+    """), {"p": policy, "versions": versions}).mappings()
+    grouped = {}
+    for row in rows:
+        key = (row["version_id"], row["record_no"])
+        if key not in wanted:
+            continue
+        source = strip_export_text(row["source_text"] or "", preserve_offsets=True, marked_lines=())
+        value = source[row["start_offset"]:row["end_offset"]]
+        if value.strip() and "█" not in value:
+            entry = dict(row)
+            del entry["source_text"], entry["end_offset"], entry["version_id"]
+            grouped.setdefault(key, []).append({**entry, "text": value})
+    return grouped
+
+
 def _cached_rank(key, compute):
     token = token_hex(16)
     lock = key + ":lock"
@@ -404,13 +446,16 @@ def search(session, auth, inputs):
     current = session.execute(text("SELECT policy_version,search_revision FROM search_state WHERE singleton")).one()
     if tuple(current) != (policy, revision):
         raise HTTPException(409, "简历或字段策略已变化，请重新查询")
+    evidence_map = read_evidence_batch(
+        session, [(version, record) for _, version, record in ranks], policy,
+    )
+    needles = {term for _, terms in groups for term in terms}
     items = []
     for app_id, version, record in ranks:
         row = rows.get(app_id)
         if row is None or row["version_id"] != version:
             continue
-        evidence = read_evidence(session, version, policy, record) if record is not None else []
-        needles = {term for _, terms in groups for term in terms}
+        evidence = list(evidence_map.get((version, record), [])) if record is not None else []
         evidence.sort(key=lambda entry: -sum(term in norm(entry["text"]) for term in needles))
         items.append({**row, "record_no": record, "evidence": evidence[:5]})
     return {"items": items, "total": total, "cached": hit, "status": inputs.status}

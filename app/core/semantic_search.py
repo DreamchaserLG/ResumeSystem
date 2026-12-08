@@ -1,11 +1,13 @@
 """Bilingual resume search and vector matching against curated capabilities."""
 import json
 import re
+from contextlib import contextmanager
 from functools import lru_cache
 from time import monotonic
 
 from sqlalchemy import text
 
+from app.core.db import owner_engine
 from app.core.extraction import norm
 from app.core.query_embedding import EmbeddingUnavailable, encode_queries
 from app.core.screening import _like, _trusted
@@ -47,53 +49,127 @@ def role_pattern(value):
     return "|".join(alternatives)
 
 
-def search_applications(session, scoped_sql, value, allowed, params):
+@contextmanager
+def _prefilter_snapshot(session):
+    # 预筛选只返回候选主键，并与校验权限的事务共享一致的数据库快照。
+    snapshot = session.execute(text("SELECT pg_export_snapshot()")).scalar_one()
+    if not re.fullmatch(r"[0-9A-Fa-f]+-[0-9A-Fa-f]+-[0-9]+", snapshot):
+        raise ValueError("无效的 PostgreSQL 快照编号")
+    with owner_engine.connect() as connection:
+        connection.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+        connection.exec_driver_sql(f"SET TRANSACTION SNAPSHOT '{snapshot}'")
+        yield connection
+
+
+def _prefilter_titles(connection, comparison, allow_name, allowed, params):
+    lookups = []
+    if allow_name:
+        lookups.append(f"SELECT 'name' AS kind,p.version_id FROM resume_profile p WHERE {comparison.format('p.name')}")
+    if ("profile.target_role", "search") in allowed:
+        lookups.append(f"SELECT 'target' AS kind,p.version_id FROM resume_profile p WHERE {comparison.format('p.target_role')}")
+    if ("work.title", "search") in allowed:
+        lookups.append(f"SELECT 'work' AS kind,w.version_id FROM resume_work w WHERE {comparison.format('w.title')}")
+    hits = {"name": [], "target": [], "work": []}
+    if lookups:
+        union = " UNION ".join(lookups)
+        rows = connection.execute(text(f"""
+            SELECT kind,version_id FROM ({union}) lookup
+            WHERE version_id=ANY(CAST(:visible_versions AS bigint[]))
+        """), params)
+        for kind, version_id in rows:
+            hits[kind].append(version_id)
+    return hits
+
+
+@lru_cache(maxsize=128)
+def _role_query_vector(phrase):
+    return encode_queries([phrase], timeout=ROLE_EMBEDDING_TIMEOUT)[phrase]
+
+
+def search_applications(session, scoped_sql, value, allowed, params, *, prefilter=False):
     value = norm(value)
     if not value:
         return [], False
+    if prefilter:
+        versions = session.execute(text(f"""
+            WITH active AS MATERIALIZED (
+                SELECT visible.id,visible.version_id FROM ({scoped_sql}) visible
+                WHERE visible.version_id IS NOT NULL
+            ), authorized AS MATERIALIZED (
+                SELECT DISTINCT a.version_id FROM active a JOIN application_version_history h
+                  ON h.application_id=a.id AND h.version_id=a.version_id
+            ), remaining AS MATERIALIZED (
+                SELECT DISTINCT a.version_id FROM active a
+                WHERE NOT EXISTS (SELECT 1 FROM authorized v WHERE v.version_id=a.version_id)
+            )
+            SELECT version_id FROM authorized
+            UNION ALL
+            SELECT version_id FROM remaining WHERE app_can_read_resume_version(version_id)
+        """), params).scalars().all()
+        with _prefilter_snapshot(session) as projection:
+            return _search_applications(session, scoped_sql, value, allowed,
+                                        {**params, "visible_versions": versions}, projection)
+    return _search_applications(session, scoped_sql, value, allowed, params, None)
+
+
+def _search_applications(session, scoped_sql, value, allowed, params, projection):
     is_hr_alias = value in HR_ALIASES
     params = {**params, "search_like": _like(value)}
-    if not is_hr_alias and ("profile.name", "search") in allowed:
-        names = session.execute(text(f"""
-            WITH scoped AS ({scoped_sql})
-            SELECT a.id FROM scoped a JOIN resume_profile p USING(version_id)
-            WHERE p.name ILIKE :search_like ESCAPE '!'
-        """), params).scalars().all()
-        if names:
-            return names, False
-
     if is_hr_alias:
         params["search_pattern"] = role_pattern(value)
         comparison = "lower({}) ~ :search_pattern"
     else:
         comparison = "{} ILIKE :search_like ESCAPE '!'"
-    conditions = [comparison.format("a.job_title")]
-    profiles = ""
-    if ("profile.target_role", "search") in allowed:
-        profiles = "LEFT JOIN resume_profile p USING(version_id)"
-        conditions.append(comparison.format("p.target_role"))
-    work_titles = ""
-    if ("work.title", "search") in allowed:
-        work_titles = f"""
-            UNION
+    allow_name = not is_hr_alias and ("profile.name", "search") in allowed
+    scoped_titles = projection is not None
+    if scoped_titles:
+        hits = _prefilter_titles(projection, comparison, allow_name, allowed, params)
+        params.update(name_hits=hits["name"], target_hits=hits["target"], work_hits=hits["work"])
+    if allow_name and (not scoped_titles or params["name_hits"]):
+        name_scope = "AND p.version_id=ANY(CAST(:name_hits AS bigint[]))" if scoped_titles else ""
+        names = session.execute(text(f"""
+            WITH scoped AS ({scoped_sql})
+            SELECT a.id FROM scoped a JOIN resume_profile p USING(version_id)
+            WHERE p.name ILIKE :search_like ESCAPE '!' {name_scope}
+        """), params).scalars().all()
+        if names:
+            return names, False
+
+    title_queries = []
+    if ("profile.target_role", "search") in allowed and (not scoped_titles or params["target_hits"]):
+        target_scope = "AND p.version_id=ANY(CAST(:target_hits AS bigint[]))" if scoped_titles else ""
+        title_queries.append(f"""
+            SELECT a.id FROM scoped a JOIN resume_profile p USING(version_id)
+            WHERE {comparison.format('p.target_role')} {target_scope}
+        """)
+    if ("work.title", "search") in allowed and (not scoped_titles or params["work_hits"]):
+        work_scope = "AND w.version_id=ANY(CAST(:work_hits AS bigint[]))" if scoped_titles else ""
+        title_queries.append(f"""
             SELECT a.id FROM scoped a JOIN resume_work w USING(version_id)
-            WHERE {comparison.format("w.title")} AND {_trusted("w", "work.title")}
-        """
+            WHERE {comparison.format('w.title')} AND {_trusted('w', 'work.title')} {work_scope}
+        """)
+    lexical_sql = " UNION ".join([f"SELECT a.id FROM scoped a WHERE {comparison.format('a.job_title')}", *title_queries])
     scope = f"WITH scoped AS MATERIALIZED ({scoped_sql})"
-    lexical = session.execute(text(f"""
-        {scope}
-        SELECT a.id FROM scoped a {profiles}
-        WHERE {" OR ".join(conditions)}
-        {work_titles}
-    """), params).scalars().all()
+    lexical = session.execute(text(f"{scope} {lexical_sql}"), params).scalars().all()
 
     role_phrase = HR_EXPERIENCE if is_hr_alias else value
     try:
-        vector = encode_queries([role_phrase], timeout=ROLE_EMBEDDING_TIMEOUT)[role_phrase]
+        vector = _role_query_vector(role_phrase) if scoped_titles else encode_queries(
+            [role_phrase], timeout=ROLE_EMBEDDING_TIMEOUT)[role_phrase]
     except EmbeddingUnavailable:
         return lexical, True
     params.update(search_vector=vector, search_distance=1 - RESUME_SEARCH_THRESHOLD,
                   search_model=MODEL_VERSION, search_slice=SLICE_VERSION, lexical=lexical)
+    chunk_scope = ""
+    if scoped_titles:
+        params["chunk_hits"] = projection.execute(text("""
+            SELECT c.id FROM resume_retrieval_chunk c
+            JOIN resume_chunk_embedding e ON e.chunk_id=c.id AND e.model_version=:search_model
+            WHERE c.version_id=ANY(CAST(:visible_versions AS bigint[]))
+              AND c.policy_version=:policy AND c.slice_version=:search_slice
+              AND (e.embedding <=> CAST(:search_vector AS vector)) <= :search_distance
+        """), params).scalars().all()
+        chunk_scope = "AND c.id=ANY(CAST(:chunk_hits AS bigint[]))"
     dense = session.execute(text(f"""
         {scope}, remaining AS MATERIALIZED (
             SELECT id,version_id,job_id FROM scoped WHERE NOT id=ANY(CAST(:lexical AS bigint[]))
@@ -102,7 +178,7 @@ def search_applications(session, scoped_sql, value, allowed, params):
         ), relevant_versions AS (
             SELECT DISTINCT c.version_id FROM versions v JOIN resume_retrieval_chunk c USING(version_id)
             JOIN resume_chunk_embedding e ON e.chunk_id=c.id AND e.model_version=:search_model
-            WHERE c.policy_version=:policy AND c.slice_version=:search_slice
+            WHERE c.policy_version=:policy AND c.slice_version=:search_slice {chunk_scope}
               AND (e.embedding <=> CAST(:search_vector AS vector)) <= :search_distance
         ), relevant_jobs AS (
             SELECT DISTINCT r.job_id FROM job_requirement r

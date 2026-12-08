@@ -28,7 +28,7 @@ def login(client, email, password):
     return {"X-Session-Token": response.json()["token"]}
 
 
-def test_workflow_with_real_docx(monkeypatch):
+def test_ST_S02_09_workflow_with_real_docx(monkeypatch):
     monkeypatch.setattr(uploads, "schedule_parse", lambda version: process_resume.run(version))
     data = docx_bytes([
         "基本信息", "姓名：测试候选人", "城市：杭州", "婚育情况：受限内容",
@@ -67,6 +67,10 @@ def test_workflow_with_real_docx(monkeypatch):
         assert [row["id"] for row in rows] == [application_id]
         assert any("QPS" in e["text"] for e in rows[0]["evidence"])
         assert client.post("/api/v1/hr/search", headers=hr, json=query).json()["cached"] is True
+        company = client.post("/api/v1/hr/search", headers=hr,
+                              json={**query, "company":"示例科技有限公司"})
+        assert company.status_code == 200, company.text
+        assert [row["id"] for row in company.json()["items"]] == [application_id]
         wrong = client.post("/api/v1/hr/search", headers=hr, json={**query, "skill":"Java", "status":"review"})
         assert wrong.status_code == 200, wrong.text
         assert application_id in [row["id"] for row in wrong.json()["items"]]

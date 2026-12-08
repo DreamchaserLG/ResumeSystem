@@ -4,7 +4,7 @@ import hashlib
 import json
 from secrets import token_hex
 from threading import BoundedSemaphore
-from time import sleep
+from time import monotonic, sleep
 from typing import Literal
 
 from fastapi import HTTPException
@@ -21,6 +21,7 @@ from app.core.resume_text import valid_work_company
 Status = Literal["match", "review", "reject", "no_text"]
 LEVELS = ("high_school", "associate", "bachelor", "master", "phd")
 LIMIT_FALLBACK = BoundedSemaphore(4)
+CACHE_WAIT_SECONDS = 3
 UNLOCK = "if redis.call('GET',KEYS[1]) == ARGV[1] then return redis.call('DEL',KEYS[1]) end"
 VISIBLE = "a.deleted_at IS NULL AND a.handling_department_id=ANY(CAST(:deps AS bigint[]))"
 
@@ -162,7 +163,7 @@ def _rank(session, auth, inputs, policy, groups):
                         WHERE p.version_id=a.version_id AND p.city IS NOT NULL AND {trust} LIMIT 1),0)""")
     if inputs.company:
         params["company"] = norm(inputs.company)
-        company = f"""EXISTS (SELECT 1 FROM resume_work w WHERE w.version_id=a.version_id
+        company = f"""EXISTS (SELECT 1 FROM resume_work w WHERE w.version_id={{version}}
                    AND lower(w.company)=:company AND {_trusted("w","work.company")}{{record}})"""
         experience.append((company, "w.record_no"))
     if inputs.skill:
@@ -177,15 +178,17 @@ def _rank(session, auth, inputs, policy, groups):
                     OR (:section='internship' AND p.kind='work' AND w.employment_type='internship')
                 ))"""
         skill = f"""EXISTS (SELECT 1 FROM resume_skill k JOIN skill sk ON sk.id=k.skill_id
-                 WHERE k.version_id=a.version_id AND (lower(sk.name)=:skill OR EXISTS (
+                 WHERE k.version_id={{version}} AND (lower(sk.name)=:skill OR EXISTS (
                    SELECT 1 FROM skill_alias sa WHERE sa.skill_id=k.skill_id AND sa.alias_normalized=:skill))
                  AND {_trusted("k","skill.name")} {restrict}{{record}})"""
         experience.append((skill, "k.parent_record_no"))
     if experience and inputs.same_experience and (len(experience) > 1 or groups):
-        conditions = " AND ".join(rule.format(record=f" AND {column}=p.record_no") for rule, column in experience)
+        conditions = " AND ".join(rule.format(version="p.version_id", record=f" AND {column}=p.record_no")
+                                  for rule, column in experience)
         criteria.append(f"CASE WHEN EXISTS (SELECT 1 FROM resume_record p WHERE p.version_id=a.version_id AND {conditions}) THEN 1 ELSE 0 END")
     else:
-        criteria.extend(f"CASE WHEN {rule.format(record='')} THEN 1 ELSE 0 END" for rule, _ in experience)
+        criteria.extend(f"CASE WHEN {rule.format(version='a.version_id', record='')} THEN 1 ELSE 0 END"
+                        for rule, _ in experience)
     if inputs.school_tag:
         params["tag"] = inputs.school_tag
         criteria.append(f"""CASE WHEN EXISTS (SELECT 1 FROM resume_education e JOIN school_tag t USING(school_id)
@@ -208,7 +211,7 @@ def _rank(session, auth, inputs, policy, groups):
         match_conditions.append("(" + " OR ".join(alternatives) + ")")
     if groups and inputs.same_experience:
         for rule, column in experience:
-            match_conditions.append(rule.format(record=f" AND {column}=p.record_no"))
+            match_conditions.append(rule.format(version="p.version_id", record=f" AND {column}=p.record_no"))
     hit_filter = ""
     if groups:
         joins = ("JOIN resume_record r USING(version_id,record_no) LEFT JOIN resume_work w USING(version_id,record_no)"
@@ -398,31 +401,41 @@ def read_evidence_batch(session, targets, policy):
     return grouped
 
 
+def _uncached_rank(compute):
+    if not LIMIT_FALLBACK.acquire(blocking=False):
+        raise HTTPException(429, "查询繁忙，请稍后再试")
+    try:
+        return compute(), False
+    finally:
+        LIMIT_FALLBACK.release()
+
+
 def _cached_rank(key, compute):
     token = token_hex(16)
     lock = key + ":lock"
+    deadline = monotonic() + CACHE_WAIT_SECONDS
     owns_lock = False
     try:
         cache = get_redis()
-        existing = cache.get(key)
-        if existing is not None:
-            return json.loads(existing), True
-        owns_lock = bool(cache.set(lock, token, nx=True, ex=8))
-        if not owns_lock:
-            for _ in range(8):
-                sleep(.05)
-                existing = cache.get(key)
-                if existing is not None:
-                    return json.loads(existing), True
-            raise HTTPException(503, "查询正在计算，请稍后重试")
+        while not owns_lock:
+            existing = cache.get(key)
+            if existing is not None:
+                return json.loads(existing), True
+            owns_lock = bool(cache.set(lock, token, nx=True, ex=8))
+            if owns_lock or monotonic() >= deadline:
+                break
+            sleep(.075)
     except (RedisError, ValueError):
-        if not LIMIT_FALLBACK.acquire(blocking=False):
-            raise HTTPException(429, "查询繁忙，请稍后再试")
-        try:
-            return compute(), False
-        finally:
-            LIMIT_FALLBACK.release()
+        return _uncached_rank(compute)
+    if not owns_lock:
+        return _uncached_rank(compute)
     try:
+        try:
+            existing = cache.get(key)
+            if existing is not None:
+                return json.loads(existing), True
+        except (RedisError, ValueError):
+            pass
         value = compute()
         try:
             cache.set(key, json.dumps(value), ex=120 + int(token[:2], 16) % 30)
@@ -441,7 +454,7 @@ def search(session, auth, inputs):
     _check_permissions(session, inputs, policy)
     dictionary, groups = _terms(session, inputs)
     fingerprint = hashlib.sha256(json.dumps([auth.departments, dictionary, inputs.model_dump(mode="json")], sort_keys=True).encode()).hexdigest()
-    key = f"rs:search:{auth.user_id}:{auth.perm_version}:{revision}:{policy}:{fingerprint}"
+    key = f"rs:search:v2:{auth.user_id}:{auth.perm_version}:{revision}:{policy}:{fingerprint}"
     (ranks, total), hit = _cached_rank(key, lambda: _rank(session, auth, inputs, policy, groups))
     if not ranks:
         return {"items": [], "total": total, "cached": hit, "status": inputs.status}

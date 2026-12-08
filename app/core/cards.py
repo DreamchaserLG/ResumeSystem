@@ -639,6 +639,7 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
     if norm(request.semantic_query):
         params["semantic_ids"], semantic_degraded = search_applications(
             session, f"SELECT * FROM ({scoped}) source WHERE archive_path IS NULL", request.semantic_query, allowed, params,
+            prefilter=compact and not talent_pool,
         )
         archive_lookup = ""
         if talent_pool and ("profile.name","search") in allowed:

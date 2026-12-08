@@ -364,7 +364,7 @@ def read_evidence_batch(session, targets, policy):
         FROM jsonb_to_recordset(CAST(:targets AS jsonb))
                AS t(version_id bigint, record_no integer)
         JOIN resume_evidence_link e ON e.version_id=t.version_id AND e.record_no=t.record_no
-        JOIN resume_source_span s USING(version_id,span_no)
+        JOIN resume_source_span s ON s.version_id=e.version_id AND s.span_no=e.span_no
         JOIN field_usage_policy p ON p.field_key=e.field_key AND p.purpose='preview' AND p.policy_version=:p AND p.allowed
         JOIN field_definition f ON f.field_key=e.field_key AND f.status='active'
         WHERE NOT s.is_sensitive AND s.span_kind<>'photo'

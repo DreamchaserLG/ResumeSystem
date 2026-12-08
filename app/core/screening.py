@@ -242,7 +242,8 @@ def _rank(session, auth, inputs, policy, groups):
         # 可按命中版本先缩小申请范围，避免对全量申请逐行做 RLS 判定。
         if inputs.status == "match":
             hit_filter = """AND a.active_version_id IN (
-                SELECT version_id FROM jsonb_to_recordset(CAST(:hits AS jsonb)))"""
+                SELECT version_id FROM jsonb_to_recordset(CAST(:hits AS jsonb))
+                  AS h(version_id bigint, record_no integer, score double precision))"""
         best = """LEFT JOIN jsonb_to_recordset(CAST(:hits AS jsonb))
             AS hit(version_id bigint, record_no integer, score double precision)
             ON hit.version_id=a.version_id AND a.hard=1"""

@@ -14,6 +14,7 @@ from sqlalchemy import text
 
 from app.core.ability_search import ability_rank
 from app.core.cache import get_redis
+from app.core.db import authorized_version_ids, prefilter_snapshot
 from app.core.extraction import norm
 from app.core.job_match_score import SCORE_VERSION
 from app.core.job_skills import catalog_for, job_skill_requirements
@@ -339,6 +340,41 @@ def enrolled_versions(session, versions):
     """), {"versions": versions}).scalars())
 
 
+def _keyword_prefilter(session, scoped, groups, profile_fields, params):
+    """在同一快照的已授权版本内批量查正文命中。"""
+    hits = {f"record_hits{index}": [] for index in range(len(groups))}
+    if profile_fields:
+        hits["keyword_profile_hits"] = []
+    versions = authorized_version_ids(session, scoped, params)
+    if not versions:
+        return hits
+    patterns = [{"group_no": index, "terms": [_like(term) for term in terms]}
+                for index, (_, terms) in enumerate(groups)]
+    with prefilter_snapshot(session) as projection:
+        rows = projection.execute(text("""
+            SELECT DISTINCT g.group_no,r.version_id
+            FROM resume_search_record r
+            CROSS JOIN jsonb_to_recordset(CAST(:patterns AS jsonb)) g(group_no integer, terms text[])
+            WHERE r.version_id=ANY(CAST(:versions AS bigint[])) AND r.policy_version=:policy
+              AND EXISTS (
+                SELECT 1 FROM unnest(g.terms) AS pattern(term)
+                WHERE r.text_norm LIKE pattern.term ESCAPE '!'
+              )
+        """), {"patterns":json.dumps(patterns), "versions":versions, "policy":params["policy"]})
+        for group_no, version_id in rows:
+            hits[f"record_hits{group_no}"].append(version_id)
+        if profile_fields:
+            field_matches = " OR ".join(f"lower(p.{field}) LIKE word.term ESCAPE '!'" for field in profile_fields)
+            hits["keyword_profile_hits"] = projection.execute(text(f"""
+                SELECT DISTINCT p.version_id FROM resume_profile p
+                WHERE p.version_id=ANY(CAST(:versions AS bigint[]))
+                  AND EXISTS (
+                    SELECT 1 FROM unnest(CAST(:words AS text[])) AS word(term) WHERE {field_matches}
+                  )
+            """), {"versions":versions,"words":[_like(word) for word, _ in groups]}).scalars().all()
+    return hits
+
+
 def cards(session, auth, request, *, show_match=False, card_matches=False, talent_pool=False, talent_status=None,
           talent_entered_month=None, talent_onboarded_month=None, talent_id=None,
           ranked_ids=None, unassigned_only=False, compact=False, defer_matches=None, projection_ids=None):
@@ -514,6 +550,7 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
         raise HTTPException(422, "最多可输入 8 个关键词")
     _, groups = _terms(session, SearchInput(keywords=words)) if words else (0, [])
     where = []
+    batch_keyword_records = bool(groups and not talent_pool)
     if request.missing_name:
         if not preview("profile.name"):
             raise HTTPException(403, "姓名筛选未获授权")
@@ -525,15 +562,24 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
             raise HTTPException(403, "姓名搜索未获授权")
         params["candidate_name"] = _like(candidate_name)
         where.append("q.name ILIKE :candidate_name ESCAPE '!'")
+    profile_fields = [
+        column for column,field in (("name","profile.name"),("target_role","profile.target_role"))
+        if batch_keyword_records and not candidate_name and not request.missing_name and (field,"search") in allowed
+    ]
     for index, (word, terms) in enumerate(groups):
         params[f"q{index}"] = [_like(term) for term in terms]
         params[f"exact{index}"] = _like(word)
         name = f"lower(q.name) LIKE :exact{index} ESCAPE '!' OR" if ("profile.name","search") in allowed else ""
         target = f"lower(q.target_role) LIKE :exact{index} ESCAPE '!' OR" if ("profile.target_role","search") in allowed else ""
-        where.append(f"""({name} {target} lower(q.job_title) LIKE :exact{index} ESCAPE '!' OR EXISTS (
-            SELECT 1 FROM resume_search_record sr WHERE sr.version_id=q.version_id AND sr.policy_version=:policy
-              AND EXISTS (SELECT 1 FROM unnest(CAST(:q{index} AS text[])) t WHERE sr.text_norm LIKE t ESCAPE '!')
-        ))""")
+        if batch_keyword_records:
+            record_match = f"q.version_id=ANY(CAST(:record_hits{index} AS bigint[]))"
+        else:
+            record_match = f"""EXISTS (
+                SELECT 1 FROM resume_search_record sr WHERE sr.version_id=q.version_id AND sr.policy_version=:policy
+                  AND EXISTS (SELECT 1 FROM unnest(CAST(:q{index} AS text[])) t WHERE sr.text_norm LIKE t ESCAPE '!')
+            )"""
+        where.append(f"({name} {target} lower(q.job_title) LIKE :exact{index} ESCAPE '!' OR {record_match})")
+    keyword_filter_count = len(where) if batch_keyword_records else 0
     if all_tags:
         criteria = """(ARRAY(SELECT 'degree:'||x FROM unnest(q.degrees) x) ||
              ARRAY(SELECT 'school:'||x FROM unnest(q.schools) x) ||
@@ -668,14 +714,30 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
         requires_profile = request.missing_name or candidate_name or groups or archive_lookup
         profile_details = f"{display_name} AS name,p.target_role," if requires_profile else ""
         profile_join = "LEFT JOIN resume_profile p ON p.version_id=a.version_id" if requires_profile else ""
+        if profile_fields:
+            profile_join += " AND p.version_id=ANY(CAST(:keyword_profile_hits AS bigint[]))"
+        card_scope = "scoped"
+        remaining_where = where
+        if batch_keyword_records:
+            keyword_filters = " AND ".join(where[:keyword_filter_count])
+            sql += f""", keyword_scope AS MATERIALIZED (
+                SELECT q.* FROM (
+                    SELECT a.*{"," + profile_details.rstrip(",") if profile_details else ""}
+                    FROM scoped a {profile_join}
+                ) q WHERE {keyword_filters}
+            )"""
+            card_scope = "keyword_scope"
+            profile_details = profile_join = ""
+            remaining_where = where[keyword_filter_count:]
+        conditions = " AND ".join(remaining_where) or "true"
         sql += f""", conditions AS (
             SELECT a.*,{profile_details}{projection}
-            FROM scoped a {profile_join}
+            FROM {card_scope} a {profile_join}
         ),         matched AS (
             SELECT q.id,q.candidate_id,q.version_id,q.job_id,q.job_title,q.status,q.submitted_at,q.pending_version_id,q.submitted_version_id,
                    q.workflow_version,q.recruitment_stage,q.interview_round_id,q.interview_round_name,q.latest_note,q.evidence_order,
                    q.in_talent,q.talent_id,q.talent_status,q.talent_status_label,q.talent_updated_at,q.archive_path
-            FROM conditions q WHERE {" AND ".join(where)}
+            FROM conditions q WHERE {conditions}
         )"""
         source = "matched"
         if groups and len(where)==len(groups) and not talent_pool and not request.followup and not request.followup_values:
@@ -685,12 +747,19 @@ def cards(session, auth, request, *, show_match=False, card_matches=False, talen
             fingerprint = hashlib.sha256(json.dumps([
                 auth.departments,unassigned_only,request.model_dump(mode="json",exclude={"page","size","sort"}),groups,
             ],sort_keys=True).encode()).hexdigest()
-            cache_key = f"rs:card-keyword:v2:{auth.user_id}:{auth.perm_version}:{revision}:{policy}:{score_revision}:{fingerprint}"
-            ids, _ = _cached_rank(cache_key, lambda: list(session.execute(text(sql+" SELECT id FROM matched"),params).scalars()))
+            cache_key = f"rs:card-keyword:v3:{auth.user_id}:{auth.perm_version}:{revision}:{policy}:{score_revision}:{fingerprint}"
+
+            def match_keyword_ids():
+                params.update(_keyword_prefilter(session, scoped, groups, profile_fields, params))
+                return list(session.execute(text(sql+" SELECT id FROM matched"),params).scalars())
+
+            ids, _ = _cached_rank(cache_key, match_keyword_ids)
             params["keyword_applications"] = ids
             sql = f"""WITH scoped AS ({scoped}), matched AS (
                 SELECT * FROM scoped WHERE id=ANY(CAST(:keyword_applications AS bigint[]))
             )"""
+        elif batch_keyword_records:
+            params.update(_keyword_prefilter(session, scoped, groups, profile_fields, params))
     ability_degraded = False
     if norm(request.ability_query):
         if ("skill.name", "filter") not in allowed:

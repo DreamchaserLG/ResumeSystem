@@ -209,6 +209,7 @@ def _rank(session, auth, inputs, policy, groups):
     if groups and inputs.same_experience:
         for rule, column in experience:
             match_conditions.append(rule.format(record=f" AND {column}=p.record_no"))
+    hit_filter = ""
     if groups:
         joins = ("JOIN resume_record r USING(version_id,record_no) LEFT JOIN resume_work w USING(version_id,record_no)"
                  if inputs.section else "")
@@ -237,6 +238,11 @@ def _rank(session, auth, inputs, policy, groups):
                     ORDER BY p.version_id, score DESC, p.record_no
                 """), {**params, "versions": list(versions)}).mappings().all()]
         params["hits"] = json.dumps(hits, ensure_ascii=False)
+        # status=match 时只有命中记录会成为 match（其余落 no_text/review/reject），
+        # 可按命中版本先缩小申请范围，避免对全量申请逐行做 RLS 判定。
+        if inputs.status == "match":
+            hit_filter = """AND a.active_version_id IN (
+                SELECT version_id FROM jsonb_to_recordset(CAST(:hits AS jsonb)))"""
         best = """LEFT JOIN jsonb_to_recordset(CAST(:hits AS jsonb))
             AS hit(version_id bigint, record_no integer, score double precision)
             ON hit.version_id=a.version_id AND a.hard=1"""
@@ -251,6 +257,7 @@ def _rank(session, auth, inputs, policy, groups):
                 SELECT extractor_version FROM resume_version v WHERE v.id=a.active_version_id OFFSET 0
             ) v ON true
             WHERE {VISIBLE} AND (CAST(:job AS bigint) IS NULL OR a.job_id=:job)
+              {hit_filter}
         ), hard AS MATERIALIZED (
             SELECT a.*, CASE WHEN a.extractor_version IS NULL THEN 0 ELSE {hard} END AS hard FROM scoped a
         ), ranked AS (

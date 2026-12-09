@@ -26,8 +26,10 @@ MYSQL_HOST = "10.162.0.134"
 BATCH_SUMMARY = """
     SELECT sync_batch_no, count(*) n, sum(sync_status<>'1' OR sync_status IS NULL) pending,
            max(coalesce(update_time,create_time)) AS changed
-    FROM res_moka_resume_temp WHERE create_time>= %s AND create_time< %s
-    GROUP BY sync_batch_no ORDER BY sync_batch_no
+    FROM res_moka_resume_temp GROUP BY sync_batch_no
+    HAVING max(coalesce(update_time,create_time))>= %s
+        OR max(temp_id)=(SELECT max(temp_id) FROM res_moka_resume_temp)
+    ORDER BY sync_batch_no
 """
 
 
@@ -48,7 +50,7 @@ def today():
 
 
 def batch_summary(cursor, day):
-    cursor.execute(BATCH_SUMMARY,(day,day+timedelta(days=1)))
+    cursor.execute(BATCH_SUMMARY,(day-timedelta(days=2),))
     return cursor.fetchall()
 
 
@@ -85,7 +87,7 @@ def await_source(day, quiet, wait):
         except (pymysql.MySQLError,OSError):
             older=None
         time.sleep(min(60,max(1,deadline-time.monotonic())))
-    raise RuntimeError("到达等待上限，尚未证实 134 当日批次稳定完成")
+    raise RuntimeError("到达等待上限，尚未证实 134 最近批次稳定")
 
 
 def profiles(day=None, checked=None):

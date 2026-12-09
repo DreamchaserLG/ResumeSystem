@@ -3,7 +3,11 @@ set -euo pipefail
 umask 077
 docker=/usr/local/bin/docker
 source_credentials=/etc/resume-lan/moka134-direct.env
-test -r "$source_credentials"
+test -s "$source_credentials"
+if [[ "$(stat -Lc '%a:%u' "$source_credentials")" != 600:0 ]]; then
+    printf '134 连接配置应由 root 持有且权限为 600\n' >&2
+    exit 1
+fi
 
 exec 9>/run/lock/resume-moka134-direct.lock
 flock -n 9

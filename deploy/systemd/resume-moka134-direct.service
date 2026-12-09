@@ -2,6 +2,7 @@
 Description=134 简历结构化同步
 After=network-online.target resume-docker.service
 Wants=network-online.target
+ConditionPathExists=/etc/resume-lan/moka134-direct.env
 
 [Service]
 Type=oneshot

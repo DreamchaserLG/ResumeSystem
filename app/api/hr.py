@@ -271,7 +271,7 @@ def detail(application_id: int, include_evidence: bool = True, include_card: boo
         """), {"v": version}).mappings().one_or_none()
         exports = {}
         if (include_evidence and document and document["mime_type"] == "application/pdf"
-                and not document["parser_version"].startswith(("pdf-text-v5", "pdf-text-v6"))):
+                and not document["parser_version"].startswith(("pdf-text-v5", "pdf-text-v6", "moka134-direct-"))):
             try:
                 exports = legacy_pdf_export_lines(open_file(document["object_key"]))
             except (OSError, ValueError, RuntimeError):
@@ -563,8 +563,14 @@ def reparse(application_id: int, auth: AuthContext = Depends(require_recruitment
     with owner_engine.begin() as cn:
         row = application_lock(cn, application_id, auth)
         target = row["pending_version_id"] or row["active_version_id"] or row["submitted_version_id"]
-        status = cn.execute(text("SELECT status FROM resume_version WHERE id=:v"), {"v": target}).scalar_one()
-        if status == "parsing":
+        version_state = cn.execute(text("""
+            SELECT v.status, v.parser_version IN ('moka134-direct-v1','moka134-original-v1') OR EXISTS(
+                SELECT FROM moka_verified_fields m WHERE m.document_id=v.document_id
+            ) AS moka FROM resume_version v WHERE v.id=:v
+        """), {"v": target}).mappings().one()
+        if version_state["moka"]:
+            raise HTTPException(409, "134 来源的简历由结构化同步更新")
+        if version_state["status"] == "parsing":
             raise HTTPException(409, "已有解析任务")
         version = new_version(cn, target, "parsing")
         cn.execute(text("UPDATE application SET pending_version_id=:v WHERE id=:a"), {"v": version, "a": application_id})

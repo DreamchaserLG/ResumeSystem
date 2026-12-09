@@ -9,7 +9,7 @@ from sqlalchemy import text
 from app.core import ftp_catalog, ftp_source
 from app.core.db import owner_engine
 from app.core.ftp_structure import refresh_recruiting_structure
-from worker.queues import BULK_PARSE, FTP_UPLOAD, USER_PARSE
+from worker.queues import FTP_UPLOAD, USER_PARSE
 from worker.tasks.parse import process_resume
 
 logger = logging.getLogger(__name__)
@@ -23,24 +23,28 @@ def _queue_parses(version_id=None):
                 raise ftp_catalog.CatalogBusy
             return 0
         versions = connection.execute(text("""
-            SELECT f.version_id,bool_or(u.request_id IS NOT NULL) AS manual
+            SELECT f.version_id
             FROM ftp_catalog_file f
             JOIN resume_version v ON v.id=f.version_id AND v.status='parsing'
             JOIN application a ON a.id=f.application_id AND a.deleted_at IS NULL
               AND f.version_id=coalesce(a.pending_version_id,a.submitted_version_id)
-            LEFT JOIN ftp_import_request u ON u.path=f.path AND u.sha256=f.sha256
+            JOIN ftp_import_request u ON u.path=f.path AND u.sha256=f.sha256
                   AND u.fail_reason IS NULL
             WHERE f.present AND f.managed_application
               AND (CAST(:version AS bigint) IS NULL OR f.version_id=:version)
+              AND NOT EXISTS (
+                SELECT 1 FROM resume_source_import i
+                WHERE i.application_id=a.id AND i.imported_version_id=v.id AND i.source_system IN ('moka134','moka')
+              )
+              AND NOT EXISTS (SELECT FROM moka_verified_fields m WHERE m.document_id=v.document_id)
             GROUP BY f.version_id
             HAVING max(f.parse_queued_at) IS NULL OR max(f.parse_queued_at)<now()-interval '24 hours'
-            ORDER BY manual DESC, f.version_id
+            ORDER BY f.version_id
         """), {"version": version_id}).mappings().all()
         queued = 0
         for row in versions:
-            queue = USER_PARSE if row["manual"] or version_id is not None else BULK_PARSE
             try:
-                process_resume.apply_async(args=[row["version_id"]], queue=queue, retry=False)
+                process_resume.apply_async(args=[row["version_id"]], queue=USER_PARSE, retry=False)
             except Exception:
                 if version_id is not None:
                     raise

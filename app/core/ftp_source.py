@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.core.config import get_settings
 
+MOKA_DIRECT_FILENAME = re.compile(r"MokaDirect-(?:temp-)?\d+-[a-f0-9]{16}\.(?:pdf|doc|docx|png|jpe?g|webp)", re.I)
 ROOT_MARKER = ".resume-catalog-v1"
 JOB_MARKER = ".resume-job-"
 PORTABLE_JOB_MARKER = ".resume-position-v2"

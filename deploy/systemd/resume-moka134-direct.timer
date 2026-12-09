@@ -1,0 +1,10 @@
+[Unit]
+Description=每天北京时间 09:00 核对 134 同步批次
+
+[Timer]
+OnCalendar=*-*-* 09:00:00 Asia/Shanghai
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -58,7 +58,7 @@ def test_long_work_source_keeps_tail_and_only_forced_windows_overlap():
     assert sum(part.span_no == 9 for chunk in chunks for part in chunk.fragments) == 1
 
 
-def test_UT_S04_03_ability_chunk_rechecks_actual_token_budget():
+def test_UT_S04_21_ability_chunk_rechecks_actual_token_budget():
     from scripts.backfill_retrieval import split_ability_text
 
     class BoundaryTokenizer(CharacterTokenizer):

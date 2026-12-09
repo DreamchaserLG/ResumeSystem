@@ -47,14 +47,15 @@ def new_version(connection, source_id, status):
     connection.execute(text("SELECT id FROM resume_document WHERE id=:id FOR UPDATE"), {"id": old["document_id"]})
     return connection.execute(text("""
         INSERT INTO resume_version(document_id, version_no, parser_version, status, preview_key, avatar_key,
-                                   parse_path, parse_duration_ms)
-        SELECT :document, coalesce(max(version_no),0)+1,:parser,:status,:preview,:avatar,:path,:duration
+                                   parse_path, parse_duration_ms, moka_sync_batch_no)
+        SELECT :document, coalesce(max(version_no),0)+1,:parser,:status,:preview,:avatar,:path,:duration,:batch
         FROM resume_version WHERE document_id=:document RETURNING id
     """), {"document": old["document_id"], "parser": old["parser_version"], "status": status,
            "preview": old["preview_key"] if status == "parsed" else None,
            "avatar": old["avatar_key"] if status == "parsed" else None,
            "path": old["parse_path"] if status == "parsed" else None,
-           "duration": old["parse_duration_ms"] if status == "parsed" else None}).scalar_one()
+           "duration": old["parse_duration_ms"] if status == "parsed" else None,
+           "batch": old["moka_sync_batch_no"]}).scalar_one()
 
 
 def schedule_parse(version_id, *, bulk=False):
@@ -223,8 +224,8 @@ def corrected_version(connection, application, correction):
     new = new_version(connection, old, "parsed")
     clone_extraction(connection, old, new)
     connection.execute(text("""
-        INSERT INTO resume_card_private(version_id,gender,address)
-        SELECT :new,gender,address FROM resume_card_private WHERE version_id=:old
+        INSERT INTO resume_card_private(version_id,gender,address,birth_date,birth_year)
+        SELECT :new,gender,address,birth_date,birth_year FROM resume_card_private WHERE version_id=:old
     """), {"new": new, "old": old})
     connection.execute(text("""
         INSERT INTO resume_preview_page(version_id,page_no,object_key,photo_object_key,full_object_key)

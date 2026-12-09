@@ -317,7 +317,7 @@ def read_evidence(session, version, policy, record=None, *, display=False, legac
         """
     rows = session.execute(text(f"""
         SELECT DISTINCT e.record_no,e.field_key,e.span_no,s.reading_order,{start} AS start_offset,
-            s.locator,s.extraction_method,s.ocr_confidence,
+            s.locator,CASE WHEN s.extraction_method='moka_field' THEN 'moka' ELSE s.extraction_method END AS extraction_method,s.ocr_confidence,
             s.raw_text AS source_text,{end} AS end_offset
         FROM resume_evidence_link e JOIN resume_source_span s USING(version_id,span_no)
         {ranges}
@@ -367,10 +367,12 @@ def read_evidence(session, version, policy, record=None, *, display=False, legac
               AND nullif(btrim(source.value),'') IS NOT NULL
             ORDER BY r.record_no,source.field_key
         """), {"p":policy,"v":version,"r":record}).mappings()
+        current = {(entry["record_no"],entry["field_key"]) for entry in result if entry["extraction_method"]=="moka"}
         result.extend({"record_no":row["record_no"],"field_key":row["field_key"],"text":row["value"],
                        "extraction_method":"moka","span_no":0,"reading_order":0,"start_offset":0,
                        "locator":{},"ocr_confidence":None} for row in source_fields
-                      if row["field_key"] != "work.company" or valid_work_company(row["value"]))
+                      if (row["record_no"],row["field_key"]) not in current
+                      and (row["field_key"] != "work.company" or valid_work_company(row["value"])))
     return result
 
 
@@ -387,7 +389,7 @@ def read_evidence_batch(session, targets, policy):
     targets_json = json.dumps([{"version_id": v, "record_no": r} for v, r in sorted(wanted)])
     rows = session.execute(text("""
         SELECT e.version_id, e.record_no,e.field_key,e.span_no,s.reading_order,e.start_offset AS start_offset,
-            s.locator,s.extraction_method,s.ocr_confidence,
+            s.locator,CASE WHEN s.extraction_method='moka_field' THEN 'moka' ELSE s.extraction_method END AS extraction_method,s.ocr_confidence,
             s.raw_text AS source_text,e.end_offset AS end_offset
         FROM jsonb_to_recordset(CAST(:targets AS jsonb))
                AS t(version_id bigint, record_no integer)

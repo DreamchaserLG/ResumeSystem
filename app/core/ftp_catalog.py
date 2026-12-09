@@ -452,6 +452,15 @@ def _write_archive_file(connection, source, folder, entry, previous, created_obj
 def _apply(connection, source, actor_id, created_objects, *, verify_content=False):
     old_folders = {row["path"]: row for row in connection.execute(text("SELECT * FROM ftp_catalog_folder")).mappings()}
     old_files = {row["path"]: row for row in connection.execute(text("SELECT * FROM ftp_catalog_file")).mappings()}
+    moka_paths = set(connection.execute(text("""
+        SELECT f.path FROM ftp_catalog_file f
+        LEFT JOIN resume_version v ON v.id=f.version_id
+        LEFT JOIN moka_verified_fields m ON m.document_id=v.document_id
+        WHERE m.source_resume_id IS NOT NULL OR EXISTS (
+            SELECT 1 FROM resume_source_import i
+            WHERE i.application_id=f.application_id AND i.imported_version_id=f.version_id AND i.source_system IN ('moka134','moka')
+        )
+    """)).scalars())
     folders = snapshot(source, departments(connection), old_folders, keep_unassigned=True)
     _register_source_departments(connection, folders, actor_id)
     result = dict(folders=0, added=0, updated=0, deleted=0, skipped=0, unchanged=0, unassigned=0)
@@ -477,6 +486,8 @@ def _apply(connection, source, actor_id, created_objects, *, verify_content=Fals
             path = ftp.join(folder.path, entry.name)
             previous = old_files.get(path)
             seen_files.add(path)
+            if path in moka_paths or ftp.MOKA_DIRECT_FILENAME.fullmatch(entry.name):
+                continue
             if previous and previous["removed_at"]:
                 if verify_content:
                     result["pending_removal"] += 1
@@ -495,7 +506,7 @@ def _apply(connection, source, actor_id, created_objects, *, verify_content=Fals
             if stale:
                 stale_ids.add(stale)
 
-    removed_files = [path for path, row in old_files.items() if row["present"] and path not in seen_files]
+    removed_files = [path for path, row in old_files.items() if row["present"] and path not in seen_files and path not in moka_paths]
     result["folders"] += _mark_missing_folders(connection, old_folders, seen_folders)
     if removed_files:
         ids = connection.execute(text("""

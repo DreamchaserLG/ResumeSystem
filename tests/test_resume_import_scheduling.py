@@ -16,11 +16,11 @@ from app.core.db import owner_engine
 from app.main import app
 from app.parsing import ocr
 from test_ftp_catalog import MemorySource
-from worker.queues import BULK_PARSE, USER_PARSE
+from worker.queues import USER_PARSE
 from worker.tasks import ftp_catalog as tasks
 
 
-def test_ST_S04_01_manual_ftp_import_is_targeted_and_recoverable(monkeypatch, tmp_path):
+def test_ST_S04_08_manual_ftp_import_is_targeted_and_recoverable(monkeypatch, tmp_path):
     source = MemorySource()
     parent, short = f"验收-{uuid4().hex}", "技术岗位"
     folder = f"{parent}/{short}"
@@ -99,17 +99,17 @@ def test_ST_S04_01_manual_ftp_import_is_targeted_and_recoverable(monkeypatch, tm
             source.upload(folder, "夜间样本.pdf", b"%PDF-1.4 bulk")
             entry = next(e for e in source.list(folder) if e.name == "夜间样本.pdf")
             catalog._write_file(connection, source, catalog.Folder(folder, 1, True, [entry]), job, entry, None, [])
-            assert tasks._queue_parses() == 1 and parse.call_args.kwargs["queue"] == BULK_PARSE
+            assert tasks._queue_parses() == 0 and parse.call_count == 2
         connection.rollback()
 
 
-def test_UT_S04_01_empty_layout_numpy_result(monkeypatch):
+def test_UT_S04_19_empty_layout_numpy_result(monkeypatch):
     monkeypatch.setattr(ocr, "_layout_model", SimpleNamespace(predict=lambda _: [{"boxes": np.array([])}]))
     monkeypatch.setattr(ocr, "_layout_unavailable", False)
     assert ocr.get_layout_regions("unused.png") == []
 
 
-def test_UT_S04_02_nightly_sync_retries_busy_catalog(monkeypatch):
+def test_UT_S04_20_nightly_sync_retries_busy_catalog(monkeypatch):
     from celery.exceptions import Retry
     import pytest
 

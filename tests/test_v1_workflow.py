@@ -1,5 +1,6 @@
 """Exercise the upload → parsing → review → screening → decision workflow."""
 import io
+from uuid import uuid4
 
 from docx import Document
 from fastapi.testclient import TestClient
@@ -30,10 +31,11 @@ def login(client, email, password):
 
 def test_ST_S02_09_workflow_with_real_docx(monkeypatch):
     monkeypatch.setattr(uploads, "schedule_parse", lambda version: process_resume.run(version))
+    company_name = f"验收{uuid4().hex[:8]}科技有限公司"
     data = docx_bytes([
         "基本信息", "姓名：测试候选人", "城市：杭州", "婚育情况：受限内容",
         "教育经历", "学校：清华大学", "学历：本科", "专业：计算机",
-        "工作经历", "公司：示例科技有限公司", "岗位：后端工程师", "时间：2020.01–2024.12",
+        "工作经历", f"公司：{company_name}", "岗位：后端工程师", "时间：2020.01–2024.12",
         "负责 Go 微服务和订单中台，峰值 QPS 达到 22k", "社区维护：协助开源项目",
         "项目经历", "项目名称：校园应用", "使用 Java 完成校园系统",
         "教育经历", "学校：浙江大学", "学历：看不清",
@@ -68,11 +70,11 @@ def test_ST_S02_09_workflow_with_real_docx(monkeypatch):
         assert any("QPS" in e["text"] for e in rows[0]["evidence"])
         assert client.post("/api/v1/hr/search", headers=hr, json=query).json()["cached"] is True
         company = client.post("/api/v1/hr/search", headers=hr,
-                              json={**query, "company":"示例科技有限公司"})
+                              json={**query, "company":company_name})
         assert company.status_code == 200, company.text
         assert [row["id"] for row in company.json()["items"]] == [application_id]
         screening = "/api/v1/hr/search"
-        company_only = {"job_id":1, "company":"示例科技有限公司"}
+        company_only = {"job_id":1, "company":company_name}
         for extra in ({}, {"skill":"Go"}, {"skill":"Java","same_experience":False}):
             filtered = client.post(screening, headers=hr, json={**company_only, **extra})
             assert filtered.status_code == 200, filtered.text

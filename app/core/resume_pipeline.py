@@ -26,6 +26,8 @@ COPY_TABLES = {
     "resume_evidence_link": ("record_no", "field_key", "span_no", "start_offset", "end_offset"),
     "resume_field_issue": ("record_no", "field_key", "span_no", "reason"),
     "resume_record_source": ("record_no", "part_no", "span_no", "field_key", "start_offset", "end_offset"),
+    "resume_work": ("record_no", *DETAILS["work"][1], "source_department", "reporting_to",
+                    "direct_report_count", "reason_for_leaving"),
 }
 
 

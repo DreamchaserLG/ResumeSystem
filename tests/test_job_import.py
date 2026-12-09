@@ -14,6 +14,7 @@ from test_v1_workflow import login
 
 def test_UT_S02_01_departments_and_job_draft(monkeypatch):
     monkeypatch.setattr(job_imports.parse_job_file, "delay", job_imports.parse_job_file.run)
+    monkeypatch.setattr("app.core.ftp_source.enabled", lambda: True)
     tag = uuid4().hex[:10]
     email, password = f"jobs-{tag}@company.internal", "integration-1234!"
     document = Document()

@@ -1,0 +1,10 @@
+[Unit]
+Description=134 简历结构化同步
+After=network-online.target resume-docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/resume-lan/compose-moka134-current/deploy/moka134_direct_run.sh --apply --gate
+TimeoutStartSec=3h
+UMask=0077
